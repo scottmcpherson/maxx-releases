@@ -538,12 +538,14 @@ function ComputerUseSettingsSection() {
                       </span>
                       <div className={settingsRowCopyClass}>
                         <strong>{providerDisplayName(provider)}</strong>
-                        <small>Computer Use is available in every {providerDisplayName(provider)} chat.</small>
+                        <small>{provider === "openclaw"
+                          ? "Uses computer tools configured in the OpenClaw Gateway; ACP cannot accept Maxx-injected tools."
+                          : `Computer Use is available in every ${providerDisplayName(provider)} chat.`}</small>
                       </div>
                     </div>
                     <Switch
-                      checked={!settings.disabledProviders.includes(provider)}
-                      disabled={busy}
+                      checked={provider !== "openclaw" && !settings.disabledProviders.includes(provider)}
+                      disabled={busy || provider === "openclaw"}
                       aria-label={`Enable Computer Use for ${providerDisplayName(provider)}`}
                       onCheckedChange={(enabled) => toggleProvider(provider, enabled)}
                     />

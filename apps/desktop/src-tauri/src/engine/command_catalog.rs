@@ -107,6 +107,15 @@ async fn discover_commands(
             )
             .await
         }
+        ChatProvider::Openclaw => {
+            discover_acp(
+                ChatProvider::Openclaw,
+                &executable,
+                &environment,
+                cwd.as_deref(),
+            )
+            .await
+        }
         ChatProvider::Opencode => {
             discover_opencode(&executable, &environment, cwd.as_deref()).await
         }
@@ -574,7 +583,7 @@ async fn discover_acp(
 ) -> Result<Vec<ProviderCommandOption>, String> {
     let arguments: &[&str] = match provider {
         ChatProvider::Grok => &["agent", "stdio"],
-        ChatProvider::Cursor | ChatProvider::Hermes => &["acp"],
+        ChatProvider::Cursor | ChatProvider::Openclaw | ChatProvider::Hermes => &["acp"],
         ChatProvider::Omp => &["--no-session", "acp"],
         _ => return Err("Unsupported ACP command catalog provider".into()),
     };

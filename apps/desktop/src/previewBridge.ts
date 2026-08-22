@@ -44,6 +44,15 @@ const profiles: ProviderProfile[] = [
     hiddenModels: [],
   },
   {
+    id: "openclaw-default",
+    provider: "openclaw",
+    displayName: "OpenClaw",
+    environment: {},
+    colorHex: "#D84A31",
+    isEnabled: true,
+    hiddenModels: [],
+  },
+  {
     id: "omp-default",
     provider: "omp",
     displayName: "OMP",
@@ -240,6 +249,16 @@ function modelsFor(provider: ChatProvider) {
       { model: "claude-opus-4.1", displayName: "Claude Opus 4.1", isDefault: true, effortLevels: ["medium", "high"] },
     ],
     hermes: [{ model: "qwen3.5", displayName: "Qwen 3.5", isDefault: true }],
+    openclaw: [
+      {
+        model: "Default",
+        displayName: "Default",
+        description: "Uses the model configured by the OpenClaw Gateway.",
+        isDefault: true,
+      },
+      { model: "xai/grok-4.3", displayName: "Grok 4.3", description: "xai/grok-4.3" },
+      { model: "xai/auto", displayName: "auto", description: "xai/auto" },
+    ],
     grok: [{ model: "grok-4", displayName: "Grok 4", isDefault: true }],
     cursor: [],
     opencode: [],

@@ -124,6 +124,19 @@ describe("encodeLaunchHints", () => {
     expect(hints.model).toBeNull();
     expect(hints.flags).not.toContain("--model");
   });
+
+  it("leaves OpenClaw Gateway model selection to the native runtime", () => {
+    expect(encodeLaunchHints({ provider: "openclaw", model: "Default" })).toEqual({
+      model: null,
+      flags: [],
+      params: {},
+    });
+    expect(encodeLaunchHints({ provider: "openclaw", model: "xai/auto" })).toEqual({
+      model: "xai/auto",
+      flags: [],
+      params: {},
+    });
+  });
 });
 
 describe("formatTriggerText", () => {
@@ -151,6 +164,13 @@ describe("formatTriggerText", () => {
       { provider: "codex", model: "gpt-5.6-terra", effort: "medium" },
       models,
     )).toBe("Codex · GPT-5.6-Terra · Medium");
+  });
+
+  it("preserves OpenClaw brand casing", () => {
+    expect(formatTriggerText(
+      { provider: "openclaw", model: "Default" },
+      [{ model: "Default", displayName: "Default", isDefault: true }],
+    )).toBe("OpenClaw · Default");
   });
 });
 

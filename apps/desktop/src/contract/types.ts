@@ -5,13 +5,14 @@
 import type { VoiceSettings } from "../voice/types";
 import type { BrowserAnnotation } from "../browser";
 
-export type ChatProvider = "codex" | "claude" | "grok" | "cursor" | "opencode" | "pi" | "omp" | "hermes";
+export type ChatProvider = "codex" | "claude" | "grok" | "cursor" | "openclaw" | "opencode" | "pi" | "omp" | "hermes";
 
 export const ALL_PROVIDERS: ChatProvider[] = [
   "codex",
   "claude",
   "grok",
   "cursor",
+  "openclaw",
   "opencode",
   "pi",
   "omp",
@@ -19,6 +20,7 @@ export const ALL_PROVIDERS: ChatProvider[] = [
 ];
 
 export function providerDisplayName(provider: ChatProvider): string {
+  if (provider === "openclaw") return "OpenClaw";
   if (provider === "opencode") return "OpenCode";
   if (provider === "omp") return "OMP";
   return provider.charAt(0).toUpperCase() + provider.slice(1);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ProviderProfile } from "./contract/types";
+import { ALL_PROVIDERS, type ProviderProfile } from "./contract/types";
 import {
   PROVIDER_INSTALL_GUIDES,
   disableUnavailableProfiles,
@@ -21,7 +21,7 @@ const profile: ProviderProfile = {
 
 describe("provider settings", () => {
   it("defines an HTTPS installation guide and executable for every provider", () => {
-    expect(Object.keys(PROVIDER_INSTALL_GUIDES)).toHaveLength(8);
+    expect(Object.keys(PROVIDER_INSTALL_GUIDES).sort()).toEqual([...ALL_PROVIDERS].sort());
     for (const guide of Object.values(PROVIDER_INSTALL_GUIDES)) {
       expect(guide.url).toMatch(/^https:\/\//);
       expect(guide.executable).not.toBe("");

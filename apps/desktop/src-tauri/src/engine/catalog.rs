@@ -129,6 +129,7 @@ async fn discover_models(
         ChatProvider::Grok => discover_grok(&executable, &env, working_directory).await,
         ChatProvider::Claude => discover_claude(&executable, &env, working_directory).await,
         ChatProvider::Cursor => discover_cursor_list(&executable, &env, working_directory).await,
+        ChatProvider::Openclaw => discover_openclaw(&executable, &env, working_directory).await,
         ChatProvider::Opencode => discover_opencode(&executable, &env, working_directory).await,
         ChatProvider::Pi => discover_pi(&executable, &env, working_directory).await,
         ChatProvider::Codex => discover_codex(&executable, &env).await,
@@ -967,9 +968,105 @@ async fn discover_hermes(
     working_directory: Option<&str>,
 ) -> Result<Vec<ProviderModelOption>, String> {
     let result =
-        discover_acp_session_config(executable, env, working_directory, "Hermes", &["acp"])
-            .await?;
+        discover_acp_session_config(executable, env, working_directory, "Hermes", &["acp"]).await?;
     parse_hermes_session_models(&result)
+}
+
+/// OpenClaw keeps model selection in the Gateway rather than ACP config
+/// options. Query the running Gateway so the picker contains only models the
+/// selected agent is actually allowed to use.
+async fn discover_openclaw(
+    executable: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    working_directory: Option<&str>,
+) -> Result<Vec<ProviderModelOption>, String> {
+    let mut command = Command::new(executable);
+    command
+        .args(["gateway", "call", "models.list", "--json"])
+        .envs(env)
+        .env("OPENCLAW_HIDE_BANNER", "1")
+        .env("OPENCLAW_SUPPRESS_NOTES", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = working_directory {
+        command.current_dir(cwd);
+    }
+    let output = timeout(Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "OpenClaw Gateway model discovery timed out".to_string())?
+        .map_err(|error| format!("Could not run OpenClaw model discovery: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "OpenClaw Gateway model discovery exited {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    parse_openclaw_gateway_models(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn parse_openclaw_gateway_models(stdout: &str) -> Result<Vec<ProviderModelOption>, String> {
+    let response: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("OpenClaw returned invalid model JSON: {error}"))?;
+    if response.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        let message = response
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Gateway rejected model discovery");
+        return Err(format!("OpenClaw model discovery failed: {message}"));
+    }
+    let entries = response
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("OpenClaw model discovery omitted models")?;
+    let mut models = vec![ProviderModelOption {
+        model: "Default".into(),
+        display_name: "Default".into(),
+        description: Some("Uses the model configured by the OpenClaw Gateway.".into()),
+        is_default: true,
+        effort_levels: Vec::new(),
+    }];
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        if entry.get("available").and_then(serde_json::Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(provider) = entry
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(id) = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let model = format!("{provider}/{id}");
+        if !seen.insert(model.to_ascii_lowercase()) {
+            continue;
+        }
+        let display_name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| humanize_model_id(id));
+        models.push(ProviderModelOption {
+            model: model.clone(),
+            display_name,
+            description: Some(model),
+            is_default: false,
+            effort_levels: Vec::new(),
+        });
+    }
+    Ok(models)
 }
 
 /// OMP reports both its selectable models and the active model's thinking
@@ -1252,6 +1349,39 @@ pub async fn run_catalog_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openclaw_parser_keeps_default_and_only_gateway_available_models() {
+        let models = parse_openclaw_gateway_models(
+            r#"{
+                "models": [
+                    {"provider":"xai","id":"auto","name":"auto","available":true},
+                    {"provider":"xai","id":"grok-4.3","name":"Grok 4.3","available":true},
+                    {"provider":"openrouter","id":"blocked","name":"Blocked","available":false},
+                    {"provider":"xai","id":"auto","name":"duplicate","available":true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].model, "Default");
+        assert!(models[0].is_default);
+        assert!(models[0].effort_levels.is_empty());
+        assert_eq!(models[1].model, "xai/auto");
+        assert_eq!(models[1].display_name, "auto");
+        assert_eq!(models[2].model, "xai/grok-4.3");
+        assert_eq!(models[2].display_name, "Grok 4.3");
+        assert!(models.iter().skip(1).all(|model| !model.is_default));
+    }
+
+    #[test]
+    fn openclaw_parser_surfaces_gateway_errors() {
+        let error = parse_openclaw_gateway_models(
+            r#"{"ok":false,"error":{"message":"Gateway unavailable"}}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("Gateway unavailable"));
+    }
 
     #[test]
     fn parses_omp_acp_models_and_active_thinking_levels() {

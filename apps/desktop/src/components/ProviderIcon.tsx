@@ -1,6 +1,7 @@
 import { useId, type SVGProps } from "react";
 import type { ChatProvider } from "../contract/types";
 import hermesMark from "../../../../shared/assets/hermes-mark.png";
+import openclawMark from "../../../../shared/assets/openclaw.svg";
 
 type ProviderIconProps = Omit<SVGProps<SVGSVGElement>, "children"> & {
   provider: ChatProvider;
@@ -77,6 +78,14 @@ export function ProviderIcon({
     return (
       <svg {...sharedProps} viewBox="0 0 24 24">
         <image href={hermesMark} width="24" height="24" />
+      </svg>
+    );
+  }
+
+  if (provider === "openclaw") {
+    return (
+      <svg {...sharedProps} viewBox="0 0 120 120">
+        <image href={openclawMark} width="120" height="120" />
       </svg>
     );
   }

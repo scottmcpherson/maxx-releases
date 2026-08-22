@@ -179,6 +179,7 @@ pub enum ChatProvider {
     Claude,
     Grok,
     Cursor,
+    Openclaw,
     Opencode,
     Pi,
     Omp,
@@ -186,11 +187,12 @@ pub enum ChatProvider {
 }
 
 impl ChatProvider {
-    pub const ALL: [ChatProvider; 8] = [
+    pub const ALL: [ChatProvider; 9] = [
         ChatProvider::Codex,
         ChatProvider::Claude,
         ChatProvider::Grok,
         ChatProvider::Cursor,
+        ChatProvider::Openclaw,
         ChatProvider::Opencode,
         ChatProvider::Pi,
         ChatProvider::Omp,
@@ -203,6 +205,7 @@ impl ChatProvider {
             ChatProvider::Claude => "claude",
             ChatProvider::Grok => "grok",
             ChatProvider::Cursor => "cursor",
+            ChatProvider::Openclaw => "openclaw",
             ChatProvider::Opencode => "opencode",
             ChatProvider::Pi => "pi",
             ChatProvider::Omp => "omp",
@@ -216,6 +219,7 @@ impl ChatProvider {
             ChatProvider::Claude => "Claude",
             ChatProvider::Grok => "Grok",
             ChatProvider::Cursor => "Cursor",
+            ChatProvider::Openclaw => "OpenClaw",
             ChatProvider::Opencode => "OpenCode",
             ChatProvider::Pi => "Pi",
             ChatProvider::Omp => "OMP",
@@ -241,6 +245,7 @@ impl ChatProvider {
             ChatProvider::Pi => "00000000-0000-4000-8000-000000000006",
             ChatProvider::Hermes => "00000000-0000-4000-8000-000000000007",
             ChatProvider::Omp => "00000000-0000-4000-8000-000000000008",
+            ChatProvider::Openclaw => "00000000-0000-4000-8000-000000000009",
         };
         Uuid::parse_str(raw).expect("static UUID")
     }
@@ -251,6 +256,7 @@ impl ChatProvider {
             ChatProvider::Claude => "#D99B67",
             ChatProvider::Grok => "#8BD3C7",
             ChatProvider::Cursor => "#B08CFF",
+            ChatProvider::Openclaw => "#D84A31",
             ChatProvider::Opencode => "#79B8FF",
             ChatProvider::Pi => "#F2C14E",
             ChatProvider::Omp => "#B56BDE",

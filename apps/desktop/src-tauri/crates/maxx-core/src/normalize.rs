@@ -108,9 +108,11 @@ pub fn normalize(
     match provider {
         ChatProvider::Codex => normalize_codex(object, state),
         ChatProvider::Claude => normalize_claude(object, state),
-        ChatProvider::Grok | ChatProvider::Cursor | ChatProvider::Hermes | ChatProvider::Omp => {
-            normalize_acp(object, provider, state)
-        }
+        ChatProvider::Grok
+        | ChatProvider::Cursor
+        | ChatProvider::Openclaw
+        | ChatProvider::Hermes
+        | ChatProvider::Omp => normalize_acp(object, provider, state),
         ChatProvider::Opencode => normalize_opencode(object, state),
         ChatProvider::Pi => normalize_pi(object, state),
     }

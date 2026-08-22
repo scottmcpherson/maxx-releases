@@ -316,6 +316,11 @@ export function encodeLaunchHints(
       // Hermes picks its model in its own config (`hermes model`); the ACP
       // server accepts no model or effort flags.
       break;
+    case "openclaw":
+      // OpenClaw does not expose model selection as an ACP config option. The
+      // native runtime applies this top-level model to the isolated Gateway
+      // session after ACP creates or loads it.
+      break;
   }
 
   if (speed) {

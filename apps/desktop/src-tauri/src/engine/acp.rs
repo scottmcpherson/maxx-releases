@@ -1,4 +1,4 @@
-//! Port of `ACPProviderRuntime` (shared by Grok, Cursor, Hermes, and OMP): ACP 1 over
+//! Port of `ACPProviderRuntime` (shared by Grok, Cursor, OpenClaw, Hermes, and OMP): ACP 1 over
 //! stdio JSON-RPC. One session process per (profile, thread). A single ordered
 //! loop owns the process output so notifications preceding the prompt response
 //! are always delivered before the terminal, mirroring the Swift incoming
@@ -48,6 +48,17 @@ impl AcpEngine {
         Self {
             provider: ChatProvider::Cursor,
             arguments: cursor_arguments,
+            sessions: Mutex::new(HashMap::new()),
+            session_by_turn: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// OpenClaw exposes its Gateway-backed agent through an ACP stdio bridge.
+    /// The bridge owns its model and tool configuration at the Gateway layer.
+    pub fn openclaw() -> Self {
+        Self {
+            provider: ChatProvider::Openclaw,
+            arguments: openclaw_arguments,
             sessions: Mutex::new(HashMap::new()),
             session_by_turn: Mutex::new(HashMap::new()),
         }
@@ -110,6 +121,38 @@ fn cursor_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
         );
     }
     Ok(vec!["acp".into()])
+}
+
+fn openclaw_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
+    if request.agent_instructions.is_some() {
+        return Err(
+            "OpenClaw's ACP bridge does not expose a per-session system instruction channel, so it cannot run Maxx custom agents safely."
+                .into(),
+        );
+    }
+    Ok(vec!["acp".into()])
+}
+
+fn openclaw_model_patch(
+    session_id: &str,
+    requested_model: &str,
+) -> Result<(String, Value), String> {
+    let requested_model = requested_model.trim();
+    let model = if requested_model.is_empty() || requested_model.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        if requested_model.chars().any(char::is_whitespace) {
+            return Err("OpenClaw model identifiers may not contain whitespace.".into());
+        }
+        Some(requested_model.to_string())
+    };
+    let desired_state = model.clone().unwrap_or_else(|| "Default".into());
+    let session_key = if session_id.contains(':') {
+        session_id.to_string()
+    } else {
+        format!("acp-bridge:{session_id}")
+    };
+    Ok((desired_state, json!({"key": session_key, "model": model})))
 }
 
 fn hermes_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
@@ -390,9 +433,10 @@ impl ProviderEngine for AcpEngine {
         native_session_id: Option<&str>,
     ) {
         self.release_thread(provider_instance_id, thread_id).await;
-        if self.provider == ChatProvider::Omp {
-            // OMP was launched with --no-session, so there is no persisted
-            // provider session to clean up.
+        if matches!(self.provider, ChatProvider::Omp | ChatProvider::Openclaw) {
+            // OMP was launched with --no-session. OpenClaw's isolated
+            // acp-bridge sessions are Gateway-owned and pruned there; neither
+            // provider exposes a CLI history-deletion command.
             return;
         }
         let Some(session_id) = native_session_id else {
@@ -1088,13 +1132,15 @@ async fn begin(
 
     // Establish the ACP session (new or load), then prompt.
     let existing_session = session.state.lock().await.session_id.clone();
-    let session_id = if let Some(id) = existing_session {
-        id
+    let (session_id, created_new_session) = if let Some(id) = existing_session {
+        (id, false)
     } else {
         let supports_http_mcp = session.state.lock().await.supports_http_mcp;
+        let mcp_servers =
+            acp_session_mcp_servers(session.provider, &request.host_tools, supports_http_mcp);
         let mut params = json!({
             "cwd": request.working_directory,
-            "mcpServers": acp_mcp_servers(&request.host_tools, supports_http_mcp)
+            "mcpServers": mcp_servers
         });
         let method = if let Some(saved) = &request.session_id {
             let supported = session.state.lock().await.supports_load_session;
@@ -1143,8 +1189,12 @@ async fn begin(
             )),
         )
         .await;
-        id
+        (id, method == "session/new")
     };
+
+    if session.provider == ChatProvider::Openclaw {
+        ensure_openclaw_model(session, request, &session_id, created_new_session).await?;
+    }
 
     // Hermes takes no model flag at launch; use the ACP model-selection
     // extension only when the requested model actually changed. Hermes
@@ -1285,6 +1335,69 @@ async fn begin(
     Ok(())
 }
 
+async fn ensure_openclaw_model(
+    session: &Arc<AcpSession>,
+    request: &TurnRequest,
+    session_id: &str,
+    created_new_session: bool,
+) -> Result<(), String> {
+    let (desired_state, params) = openclaw_model_patch(session_id, &request.model)?;
+    let current_model = session.state.lock().await.current_model.clone();
+    if current_model.as_deref() == Some(desired_state.as_str()) {
+        return Ok(());
+    }
+
+    // A brand-new Gateway session already inherits its configured default.
+    // Loaded sessions and explicit model choices are patched so the persisted
+    // Maxx selection remains authoritative without mutating global config.
+    if created_new_session && desired_state == "Default" {
+        session.state.lock().await.current_model = Some(desired_state);
+        return Ok(());
+    }
+
+    let configuration = super::launch::launch_configuration(&request.profile)?;
+    let params = serde_json::to_string(&params)
+        .map_err(|error| format!("Could not encode OpenClaw model selection: {error}"))?;
+    let mut command = tokio::process::Command::new(&configuration.executable);
+    command
+        .args([
+            "gateway",
+            "call",
+            "sessions.patch",
+            "--json",
+            "--params",
+            params.as_str(),
+        ])
+        .envs(configuration.environment)
+        .env("OPENCLAW_HIDE_BANNER", "1")
+        .env("OPENCLAW_SUPPRESS_NOTES", "1")
+        .current_dir(&request.working_directory)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "OpenClaw session model selection timed out".to_string())?
+        .map_err(|error| format!("Could not apply the OpenClaw session model: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "OpenClaw session model selection exited {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    let response: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("OpenClaw returned invalid model-selection JSON: {error}"))?;
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        let message = response
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Gateway rejected the session model");
+        return Err(format!(
+            "OpenClaw could not select {desired_state}: {message}"
+        ));
+    }
+    session.state.lock().await.current_model = Some(desired_state);
+    Ok(())
+}
+
 fn configure_acp_environment(
     provider: ChatProvider,
     host_tools: &[Arc<HostToolAccess>],
@@ -1370,6 +1483,20 @@ fn acp_mcp_servers(host_tools: &[Arc<HostToolAccess>], supports_http_mcp: bool) 
             })
         })
         .collect()
+}
+
+fn acp_session_mcp_servers(
+    provider: ChatProvider,
+    host_tools: &[Arc<HostToolAccess>],
+    supports_http_mcp: bool,
+) -> Vec<Value> {
+    if provider == ChatProvider::Openclaw {
+        // OpenClaw's Gateway bridge rejects non-empty per-session MCP lists.
+        // Its tools are configured at the Gateway or agent layer instead.
+        Vec::new()
+    } else {
+        acp_mcp_servers(host_tools, supports_http_mcp)
+    }
 }
 
 fn acp_current_model(response: &Value) -> Option<String> {
@@ -1782,6 +1909,7 @@ mod browser_mcp_tests {
             ["sessions", "delete", "--yes", "session-id"]
         );
         assert!(acp_cleanup_arguments(ChatProvider::Cursor, "session-id").is_none());
+        assert!(acp_cleanup_arguments(ChatProvider::Openclaw, "session-id").is_none());
         assert!(acp_cleanup_arguments(ChatProvider::Omp, "session-id").is_none());
     }
 
@@ -1984,6 +2112,43 @@ mod browser_mcp_tests {
         assert_eq!(
             servers[1]["headers"][0]["value"],
             "Bearer automation-secret"
+        );
+    }
+
+    #[test]
+    fn openclaw_uses_only_gateway_configured_tools() {
+        let tools = vec![Arc::new(HostToolAccess::new(
+            "maxx_browser",
+            "http://127.0.0.1:43123/mcp",
+            "browser-secret",
+        ))];
+
+        assert!(acp_session_mcp_servers(ChatProvider::Openclaw, &tools, false).is_empty());
+        assert_eq!(
+            acp_session_mcp_servers(ChatProvider::Cursor, &tools, false).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn openclaw_model_selection_targets_only_the_acp_gateway_session() {
+        let (selected, params) = openclaw_model_patch("session-id", "xai/grok-4.3").unwrap();
+        assert_eq!(selected, "xai/grok-4.3");
+        assert_eq!(params["key"], "acp-bridge:session-id");
+        assert_eq!(params["model"], "xai/grok-4.3");
+
+        let (selected, params) = openclaw_model_patch("agent:main:session", "Default").unwrap();
+        assert_eq!(selected, "Default");
+        assert_eq!(params["key"], "agent:main:session");
+        assert!(params["model"].is_null());
+    }
+
+    #[test]
+    fn openclaw_model_selection_rejects_non_catalog_identifiers() {
+        assert!(
+            openclaw_model_patch("session-id", "xai/model\n/model other")
+                .unwrap_err()
+                .contains("whitespace")
         );
     }
 
@@ -2218,6 +2383,12 @@ mod browser_mcp_tests {
         let mut hermes = crate::engine::test_request(ChatProvider::Hermes);
         hermes.agent_instructions = Some("You are Dana.".into());
         assert!(hermes_arguments(&hermes)
+            .unwrap_err()
+            .contains("cannot run Maxx custom agents safely"));
+
+        let mut openclaw = crate::engine::test_request(ChatProvider::Openclaw);
+        openclaw.agent_instructions = Some("You are Dana.".into());
+        assert!(openclaw_arguments(&openclaw)
             .unwrap_err()
             .contains("cannot run Maxx custom agents safely"));
     }

@@ -65,6 +65,7 @@ impl Runtime {
             Arc::new(ClaudeEngine::default()),
             Arc::new(AcpEngine::grok()),
             Arc::new(AcpEngine::cursor()),
+            Arc::new(AcpEngine::openclaw()),
             Arc::new(AcpEngine::hermes()),
             Arc::new(AcpEngine::omp()),
             Arc::new(OpenCodeEngine::default()),

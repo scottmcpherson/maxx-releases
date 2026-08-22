@@ -145,6 +145,14 @@ export function ProviderSettingsRow({
 
       {expanded && (
         <div id={detailsId} className="flex flex-col gap-5 border-t border-border/50 p-4">
+          {profile.provider === "openclaw" && (
+            <Alert>
+              <AlertTitle>OpenClaw Gateway controls this runtime.</AlertTitle>
+              <AlertDescription>
+                Maxx connects through <code>openclaw acp</code>. Models and tools come from the Gateway; Maxx applies explicit model choices to the isolated Gateway session. OpenClaw does not accept per-session MCP tools over ACP.
+              </AlertDescription>
+            </Alert>
+          )}
           {health?.state === "missing" && (
             <Alert>
               <AlertTitle>{profile.displayName} is not available.</AlertTitle>

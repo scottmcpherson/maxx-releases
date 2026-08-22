@@ -1152,6 +1152,17 @@ fn terminal_launch(
                 temporary_resources.push(resource);
             }
         }
+        ChatProvider::Openclaw => {
+            // Maxx-created ACP sessions use OpenClaw's documented
+            // `acp-bridge:<session-id>` Gateway key. The native TUI can attach
+            // to that same conversation without taking MCP configuration from
+            // Maxx; tools remain owned by the Gateway.
+            arguments.extend([
+                "tui".into(),
+                "--session".into(),
+                format!("acp-bridge:{session_id}"),
+            ]);
+        }
         ChatProvider::Opencode => {
             arguments.extend([cwd.into(), "--session".into(), session_id.into()]);
             if !thread.model.eq_ignore_ascii_case("default") {

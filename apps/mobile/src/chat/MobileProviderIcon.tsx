@@ -1,5 +1,5 @@
 import { Image, type ImageStyle, type StyleProp } from "react-native";
-import Svg, { Defs, LinearGradient, Path, Rect, Stop } from "react-native-svg";
+import Svg, { Circle, Defs, LinearGradient, Path, Rect, Stop } from "react-native-svg";
 import type { ChatProvider } from "../types";
 
 type Props = {
@@ -14,6 +14,26 @@ const hermesMark = require("../../../../shared/assets/hermes-mark.png");
 export function MobileProviderIcon({ provider, size = 18, style }: Props) {
   if (provider === "hermes") {
     return <Image accessible={false} source={hermesMark} resizeMode="contain" style={[{ width: size, height: size }, style]} />;
+  }
+
+  if (provider === "openclaw") {
+    return (
+      <Svg accessible={false} width={size} height={size} viewBox="0 0 120 120">
+        <Defs>
+          <LinearGradient id="openclawLobsterGradient" x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0" stopColor="#ff4d4d" />
+            <Stop offset="1" stopColor="#991b1b" />
+          </LinearGradient>
+        </Defs>
+        <Path d="M60 10C30 10 15 35 15 55s15 40 30 45v10h10v-10c0 0 5 2 10 0v10h10v-10c15-5 30-25 30-45s-15-45-45-45Z" fill="url(#openclawLobsterGradient)" />
+        <Path d="M20 45C5 40 0 50 5 60s15 5 20-5c3-7 0-10-5-10ZM100 45c15-5 20 5 15 15s-15 5-20-5c-3-7 0-10 5-10Z" fill="url(#openclawLobsterGradient)" />
+        <Path d="M45 15Q35 5 30 8M75 15Q85 5 90 8" stroke="#ff4d4d" strokeWidth={3} strokeLinecap="round" />
+        <Circle cx={45} cy={35} r={6} fill="#050810" />
+        <Circle cx={75} cy={35} r={6} fill="#050810" />
+        <Circle cx={46} cy={34} r={2.5} fill="#00e5cc" />
+        <Circle cx={76} cy={34} r={2.5} fill="#00e5cc" />
+      </Svg>
+    );
   }
 
   if (provider === "claude") {

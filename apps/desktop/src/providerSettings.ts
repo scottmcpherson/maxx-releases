@@ -23,6 +23,10 @@ export const PROVIDER_INSTALL_GUIDES: Record<ChatProvider, ProviderInstallGuide>
     url: "https://docs.cursor.com/en/cli/installation",
     executable: "cursor-agent",
   },
+  openclaw: {
+    url: "https://docs.openclaw.ai/install",
+    executable: "openclaw",
+  },
   opencode: {
     url: "https://opencode.ai/docs/",
     executable: "opencode",
