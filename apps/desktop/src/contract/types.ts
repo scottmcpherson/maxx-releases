@@ -49,6 +49,7 @@ export const EventKind = {
   fileChange: "file.change",
   diff: "diff",
   tool: "tool",
+  agentActivity: "agent.activity",
   usage: "usage",
   approvalRequest: "request.approval",
   userInputRequest: "request.user-input",
@@ -76,6 +77,19 @@ export interface RuntimeToolCall {
   input?: string;
   output?: string;
   state: RuntimeItemState;
+}
+
+export type RuntimeAgentStatus = RuntimeItemState | "idle";
+
+export interface RuntimeAgentActivity {
+  id: string;
+  parentID?: string;
+  title: string;
+  role?: string;
+  model?: string;
+  status: RuntimeAgentStatus;
+  detail?: string;
+  output?: string;
 }
 
 export interface RuntimeUsage {
@@ -161,6 +175,7 @@ export interface RuntimeEventPayload {
   diff?: string;
   plan?: RuntimePlanStep[];
   tool?: RuntimeToolCall;
+  agent?: RuntimeAgentActivity;
   artifacts?: RuntimeArtifact[];
   usage?: RuntimeUsage;
   approval?: RuntimeApprovalRequest;

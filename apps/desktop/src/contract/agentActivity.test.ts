@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import { buildAgentRuns } from "./agentActivity";
+import { EventKind, type ProviderRuntimeEvent } from "./types";
+
+function event(
+  sequence: number,
+  agent: ProviderRuntimeEvent["payload"]["agent"],
+): ProviderRuntimeEvent {
+  return {
+    schemaVersion: 1,
+    id: `event-${sequence}`,
+    providerInstanceID: "provider",
+    threadID: "thread",
+    turnID: "turn",
+    itemID: agent ? `item-${agent.id}` : undefined,
+    sequence,
+    occurredAt: sequence,
+    kind: EventKind.agentActivity,
+    payload: { agent },
+  };
+}
+
+describe("buildAgentRuns", () => {
+  it("folds lifecycle patches without losing identity", () => {
+    const runs = buildAgentRuns([
+      event(1, { id: "research", title: "Research", role: "explorer", status: "running" }),
+      event(2, { id: "research", title: "Research", status: "completed", output: "Done" }),
+    ]);
+
+    expect(runs).toEqual([expect.objectContaining({
+      id: "research",
+      title: "Research",
+      role: "explorer",
+      status: "completed",
+      output: "Done",
+      startedAt: 1,
+      updatedAt: 2,
+    })]);
+  });
+
+  it("preserves parent linkage and first-seen ordering", () => {
+    const runs = buildAgentRuns([
+      event(2, { id: "child", parentID: "parent", title: "Child", status: "running" }),
+      event(1, { id: "parent", title: "Parent", status: "running" }),
+    ]);
+    expect(runs.map((run) => run.id)).toEqual(["parent", "child"]);
+    expect(runs[1].parentID).toBe("parent");
+  });
+});

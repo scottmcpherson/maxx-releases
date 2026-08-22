@@ -3,6 +3,7 @@ import type { ChatTextSelection } from "./contract/types";
 export type SidePanelTab =
   | { id: string; type: "browser" }
   | { id: string; type: "terminal"; title: string }
+  | { id: string; type: "agents"; title: string }
   | { id: string; type: "side-chat"; title: string; pendingSelections: ChatTextSelection[] };
 
 export interface SidePanelTabState {
@@ -34,6 +35,9 @@ function isTab(value: unknown): value is SidePanelTab {
   if (candidate.type === "terminal") {
     return typeof (candidate as { title?: unknown }).title === "string"
       && Boolean((candidate as { title: string }).title);
+  }
+  if (candidate.type === "agents") {
+    return typeof (candidate as { title?: unknown }).title === "string";
   }
   if (candidate.type !== "side-chat") return false;
   const sideChat = candidate as { title?: unknown; pendingSelections?: unknown };
@@ -88,17 +92,23 @@ export function reconcileSidePanelTabs(
   browserTabIDs: string[],
   sideChatThreadIDs: string[],
   selectedBrowserTabID?: string | null,
+  agentTabID?: string | null,
 ): SidePanelTabState {
   const browserIDs = new Set(browserTabIDs);
   const sideChatIDs = new Set(sideChatThreadIDs);
-  const tabs = state.tabs.filter((tab) => tab.type === "terminal"
-    || (tab.type === "browser" ? browserIDs.has(tab.id) : sideChatIDs.has(tab.id)));
+  const tabs = state.tabs
+    .filter((tab) => tab.type === "terminal" || tab.type === "agents"
+      || (tab.type === "browser" ? browserIDs.has(tab.id) : sideChatIDs.has(tab.id)))
+    .map((tab) => tab.type === "agents" ? { ...tab, title: "Subagents" } : tab);
   const represented = new Set(tabs.map((tab) => tab.id));
   for (const id of browserTabIDs) {
     if (!represented.has(id)) tabs.push({ id, type: "browser" });
   }
   for (const id of sideChatThreadIDs) {
     if (!represented.has(id)) tabs.push({ id, type: "side-chat", title: "Side chat", pendingSelections: [] });
+  }
+  if (agentTabID && !represented.has(agentTabID)) {
+    tabs.push({ id: agentTabID, type: "agents", title: "Subagents" });
   }
   const selectedTabID = state.selectedTabID && tabs.some((tab) => tab.id === state.selectedTabID)
     ? state.selectedTabID

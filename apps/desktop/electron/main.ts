@@ -1216,7 +1216,12 @@ function registerIPC(): void {
 
 if (!smokeMode && !app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on("second-instance", () => { if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } });
+  app.on("second-instance", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
   app.whenReady().then(async () => {
     if (appSmoke) {
       let exitCode = 0;
@@ -1287,7 +1292,14 @@ else {
       await reloaded;
     }
     await initializeUpdater();
-    app.on("activate", () => { if (!mainWindow) void createWindow(); else mainWindow.show(); });
+    app.on("activate", () => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        mainWindow = null;
+        void createWindow();
+      } else {
+        mainWindow.show();
+      }
+    });
   }).catch((error) => {
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
     process.stderr.write(`MAXX_STARTUP_FAILED ${detail}\n`);

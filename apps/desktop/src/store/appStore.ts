@@ -91,6 +91,10 @@ let listenersStarted = false;
 let hostStatusRefreshSequence = 0;
 const initialDefaultRuntime = loadDefaultRuntime();
 
+interface AgentActivityReveal {
+  threadID: string;
+}
+
 interface AppStoreState {
   workspace: WorkspaceDocument | null;
   selectedHostID: string;
@@ -123,6 +127,7 @@ interface AppStoreState {
   /** Browser pane visibility for the selected thread. */
   browserOpen: boolean;
   pendingBrowserReveal: BrowserUiReveal | null;
+  pendingAgentActivityReveal: AgentActivityReveal | null;
   pendingSideChatRequest: SideChatRequest | null;
   /** Draft DOM selections collected from the browser, scoped to each chat composer. */
   browserAnnotationsByThread: Record<string, BrowserAnnotation[]>;
@@ -267,6 +272,8 @@ interface AppStoreState {
   toggleBrowser: () => void;
   revealBrowserTab: (reveal: BrowserUiReveal) => void;
   consumeBrowserReveal: (tabID: string) => void;
+  revealAgentActivity: (threadID: string) => void;
+  consumeAgentActivityReveal: (threadID: string) => void;
   requestSideChat: (request: SideChatRequest) => void;
   consumeSideChatRequest: (requestID: string) => void;
   applyBrowserAnnotation: (threadID: string, annotation: BrowserAnnotation, selected: boolean) => void;
@@ -440,6 +447,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   summaryPopoverOpen: false,
   browserOpen: false,
   pendingBrowserReveal: null,
+  pendingAgentActivityReveal: null,
   pendingSideChatRequest: null,
   browserAnnotationsByThread: {},
   updateStatus: null,
@@ -745,6 +753,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       browserOpen: state.selectedThreadID === threadID ? state.browserOpen : false,
       pendingBrowserReveal: state.selectedThreadID === threadID
         ? state.pendingBrowserReveal
+        : null,
+      pendingAgentActivityReveal: state.selectedThreadID === threadID
+        ? state.pendingAgentActivityReveal
         : null,
       pendingSideChatRequest: state.selectedThreadID === threadID
         ? state.pendingSideChatRequest
@@ -1379,6 +1390,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   )),
   consumeBrowserReveal: (tabID) => set((state) => (
     state.pendingBrowserReveal?.tabId === tabID ? { pendingBrowserReveal: null } : {}
+  )),
+  revealAgentActivity: (threadID) => set((state) => (
+    state.selectedThreadID === threadID
+      ? {
+          browserOpen: true,
+          pendingAgentActivityReveal: { threadID },
+          summaryPopoverOpen: false,
+        }
+      : {}
+  )),
+  consumeAgentActivityReveal: (threadID) => set((state) => (
+    state.pendingAgentActivityReveal?.threadID === threadID
+      ? { pendingAgentActivityReveal: null }
+      : {}
   )),
   requestSideChat: (request) => set((state) => (
     state.selectedThreadID === request.parentThreadID

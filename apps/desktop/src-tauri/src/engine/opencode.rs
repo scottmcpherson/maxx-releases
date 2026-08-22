@@ -52,6 +52,15 @@ struct PendingInteraction {
     question_count: usize,
 }
 
+#[derive(Clone)]
+struct OpenCodeChild {
+    root_session_id: String,
+    title: String,
+    parent_id: Option<String>,
+    message_roles: HashMap<String, String>,
+    output: Option<String>,
+}
+
 #[derive(Default)]
 struct InstanceState {
     base_url: Option<String>,
@@ -61,6 +70,7 @@ struct InstanceState {
     environment: HashMap<String, String>,
     active_by_session: HashMap<String, ActiveTurn>,
     interactions: HashMap<Uuid, PendingInteraction>,
+    child_sessions: HashMap<String, OpenCodeChild>,
 }
 
 #[derive(Default)]
@@ -684,6 +694,17 @@ async fn handle_event(instance: &Arc<OpenCodeInstance>, data: &str) {
     });
 
     let mut state = instance.state.lock().await;
+    if let Some((root_session, draft)) = opencode_child_draft(object, &mut state.child_sessions) {
+        let sink = state
+            .active_by_session
+            .get(&root_session)
+            .map(|turn| turn.sink.clone());
+        drop(state);
+        if let Some(sink) = sink {
+            yield_draft(&sink, draft).await;
+        }
+        return;
+    }
     let session_key = match &event_session {
         Some(session) if state.active_by_session.contains_key(session) => session.clone(),
         Some(_) => return, // another session on a shared server
@@ -768,6 +789,204 @@ async fn handle_event(instance: &Arc<OpenCodeInstance>, data: &str) {
     drop(state);
     for draft in drafts {
         yield_draft(&sink, draft).await;
+    }
+}
+
+fn opencode_child_draft(
+    object: &serde_json::Map<String, Value>,
+    children: &mut HashMap<String, OpenCodeChild>,
+) -> Option<(String, ProviderEventDraft)> {
+    let event_type = object.get("type")?.as_str()?;
+    let properties = object.get("properties")?.as_object()?;
+    if matches!(event_type, "session.created" | "session.updated") {
+        let info = properties
+            .get("info")
+            .and_then(Value::as_object)
+            .unwrap_or(properties);
+        let child_id = info
+            .get("id")
+            .or_else(|| info.get("sessionID"))?
+            .as_str()?
+            .to_string();
+        let parent_id = info.get("parentID")?.as_str()?.to_string();
+        let root_session_id = children
+            .get(&parent_id)
+            .map(|parent| parent.root_session_id.clone())
+            .unwrap_or_else(|| parent_id.clone());
+        let title = info
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Agent")
+            .to_string();
+        if let Some(child) = children.get_mut(&child_id) {
+            child.root_session_id = root_session_id;
+            child.title = title;
+            child.parent_id = Some(parent_id);
+            return None;
+        }
+        let child = OpenCodeChild {
+            root_session_id: root_session_id.clone(),
+            title,
+            parent_id: Some(parent_id),
+            message_roles: HashMap::new(),
+            output: None,
+        };
+        children.insert(child_id.clone(), child.clone());
+        return Some((
+            root_session_id,
+            opencode_agent_draft(
+                child_id,
+                child,
+                RuntimeAgentStatus::Running,
+                None,
+                None,
+                event_type,
+            ),
+        ));
+    }
+
+    let child_id = properties
+        .get("sessionID")
+        .or_else(|| properties.get("sessionId"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            properties
+                .get("part")
+                .and_then(Value::as_object)
+                .and_then(|part| part.get("sessionID").or_else(|| part.get("sessionId")))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            properties
+                .get("info")
+                .and_then(Value::as_object)
+                .and_then(|info| info.get("sessionID").or_else(|| info.get("sessionId")))
+                .and_then(Value::as_str)
+        })?;
+    let child = children.get_mut(child_id)?;
+    if event_type == "message.updated" {
+        let info = properties
+            .get("info")
+            .and_then(Value::as_object)
+            .unwrap_or(properties);
+        if let (Some(message_id), Some(role)) = (
+            info.get("id").and_then(Value::as_str),
+            info.get("role").and_then(Value::as_str),
+        ) {
+            child
+                .message_roles
+                .insert(message_id.to_string(), role.to_string());
+        }
+        return None;
+    }
+    if matches!(event_type, "message.part.updated" | "message.part.delta") {
+        let part = properties
+            .get("part")
+            .and_then(Value::as_object)
+            .unwrap_or(properties);
+        let message_id = part
+            .get("messageID")
+            .or_else(|| part.get("messageId"))
+            .or_else(|| properties.get("messageID"))
+            .or_else(|| properties.get("messageId"))
+            .and_then(Value::as_str);
+        let is_assistant = message_id
+            .and_then(|id| child.message_roles.get(id))
+            .is_some_and(|role| role == "assistant");
+        let is_text = part.get("type").and_then(Value::as_str) == Some("text")
+            || properties.get("field").and_then(Value::as_str) == Some("text");
+        if !is_assistant || !is_text {
+            return None;
+        }
+        let output = if event_type == "message.part.delta" {
+            let delta = properties.get("delta").and_then(Value::as_str)?;
+            child.output.get_or_insert_with(String::new).push_str(delta);
+            child.output.clone()
+        } else {
+            part.get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    child.output = Some(text.to_string());
+                    text.to_string()
+                })
+        };
+        let root = child.root_session_id.clone();
+        return output.map(|output| {
+            (
+                root,
+                opencode_agent_draft(
+                    child_id.to_string(),
+                    child.clone(),
+                    RuntimeAgentStatus::Running,
+                    None,
+                    Some(output),
+                    event_type,
+                ),
+            )
+        });
+    }
+    let status = match event_type {
+        "session.idle" => Some(RuntimeAgentStatus::Completed),
+        "session.error" => Some(RuntimeAgentStatus::Failed),
+        "session.status" => {
+            let status = properties
+                .get("status")
+                .and_then(Value::as_object)
+                .and_then(|status| status.get("type").or_else(|| status.get("status")))
+                .and_then(Value::as_str);
+            Some(match status {
+                Some("idle") => RuntimeAgentStatus::Completed,
+                Some("retry") => RuntimeAgentStatus::Waiting,
+                _ => RuntimeAgentStatus::Running,
+            })
+        }
+        _ => None,
+    }?;
+    let root = child.root_session_id.clone();
+    Some((
+        root,
+        opencode_agent_draft(
+            child_id.to_string(),
+            child.clone(),
+            status,
+            None,
+            child.output.clone(),
+            event_type,
+        ),
+    ))
+}
+
+fn opencode_agent_draft(
+    id: String,
+    child: OpenCodeChild,
+    status: RuntimeAgentStatus,
+    detail: Option<String>,
+    output: Option<String>,
+    event_type: &str,
+) -> ProviderEventDraft {
+    ProviderEventDraft::Payload {
+        kind: RuntimeEventKind::agent_activity(),
+        item_id: Some(format!("agent:{id}")),
+        request_id: None,
+        payload: RuntimeEventPayload {
+            agent: Some(RuntimeAgentActivity {
+                id,
+                parent_id: child.parent_id,
+                title: child.title,
+                role: None,
+                model: None,
+                status,
+                detail,
+                output,
+            }),
+            ..Default::default()
+        },
+        native_reference: Some(ProviderNativeReference {
+            protocol_name: "opencode-server".into(),
+            event_type: Some(event_type.into()),
+            ..Default::default()
+        }),
     }
 }
 
@@ -912,6 +1131,82 @@ mod browser_mcp_tests {
         assert_eq!(
             body["parts"],
             json!([{"type": "text", "text": "user prompt"}])
+        );
+    }
+    #[test]
+    fn child_session_creation_routes_to_parent_as_agent_activity() {
+        let value = json!({
+            "type": "session.created",
+            "properties": {"info": {"id": "child", "parentID": "parent", "title": "Explore"}}
+        });
+        let mut children = HashMap::new();
+        let (root, draft) =
+            opencode_child_draft(value.as_object().unwrap(), &mut children).unwrap();
+        assert_eq!(root, "parent");
+        let ProviderEventDraft::Payload { payload, .. } = draft else {
+            panic!()
+        };
+        assert_eq!(payload.agent.unwrap().title, "Explore");
+    }
+
+    #[test]
+    fn child_assistant_text_becomes_agent_output_and_survives_completion() {
+        let mut children = HashMap::new();
+        let created = json!({
+            "type": "session.created",
+            "properties": {"info": {"id": "child", "parentID": "parent", "title": "Explore"}}
+        });
+        opencode_child_draft(created.as_object().unwrap(), &mut children).unwrap();
+
+        let message = json!({
+            "type": "message.updated",
+            "properties": {"info": {
+                "id": "assistant-message", "sessionID": "child", "role": "assistant"
+            }}
+        });
+        assert!(opencode_child_draft(message.as_object().unwrap(), &mut children).is_none());
+
+        let refreshed_session = json!({
+            "type": "session.updated",
+            "properties": {"info": {
+                "id": "child", "parentID": "parent", "title": "Explore refreshed"
+            }}
+        });
+        assert!(
+            opencode_child_draft(refreshed_session.as_object().unwrap(), &mut children).is_none()
+        );
+
+        let part = json!({
+            "type": "message.part.updated",
+            "properties": {"part": {
+                "id": "text-part", "sessionID": "child", "messageID": "assistant-message",
+                "type": "text", "text": "Browser Annotation Test\nOPENCODE_OUTPUT_OK"
+            }}
+        });
+        let (_, output_draft) =
+            opencode_child_draft(part.as_object().unwrap(), &mut children).unwrap();
+        let ProviderEventDraft::Payload { payload, .. } = output_draft else {
+            panic!()
+        };
+        assert_eq!(
+            payload.agent.unwrap().output.as_deref(),
+            Some("Browser Annotation Test\nOPENCODE_OUTPUT_OK")
+        );
+
+        let idle = json!({
+            "type": "session.idle",
+            "properties": {"sessionID": "child"}
+        });
+        let (_, completed_draft) =
+            opencode_child_draft(idle.as_object().unwrap(), &mut children).unwrap();
+        let ProviderEventDraft::Payload { payload, .. } = completed_draft else {
+            panic!()
+        };
+        let agent = payload.agent.unwrap();
+        assert_eq!(agent.status, RuntimeAgentStatus::Completed);
+        assert_eq!(
+            agent.output.as_deref(),
+            Some("Browser Annotation Test\nOPENCODE_OUTPUT_OK")
         );
     }
 }

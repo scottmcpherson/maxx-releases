@@ -1634,6 +1634,45 @@ pub async fn provider_health(
             })
         }
     };
+    if profile.provider == ChatProvider::Cursor {
+        if let Err(message) = crate::engine::launch::verify_cursor_acp(&configuration).await {
+            return Ok(ProviderHealth {
+                profile_id,
+                state: "missing".into(),
+                executable_path: Some(configuration.executable.to_string_lossy().to_string()),
+                version: None,
+                message,
+            });
+        }
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            tokio::process::Command::new(&configuration.executable)
+                .arg("status")
+                .envs(&configuration.environment)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let authenticated = status.as_ref().is_some_and(|output| {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .to_ascii_lowercase();
+            output.status.success() && !text.contains("not logged in") && !text.contains("failed")
+        });
+        if !authenticated {
+            return Ok(ProviderHealth {
+                profile_id,
+                state: "authenticationRequired".into(),
+                executable_path: Some(configuration.executable.to_string_lossy().to_string()),
+                version: None,
+                message: "Cursor CLI is installed but not signed in. Run `cursor-agent login`, or start a Cursor turn and complete the browser handoff.".into(),
+            });
+        }
+    }
     let version = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         tokio::process::Command::new(&configuration.executable)

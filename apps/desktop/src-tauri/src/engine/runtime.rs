@@ -5,7 +5,8 @@
 
 use super::{
     acp::AcpEngine, claude::ClaudeEngine, codex::CodexEngine, opencode::OpenCodeEngine,
-    pi::PiEngine, DraftReceiver, ProviderEngine, ReconciledSessionTurn, SteerRequest, TurnRequest,
+    pi::PiEngine, DraftReceiver, ProviderEngine, ReconciledSessionTurn,
+    SteerRequest, TurnRequest,
 };
 use maxx_core::contract::*;
 use maxx_core::normalize::ProviderEventDraft;

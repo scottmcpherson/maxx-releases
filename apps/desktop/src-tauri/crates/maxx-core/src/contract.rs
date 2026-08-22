@@ -57,6 +57,7 @@ impl RuntimeEventKind {
     pub const FILE_CHANGE: &'static str = "file.change";
     pub const DIFF: &'static str = "diff";
     pub const TOOL: &'static str = "tool";
+    pub const AGENT_ACTIVITY: &'static str = "agent.activity";
     pub const USAGE: &'static str = "usage";
     pub const APPROVAL_REQUEST: &'static str = "request.approval";
     pub const USER_INPUT_REQUEST: &'static str = "request.user-input";
@@ -94,6 +95,9 @@ impl RuntimeEventKind {
     pub fn tool() -> Self {
         Self(Self::TOOL.into())
     }
+    pub fn agent_activity() -> Self {
+        Self(Self::AGENT_ACTIVITY.into())
+    }
     pub fn usage() -> Self {
         Self(Self::USAGE.into())
     }
@@ -130,6 +134,7 @@ impl RuntimeEventKind {
                 | Self::FILE_CHANGE
                 | Self::DIFF
                 | Self::TOOL
+                | Self::AGENT_ACTIVITY
                 | Self::USAGE
                 | Self::APPROVAL_REQUEST
                 | Self::USER_INPUT_REQUEST
@@ -561,6 +566,35 @@ pub struct RuntimeStructuredError {
     pub suggested_action: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeAgentStatus {
+    Pending,
+    Running,
+    Waiting,
+    Idle,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeAgentActivity {
+    pub id: String,
+    #[serde(rename = "parentID", skip_serializing_if = "Option::is_none", default)]
+    pub parent_id: Option<String>,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    pub status: RuntimeAgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub output: Option<String>,
+}
+
 /// A durable, provider-produced artifact that belongs to the event's thread.
 /// The canonical timeline stores only the scoped reference; binary contents
 /// stay in the owning runtime's artifact store and are loaded on demand.
@@ -618,6 +652,8 @@ pub struct RuntimeEventPayload {
     pub plan: Option<Vec<RuntimePlanStep>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool: Option<RuntimeToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub agent: Option<RuntimeAgentActivity>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub artifacts: Option<Vec<RuntimeArtifact>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]

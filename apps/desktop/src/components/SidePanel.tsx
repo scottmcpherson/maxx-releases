@@ -43,6 +43,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Icons } from "./Icons";
 import { ShellTerminalView } from "./ShellTerminalView";
 import { SideChatView } from "./SideChatView";
+import { AgentActivityView } from "./AgentActivityView";
+import { EventKind } from "../contract/types";
 
 const EMPTY_ANNOTATIONS: BrowserAnnotation[] = [];
 
@@ -89,6 +91,8 @@ export function SidePanel({
 }) {
   const pendingBrowserReveal = useAppStore((state) => state.pendingBrowserReveal);
   const consumeBrowserReveal = useAppStore((state) => state.consumeBrowserReveal);
+  const pendingAgentActivityReveal = useAppStore((state) => state.pendingAgentActivityReveal);
+  const consumeAgentActivityReveal = useAppStore((state) => state.consumeAgentActivityReveal);
   const pendingSideChatRequest = useAppStore((state) => state.pendingSideChatRequest);
   const consumeSideChatRequest = useAppStore((state) => state.consumeSideChatRequest);
   const createSideChat = useAppStore((state) => state.createSideChat);
@@ -121,6 +125,12 @@ export function SidePanel({
     () => project?.threads.filter((candidate) => candidate.parentThreadID === threadID && !candidate.agentID) ?? [],
     [project, threadID],
   );
+  const thread = useMemo(
+    () => project?.threads.find((candidate) => candidate.id === threadID),
+    [project, threadID],
+  );
+  const hasAgentActivity = Boolean(thread?.runtimeEvents.some((event) => event.kind === EventKind.agentActivity));
+  const agentTabID = `agents:${threadID}`;
   const sideChatThreadsByID = useMemo(
     () => new Map(sideChatThreads.map((candidate) => [candidate.id, candidate])),
     [sideChatThreads],
@@ -156,6 +166,18 @@ export function SidePanel({
   const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
   const [addMenuOpen, setAddMenuOpen] = useState(false);
 
+  const selectAgentsTab = useCallback(() => {
+    const tab: SidePanelTab = { id: agentTabID, type: "agents", title: "Subagents" };
+    selectedRef.current = null;
+    setPanelState((current) => ({
+      tabs: current.tabs.some((candidate) => candidate.id === tab.id)
+        ? current.tabs
+        : [...current.tabs, tab],
+      selectedTabID: tab.id,
+    }));
+    setSurfaceError(null);
+  }, [agentTabID]);
+
   const updateTabOverflow = useCallback(() => {
     const strip = tabStripRef.current;
     if (!strip) return;
@@ -174,6 +196,12 @@ export function SidePanel({
   useEffect(() => {
     persistSidePanelTabState(threadID, panelState);
   }, [panelState, threadID]);
+
+  useEffect(() => {
+    if (pendingAgentActivityReveal?.threadID !== threadID) return;
+    selectAgentsTab();
+    consumeAgentActivityReveal(threadID);
+  }, [consumeAgentActivityReveal, pendingAgentActivityReveal, selectAgentsTab, threadID]);
 
   useEffect(() => {
     if ((!terminalMode && selectedTabID) || !annotationMode) return;
@@ -218,11 +246,23 @@ export function SidePanel({
       next.map((tab) => tab.id),
       sideChatThreadIDs,
       next.find((tab) => tab.selected)?.id,
+      hasAgentActivity ? agentTabID : null,
     ));
     const tab = next.find((candidate) => candidate.id === selectedRef.current);
     if (tab && document.activeElement !== inputRef.current) setDraft(tab.url === "about:blank" ? "" : tab.url);
     return next;
-  }, [sideChatThreadIDs, threadID]);
+  }, [agentTabID, hasAgentActivity, sideChatThreadIDs, threadID]);
+
+  useEffect(() => {
+    if (!hasAgentActivity) return;
+    setPanelState((current) => reconcileSidePanelTabs(
+      current,
+      tabs.map((tab) => tab.id),
+      sideChatThreadIDs,
+      tabs.find((tab) => tab.selected)?.id,
+      agentTabID,
+    ));
+  }, [agentTabID, hasAgentActivity, sideChatThreadIDs, tabs]);
 
   const openTab = useCallback(async (url: string | null = null) => {
     setAddMenuOpen(false);
@@ -407,7 +447,7 @@ export function SidePanel({
       if (annotationTabRef.current === panelTab.id) annotationTabRef.current = null;
       if (panelTab.type === "browser") await ipc.browserUiCloseTab(panelTab.id);
       else if (panelTab.type === "terminal") await ipc.shellTerminalStop(panelTab.id, selectedHostID);
-      else if (project) await removeThread(project.id, panelTab.id);
+      else if (panelTab.type === "side-chat" && project) await removeThread(project.id, panelTab.id);
       const index = panelTabs.findIndex((tab) => tab.id === panelTab.id);
       const remaining = panelTabs.filter((tab) => tab.id !== panelTab.id);
       const next = remaining[Math.min(Math.max(0, index), remaining.length - 1)] ?? null;
@@ -533,6 +573,11 @@ export function SidePanel({
     setSurfaceError(null);
   };
 
+  const openAgentsTab = () => {
+    selectAgentsTab();
+    setAddMenuOpen(false);
+  };
+
   const openSideChatTab = useCallback(async (selection?: ChatTextSelection) => {
     if (!project) {
       setSurfaceError("The selected project is unavailable.");
@@ -641,6 +686,8 @@ export function SidePanel({
                 const browserTab = panelTab.type === "browser" ? browserTabsByID.get(panelTab.id) : null;
                 const title = panelTab.type === "terminal"
                   ? panelTab.title
+                  : panelTab.type === "agents"
+                    ? panelTab.title
                   : panelTab.type === "side-chat"
                     ? sideChatThreadsByID.get(panelTab.id)?.title || panelTab.title
                     : browserTab?.title || DEFAULT_BROWSER_TITLE;
@@ -686,6 +733,8 @@ export function SidePanel({
                     }}>
                     {panelTab.type === "terminal"
                       ? <Icons.terminal size={12} />
+                      : panelTab.type === "agents"
+                        ? <Icons.agent size={12} />
                       : panelTab.type === "side-chat"
                         ? <Icons.bubble size={12} />
                         : <Icons.globe size={12} />}
@@ -719,6 +768,9 @@ export function SidePanel({
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => void openSideChatTab()}>
                     <Icons.bubble /><span>Side chat</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={openAgentsTab}>
+                    <Icons.agent /><span>Subagents</span>
                   </DropdownMenuItem>
                 </DropdownMenuGroup>
               </DropdownMenuContent>
@@ -828,6 +880,13 @@ export function SidePanel({
                 <span className="text-xs font-normal text-muted-foreground">Ask with this chat’s context</span>
               </span>
             </Button>
+            <Button className="min-h-20 w-full justify-start gap-4 rounded-xl px-4 py-3 text-left whitespace-normal" variant="card" onClick={openAgentsTab}>
+              <Icons.agent className="size-5" data-icon="inline-start" />
+              <span className="flex min-w-0 flex-col items-start gap-0.5">
+                <strong className="font-semibold text-foreground">Subagents</strong>
+                <span className="text-xs font-normal text-muted-foreground">Watch native subagent activity</span>
+              </span>
+            </Button>
           </EmptyContent>
         </Empty>
       )}
@@ -859,6 +918,9 @@ export function SidePanel({
               : tab),
           }))}
         />
+      )}
+      {selectedPanelTab?.type === "agents" && thread && (
+        <AgentActivityView provider={thread.provider} events={thread.runtimeEvents} />
       )}
     </aside>
   );

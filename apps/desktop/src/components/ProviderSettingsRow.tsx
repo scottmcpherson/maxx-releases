@@ -153,6 +153,22 @@ export function ProviderSettingsRow({
               </AlertDescription>
             </Alert>
           )}
+          {profile.provider === "cursor" && (
+            <Alert>
+              <AlertTitle>Cursor runs through its official ACP CLI.</AlertTitle>
+              <AlertDescription>
+                Maxx launches <code>cursor-agent acp</code>. This is separate from the Grok <code>agent</code> command; authenticate it once with <code>cursor-agent login</code> if needed.
+              </AlertDescription>
+            </Alert>
+          )}
+          {profile.provider === "cursor" && health?.state === "authenticationRequired" && (
+            <Alert>
+              <AlertTitle>Cursor CLI sign-in required.</AlertTitle>
+              <AlertDescription>
+                Run <code>cursor-agent login</code>, or begin a Cursor turn and complete the official browser handoff. Cursor Desktop authentication does not automatically sign in the CLI.
+              </AlertDescription>
+            </Alert>
+          )}
           {health?.state === "missing" && (
             <Alert>
               <AlertTitle>{profile.displayName} is not available.</AlertTitle>

@@ -138,6 +138,72 @@ async fn discover_models(
     }
 }
 
+async fn discover_cursor_list(
+    executable: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    working_directory: Option<&str>,
+) -> Result<Vec<ProviderModelOption>, String> {
+    let mut command = Command::new(executable);
+    command
+        .arg("--list-models")
+        .envs(env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = working_directory {
+        command.current_dir(cwd);
+    }
+    let output = timeout(Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "Cursor model discovery timed out".to_string())?
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            "Cursor --list-models failed".into()
+        } else {
+            detail
+        });
+    }
+    parse_cursor_list_models(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn parse_cursor_list_models(stdout: &str) -> Result<Vec<ProviderModelOption>, String> {
+    let mut models = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.eq_ignore_ascii_case("Available models") {
+            continue;
+        }
+        let Some((id, rest)) = line.split_once(" - ") else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let display = rest.split(" (").next().unwrap_or(rest).trim().to_string();
+        let is_default = rest.to_ascii_lowercase().contains("default")
+            || id.eq_ignore_ascii_case("auto")
+            || id.eq_ignore_ascii_case("default");
+        models.push(ProviderModelOption {
+            model: id.to_string(),
+            display_name: if display.is_empty() {
+                humanize_model_id(id)
+            } else {
+                display
+            },
+            description: None,
+            is_default,
+            effort_levels: Vec::new(),
+        });
+    }
+    if models.is_empty() {
+        return Err("Cursor returned no models".into());
+    }
+    Ok(models)
+}
+
 fn resolve_discovery_working_directory(
     working_directory: Option<&str>,
 ) -> Result<Option<PathBuf>, String> {
@@ -251,68 +317,6 @@ pub fn parse_grok_models(stdout: &str) -> Result<Vec<ProviderModelOption>, Strin
             }
         })
         .collect();
-    Ok(models)
-}
-
-async fn discover_cursor_list(
-    executable: &std::path::Path,
-    env: &std::collections::HashMap<String, String>,
-    working_directory: Option<&str>,
-) -> Result<Vec<ProviderModelOption>, String> {
-    let mut command = Command::new(executable);
-    command
-        .arg("--list-models")
-        .envs(env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(cwd) = working_directory {
-        command.current_dir(cwd);
-    }
-    let output = timeout(Duration::from_secs(15), command.output())
-        .await
-        .map_err(|_| "Cursor model discovery timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Cursor --list-models failed".into());
-    }
-    parse_cursor_list_models(&String::from_utf8_lossy(&output.stdout))
-}
-
-pub fn parse_cursor_list_models(stdout: &str) -> Result<Vec<ProviderModelOption>, String> {
-    let mut models = Vec::new();
-    for raw in stdout.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.eq_ignore_ascii_case("Available models") {
-            continue;
-        }
-        // "id - Display Name" or "id - Display (current, default)"
-        let Some((id, rest)) = line.split_once(" - ") else {
-            continue;
-        };
-        let id = id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        let display = rest.split(" (").next().unwrap_or(rest).trim().to_string();
-        let is_default = rest.to_ascii_lowercase().contains("default")
-            || id.eq_ignore_ascii_case("auto")
-            || id.eq_ignore_ascii_case("default");
-        models.push(ProviderModelOption {
-            model: id.to_string(),
-            display_name: if display.is_empty() {
-                humanize_model_id(id)
-            } else {
-                display
-            },
-            description: None,
-            is_default,
-            effort_levels: Vec::new(),
-        });
-    }
-    if models.is_empty() {
-        return Err("Cursor returned no models".into());
-    }
     Ok(models)
 }
 

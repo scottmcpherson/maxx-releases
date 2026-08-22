@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
+import { buildAgentRuns, isAgentActive } from "../contract/agentActivity";
 import { ChatProject, ChatThread, EventKind, isChatsProject, projectName, providerDisplayName } from "../contract/types";
 import { useAppStore } from "../store/appStore";
 import { summaryToggleAction, summaryToggleActive } from "../summary";
@@ -6,6 +7,7 @@ import { beginWindowDrag } from "../windowDrag";
 import { GitEnvironment } from "./GitEnvironment";
 import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { Separator } from "./ui/separator";
@@ -16,6 +18,10 @@ function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread
   const fileEvents = thread.runtimeEvents.filter((event) => event.kind === EventKind.fileChange);
   const changedFiles = new Set(fileEvents.flatMap((event) => event.payload.files?.map((file) => file.path) ?? [])).size;
   const pendingRequests = thread.interactionRequests.filter((request) => request.status === "pending").length;
+  const agentRuns = useMemo(() => buildAgentRuns(thread.runtimeEvents), [thread.runtimeEvents]);
+  const activeAgentCount = agentRuns.filter((run) => isAgentActive(run.status)).length;
+  const doneAgentCount = agentRuns.length - activeAgentCount;
+  const revealAgentActivity = useAppStore((state) => state.revealAgentActivity);
   const rowClass = "grid min-h-7 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-2 text-xs";
   const valueClass = "max-w-24 truncate text-[0.65625rem] tabular-nums text-muted-foreground";
   const headingClass = "mb-1.5 text-[0.6875rem] font-medium text-muted-foreground";
@@ -41,6 +47,35 @@ function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread
         <div className={rowClass}><Icons.activity size={14} aria-hidden="true" /><span>Requests</span><span className={valueClass}>{pendingRequests}</span></div>
       </section>
       <Separator />
+      {agentRuns.length > 0 && (
+        <>
+          <section className="py-2.5">
+            <h3 className={headingClass}>Subagents</h3>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="w-full justify-start px-1"
+              aria-label={`Open Subagents, ${activeAgentCount > 0 ? `${activeAgentCount} active` : `${doneAgentCount} done`}`}
+              onClick={() => revealAgentActivity(thread.id)}
+            >
+              <Badge
+                variant={activeAgentCount > 0 ? "default" : "secondary"}
+                className="size-5 rounded-full p-0"
+                aria-hidden="true"
+              >
+                <Icons.agent />
+              </Badge>
+              <span className="min-w-0 flex-1 truncate text-left">
+                {activeAgentCount > 0 && `${activeAgentCount} active`}
+                {activeAgentCount > 0 && doneAgentCount > 0 && " · "}
+                {doneAgentCount > 0 && `${doneAgentCount} done`}
+              </span>
+              <Icons.chevronRight data-icon="inline-end" />
+            </Button>
+          </section>
+          <Separator />
+        </>
+      )}
       <section className="py-2.5">
         <h3 className={headingClass}>Session</h3>
         <p className="text-xs leading-snug text-muted-foreground">{thread.providerSessionID ? `Session ${thread.providerSessionID.slice(0, 18)}` : "A provider session starts with the first prompt."}</p>

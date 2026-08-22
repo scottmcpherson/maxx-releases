@@ -19,6 +19,7 @@ function seedThreadPanels(threadID: string | null = "thread-a") {
     selectedThreadID: threadID,
     browserOpen: true,
     pendingBrowserReveal: null,
+    pendingAgentActivityReveal: null,
     pendingSideChatRequest: null,
     openSideThreadID: "side-thread",
     summaryPopoverOpen: true,
@@ -36,6 +37,7 @@ afterEach(() => {
     browserOpen: false,
     automationsOpen: false,
     pendingBrowserReveal: null,
+    pendingAgentActivityReveal: null,
     pendingSideChatRequest: null,
     openSideThreadID: null,
     summaryPopoverOpen: false,
@@ -799,6 +801,28 @@ describe("thread-scoped panels", () => {
 
     useAppStore.getState().consumeBrowserReveal("tab-a");
     expect(useAppStore.getState().pendingBrowserReveal).toBeNull();
+  });
+
+  it("reveals subagent activity only for the selected thread", () => {
+    seedThreadPanels();
+    useAppStore.setState({ browserOpen: false, summaryPopoverOpen: true });
+
+    useAppStore.getState().revealAgentActivity("thread-b");
+    expect(useAppStore.getState()).toMatchObject({
+      browserOpen: false,
+      pendingAgentActivityReveal: null,
+      summaryPopoverOpen: true,
+    });
+
+    useAppStore.getState().revealAgentActivity("thread-a");
+    expect(useAppStore.getState()).toMatchObject({
+      browserOpen: true,
+      pendingAgentActivityReveal: { threadID: "thread-a" },
+      summaryPopoverOpen: false,
+    });
+
+    useAppStore.getState().consumeAgentActivityReveal("thread-a");
+    expect(useAppStore.getState().pendingAgentActivityReveal).toBeNull();
   });
 });
 

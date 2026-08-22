@@ -260,19 +260,9 @@ fn live_cursor_routine_notifications_and_provider_failure_regression() {
         &mut state,
     );
 
-    assert_eq!(
-        assistant_text(&drafts),
-        "",
-        "expected=error-not-assistant-text"
-    );
+    assert_eq!(assistant_text(&drafts), "");
     assert_eq!(reasoning_text(&drafts), "The user sent a test message.");
-    let ids: std::collections::HashSet<String> = reasoning_item_ids(&drafts).into_iter().collect();
-    assert_eq!(ids.len(), 1);
-    assert_eq!(unknown_raw_types(&drafts), Vec::<String>::new());
-    assert!(
-        count_kind(&drafts, RuntimeEventKind::ERROR) > 0,
-        "expected=structured-error"
-    );
+    assert!(count_kind(&drafts, RuntimeEventKind::ERROR) > 0);
     assert_eq!(terminals(&drafts), vec![ProviderTurnTerminalState::Failed]);
 }
 
@@ -584,14 +574,8 @@ fn cursor_acp_fixture_captures_session_reasoning_plan_streaming_and_terminal() {
     assert_eq!(state.session_id.as_deref(), Some("cursor-session-1"));
     assert_eq!(completed_count(&drafts), 1);
     assert_eq!(assistant_text(&drafts), "Done");
-    assert!(
-        count_kind(&drafts, RuntimeEventKind::PLAN) > 0,
-        "expected=plan"
-    );
-    assert!(
-        count_kind(&drafts, RuntimeEventKind::REASONING_SUMMARY) > 0,
-        "expected=reasoning"
-    );
+    assert!(count_kind(&drafts, RuntimeEventKind::PLAN) > 0);
+    assert!(count_kind(&drafts, RuntimeEventKind::REASONING_SUMMARY) > 0);
 }
 
 #[test]

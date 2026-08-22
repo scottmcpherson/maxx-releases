@@ -70,6 +70,32 @@ describe("side panel tabs", () => {
       .toEqual(["browser-1", "terminal-1", "browser-2", "chat-1"]);
   });
 
+  it("adds and preserves the passive agents tab when activity exists", () => {
+    const state = reconcileSidePanelTabs(
+      { tabs: [], selectedTabID: null },
+      [],
+      [],
+      null,
+      "agents:thread",
+    );
+    expect(state).toEqual({
+      tabs: [{ id: "agents:thread", type: "agents", title: "Subagents" }],
+      selectedTabID: "agents:thread",
+    });
+    expect(reconcileSidePanelTabs(state, [], [], null, null)).toEqual(state);
+  });
+
+  it("normalizes a persisted agents tab to the unambiguous subagents label", () => {
+    expect(reconcileSidePanelTabs({
+      tabs: [{ id: "agents:thread", type: "agents", title: "Agents" }],
+      selectedTabID: "agents:thread",
+    }, [], [], null, null).tabs[0]).toEqual({
+      id: "agents:thread",
+      type: "agents",
+      title: "Subagents",
+    });
+  });
+
   it("ignores malformed stored records", () => {
     const storage = memoryStorage(JSON.stringify({
       tabs: [null, { id: "", type: "browser" }, { id: "terminal", type: "terminal" }],

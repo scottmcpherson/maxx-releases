@@ -60,11 +60,69 @@ pub struct NormalizerState {
     pub streamed_assistant_item_ids: HashSet<String>,
     pub streamed_reasoning_item_ids: HashSet<String>,
     pub pending_terminal_state: Option<ProviderTurnTerminalState>,
+    pub agents: HashMap<String, RuntimeAgentActivity>,
     /// Context window of the session's active model, captured from ACP
     /// `session/new` / `session/load` responses (`models.availableModels[].
     /// _meta.totalContextTokens`). Stamped onto prompt-response usage events.
     pub context_window: Option<i64>,
     acp_tools: HashMap<String, AcpToolState>,
+    omp_agent_ids: HashMap<String, String>,
+}
+
+impl NormalizerState {
+    pub fn active_agent_ids(&self) -> Vec<String> {
+        self.agents
+            .values()
+            .filter(|agent| {
+                matches!(
+                    agent.status,
+                    RuntimeAgentStatus::Pending
+                        | RuntimeAgentStatus::Running
+                        | RuntimeAgentStatus::Waiting
+                )
+            })
+            .map(|agent| agent.id.clone())
+            .collect()
+    }
+
+    fn agent_activity(
+        &mut self,
+        id: String,
+        title: Option<String>,
+        role: Option<String>,
+        model: Option<String>,
+        status: RuntimeAgentStatus,
+        detail: Option<String>,
+        output: Option<String>,
+        parent_id: Option<String>,
+        reference: ProviderNativeReference,
+    ) -> ProviderEventDraft {
+        let previous = self.agents.get(&id);
+        let agent = RuntimeAgentActivity {
+            id: id.clone(),
+            parent_id: parent_id.or_else(|| previous.and_then(|agent| agent.parent_id.clone())),
+            title: title
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| previous.map(|agent| agent.title.clone()))
+                .unwrap_or_else(|| "Agent".into()),
+            role: role.or_else(|| previous.and_then(|agent| agent.role.clone())),
+            model: model.or_else(|| previous.and_then(|agent| agent.model.clone())),
+            status,
+            detail: detail.or_else(|| previous.and_then(|agent| agent.detail.clone())),
+            output: output.or_else(|| previous.and_then(|agent| agent.output.clone())),
+        };
+        self.agents.insert(id.clone(), agent.clone());
+        payload_draft(
+            RuntimeEventKind::agent_activity(),
+            Some(format!("agent:{id}")),
+            None,
+            RuntimeEventPayload {
+                agent: Some(agent),
+                ..Default::default()
+            },
+            Some(reference),
+        )
+    }
 }
 
 impl NormalizerState {
@@ -647,6 +705,43 @@ fn normalize_claude(
 
     match message_type {
         "system" => {
+            let subtype = s(object, &["subtype"]);
+            if matches!(
+                subtype.as_deref(),
+                Some("task_started" | "task_progress" | "task_updated" | "task_notification")
+            ) {
+                let Some(task_id) = s(object, &["task_id"]) else {
+                    return Ok(events);
+                };
+                let patch = object.get("patch").and_then(Value::as_object);
+                let native_status = patch
+                    .and_then(|value| s(value, &["status"]))
+                    .or_else(|| s(object, &["status"]));
+                let status = match subtype.as_deref() {
+                    Some("task_started" | "task_progress") => RuntimeAgentStatus::Running,
+                    Some("task_notification") => {
+                        agent_status(native_status.as_deref(), RuntimeAgentStatus::Completed)
+                    }
+                    Some("task_updated") => {
+                        agent_status(native_status.as_deref(), RuntimeAgentStatus::Running)
+                    }
+                    _ => RuntimeAgentStatus::Running,
+                };
+                let detail = s(object, &["summary", "description"])
+                    .or_else(|| patch.and_then(|value| s(value, &["error", "description"])));
+                events.push(state.agent_activity(
+                    task_id,
+                    s(object, &["description"]),
+                    s(object, &["subagent_type"]),
+                    s(object, &["model"]),
+                    status,
+                    detail,
+                    s(object, &["result", "output_file"]),
+                    None,
+                    reference,
+                ));
+                return Ok(events);
+            }
             if let Some(exit_code) = i(object, &["exit_code"]).filter(|&c| c != 0) {
                 let _ = exit_code;
                 events.push(payload_draft(
@@ -1070,12 +1165,13 @@ fn normalize_acp(
                 | "config_option_update"
                 | "session_info_update"
                 | "user_message_chunk" => Ok(Vec::new()),
-                "tool_call" | "tool_call_update" => Ok(vec![normalize_acp_tool_update(
+                "tool_call" | "tool_call_update" => Ok(normalize_acp_tool_update(
                     update,
                     update_type == "tool_call",
+                    provider,
                     state,
                     reference,
-                )]),
+                )),
                 "plan" => Ok(vec![payload_draft(
                     RuntimeEventKind::plan(),
                     None,
@@ -1101,6 +1197,82 @@ fn normalize_acp(
         }
     }
     match method {
+        "cursor/task" if provider == ChatProvider::Cursor => {
+            let Some(agent_id) = s(params, &["toolCallId"]) else {
+                return Ok(Vec::new());
+            };
+            let tool = state.acp_tools.get(&agent_id).cloned().unwrap_or_default();
+            let role = params.get("subagentType").and_then(cursor_subagent_type);
+            return Ok(vec![state.agent_activity(
+                agent_id,
+                s(params, &["description"]),
+                role,
+                s(params, &["model"]),
+                RuntimeAgentStatus::Completed,
+                s(params, &["prompt"]),
+                cursor_task_output(tool.output.as_deref()),
+                None,
+                reference,
+            )]);
+        }
+        "_hermes/delegation" if provider == ChatProvider::Hermes => {
+            let Some(agent_id) = s(params, &["agentId"]) else {
+                return Ok(Vec::new());
+            };
+            let status = agent_status(
+                s(params, &["status"]).as_deref(),
+                RuntimeAgentStatus::Running,
+            );
+            return Ok(vec![state.agent_activity(
+                agent_id,
+                None,
+                Some("delegate".into()),
+                s(params, &["model"]),
+                status,
+                s(params, &["goal"]),
+                s(params, &["output"]),
+                None,
+                reference,
+            )]);
+        }
+        "_openclaw/task" if provider == ChatProvider::Openclaw => {
+            let task = params
+                .get("task")
+                .and_then(Value::as_object)
+                .unwrap_or(params);
+            let Some(agent_id) = s(task, &["runId", "taskId", "id"]) else {
+                return Ok(Vec::new());
+            };
+            let status = agent_status(s(task, &["status"]).as_deref(), RuntimeAgentStatus::Pending);
+            let terminal = !matches!(
+                status,
+                RuntimeAgentStatus::Pending
+                    | RuntimeAgentStatus::Running
+                    | RuntimeAgentStatus::Waiting
+            );
+            let detail = if terminal {
+                s(task, &["error"])
+            } else {
+                s(task, &["progressSummary", "error"])
+            };
+            let output = terminal
+                .then(|| s(task, &["progressSummary", "terminalSummary", "error"]))
+                .flatten();
+            let title = (!state.agents.contains_key(&agent_id))
+                .then(|| s(task, &["title"]))
+                .flatten();
+            return Ok(vec![state.agent_activity(
+                agent_id,
+                title,
+                s(task, &["agentId", "kind"]),
+                s(task, &["model"]),
+                status,
+                detail,
+                output,
+                s(task, &["parentRunId"]),
+                reference,
+            )]);
+        }
         "_x.ai/mcp/init_progress"
         | "_x.ai/mcp_initialized"
         | "_x.ai/queue/changed"
@@ -1237,9 +1409,10 @@ fn normalize_acp(
 fn normalize_acp_tool_update(
     update: &Object,
     is_start: bool,
+    provider: ChatProvider,
     state: &mut NormalizerState,
     reference: ProviderNativeReference,
-) -> ProviderEventDraft {
+) -> Vec<ProviderEventDraft> {
     let native_item_id = s(update, &["toolCallId"]);
     let mut tool = if is_start {
         AcpToolState::default()
@@ -1307,7 +1480,480 @@ fn normalize_acp_tool_update(
     if let Some(id) = &native_item_id {
         state.acp_tools.insert(id.clone(), tool.clone());
     }
-    acp_tool_draft(native_item_id, tool, reference)
+    let mut drafts = vec![acp_tool_draft(
+        native_item_id.clone(),
+        tool.clone(),
+        reference.clone(),
+    )];
+    let title = tool.title.clone().unwrap_or_default();
+    let lowered = title.to_lowercase();
+    if provider == ChatProvider::Grok {
+        drafts.extend(grok_subagent_drafts(
+            native_item_id.as_deref(),
+            &tool,
+            state,
+            &reference,
+        ));
+        return drafts;
+    }
+    if provider == ChatProvider::Omp {
+        drafts.extend(omp_subagent_drafts(
+            native_item_id.as_deref(),
+            &tool,
+            state,
+            &reference,
+        ));
+        return drafts;
+    }
+    if provider == ChatProvider::Cursor {
+        let input = parsed_json_object(tool.input.as_deref());
+        let role = input
+            .as_ref()
+            .and_then(|value| {
+                value
+                    .get("subagentType")
+                    .or_else(|| value.get("subagent_type"))
+            })
+            .and_then(cursor_subagent_type);
+        let is_agent_tool = role.is_some()
+            || lowered == "task"
+            || lowered.contains("subagent")
+            || lowered.starts_with("explore");
+        if is_agent_tool {
+            let id = native_item_id
+                .clone()
+                .unwrap_or_else(|| format!("cursor:{title}"));
+            let status = match tool.state.unwrap_or(RuntimeItemState::Running) {
+                RuntimeItemState::Pending => RuntimeAgentStatus::Pending,
+                RuntimeItemState::Running => RuntimeAgentStatus::Running,
+                RuntimeItemState::Waiting => RuntimeAgentStatus::Waiting,
+                RuntimeItemState::Completed => RuntimeAgentStatus::Completed,
+                RuntimeItemState::Cancelled => RuntimeAgentStatus::Cancelled,
+                RuntimeItemState::Failed => RuntimeAgentStatus::Failed,
+            };
+            drafts.push(
+                state.agent_activity(
+                    id,
+                    input
+                        .as_ref()
+                        .and_then(|value| s(value, &["description", "name"]))
+                        .or_else(|| (!title.is_empty()).then_some(title)),
+                    role,
+                    input.as_ref().and_then(|value| s(value, &["model"])),
+                    status,
+                    input
+                        .as_ref()
+                        .and_then(|value| s(value, &["prompt", "task"])),
+                    cursor_task_output(tool.output.as_deref()),
+                    None,
+                    reference,
+                ),
+            );
+        }
+        return drafts;
+    }
+    if provider == ChatProvider::Openclaw
+        && (lowered == "sessions_spawn" || lowered.starts_with("sessions_spawn:"))
+    {
+        let input = parsed_json_object(tool.input.as_deref());
+        let output = parsed_json_object(tool.output.as_deref());
+        if let Some(run_id) = output
+            .as_ref()
+            .and_then(|value| s(value, &["runId", "run_id"]))
+        {
+            let native_status = output.as_ref().and_then(|value| s(value, &["status"]));
+            let status = match native_status.as_deref() {
+                Some("accepted") => RuntimeAgentStatus::Running,
+                Some("cancelled" | "canceled") => RuntimeAgentStatus::Cancelled,
+                Some("error" | "failed" | "timeout" | "timed_out") => RuntimeAgentStatus::Failed,
+                _ => RuntimeAgentStatus::Running,
+            };
+            let task = input
+                .as_ref()
+                .and_then(|value| s(value, &["task", "label", "prompt"]))
+                .or_else(|| {
+                    output
+                        .as_ref()
+                        .and_then(|value| s(value, &["taskName", "task_name"]))
+                });
+            let error = output.as_ref().and_then(|value| s(value, &["error"]));
+            drafts.push(
+                state.agent_activity(
+                    run_id,
+                    task.clone().or_else(|| {
+                        title
+                            .split_once(':')
+                            .map(|(_, value)| value.trim().to_string())
+                    }),
+                    input
+                        .as_ref()
+                        .and_then(|value| s(value, &["agentId", "agent", "role"])),
+                    output
+                        .as_ref()
+                        .and_then(|value| s(value, &["model", "modelId"]))
+                        .or_else(|| {
+                            input
+                                .as_ref()
+                                .and_then(|value| s(value, &["model", "modelId"]))
+                        }),
+                    status,
+                    error.clone().or(task),
+                    (status == RuntimeAgentStatus::Failed)
+                        .then_some(error)
+                        .flatten(),
+                    None,
+                    reference,
+                ),
+            );
+        }
+        return drafts;
+    }
+    let is_agent_tool = provider == ChatProvider::Hermes
+        && (lowered.starts_with("delegate:")
+            || lowered == "delegate task"
+            || lowered == "delegate_task");
+    if is_agent_tool {
+        let id = native_item_id.unwrap_or_else(|| format!("{}:{title}", provider.raw_value()));
+        if let Some(goals) = hermes_dispatched_goals(tool.output.as_deref()) {
+            for (index, goal) in goals.into_iter().enumerate() {
+                drafts.push(state.agent_activity(
+                    if index == 0 {
+                        id.clone()
+                    } else {
+                        format!("{id}:{index}")
+                    },
+                    Some(if index == 0 {
+                        if title.is_empty() {
+                            "Delegated work".into()
+                        } else {
+                            title.clone()
+                        }
+                    } else {
+                        format!("Hermes subagent {}", index + 1)
+                    }),
+                    Some("delegate".into()),
+                    None,
+                    RuntimeAgentStatus::Running,
+                    Some(goal),
+                    None,
+                    None,
+                    reference.clone(),
+                ));
+            }
+            return drafts;
+        }
+        let status = match tool.state.unwrap_or(RuntimeItemState::Completed) {
+            RuntimeItemState::Pending => RuntimeAgentStatus::Pending,
+            RuntimeItemState::Running => RuntimeAgentStatus::Running,
+            RuntimeItemState::Waiting => RuntimeAgentStatus::Waiting,
+            RuntimeItemState::Completed => RuntimeAgentStatus::Completed,
+            RuntimeItemState::Cancelled => RuntimeAgentStatus::Cancelled,
+            RuntimeItemState::Failed => RuntimeAgentStatus::Failed,
+        };
+        drafts.push(state.agent_activity(
+            id,
+            Some(if title.is_empty() {
+                "Delegated work".into()
+            } else {
+                title
+            }),
+            Some("delegate".into()),
+            None,
+            status,
+            tool.input,
+            tool.output,
+            None,
+            reference,
+        ));
+    }
+    drafts
+}
+
+fn grok_subagent_drafts(
+    native_item_id: Option<&str>,
+    tool: &AcpToolState,
+    state: &mut NormalizerState,
+    reference: &ProviderNativeReference,
+) -> Vec<ProviderEventDraft> {
+    let Some(input) = parsed_json_object(tool.input.as_deref()) else {
+        return Vec::new();
+    };
+    let variant = s(&input, &["variant"]);
+    if variant.as_deref() == Some("Task") {
+        let Some(agent_id) = tool
+            .output
+            .as_deref()
+            .and_then(|output| labeled_line(output, "subagent_id:"))
+        else {
+            return Vec::new();
+        };
+        let status = match tool.state {
+            Some(RuntimeItemState::Failed) => RuntimeAgentStatus::Failed,
+            Some(RuntimeItemState::Cancelled) => RuntimeAgentStatus::Cancelled,
+            _ => RuntimeAgentStatus::Running,
+        };
+        return vec![state.agent_activity(
+            agent_id,
+            s(&input, &["description"]),
+            s(&input, &["subagent_type"]),
+            None,
+            status,
+            s(&input, &["prompt"]),
+            None,
+            None,
+            reference.clone(),
+        )];
+    }
+
+    if variant.as_deref() != Some("TaskOutput") {
+        return Vec::new();
+    }
+    let task_ids = input
+        .get("task_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let result = parsed_json_object(tool.output.as_deref())
+        .and_then(|output| output.get("Result").and_then(Value::as_object).cloned());
+    if let Some(result) = result {
+        let Some(agent_id) = s(&result, &["task_id"]).or_else(|| task_ids.first().cloned()) else {
+            return Vec::new();
+        };
+        let status = agent_status(
+            s(&result, &["status"]).as_deref(),
+            RuntimeAgentStatus::Completed,
+        );
+        let output = s(&result, &["output"]).map(|output| {
+            output
+                .split("\n\n<subagent_meta>")
+                .next()
+                .unwrap_or(&output)
+                .trim()
+                .to_string()
+        });
+        return vec![state.agent_activity(
+            agent_id,
+            None,
+            None,
+            None,
+            status,
+            None,
+            output,
+            None,
+            reference.clone(),
+        )];
+    }
+
+    if matches!(
+        tool.state,
+        Some(RuntimeItemState::Pending | RuntimeItemState::Running | RuntimeItemState::Waiting)
+    ) {
+        return task_ids
+            .into_iter()
+            .map(|agent_id| {
+                state.agent_activity(
+                    agent_id,
+                    None,
+                    None,
+                    None,
+                    RuntimeAgentStatus::Waiting,
+                    None,
+                    None,
+                    None,
+                    reference.clone(),
+                )
+            })
+            .collect();
+    }
+
+    let _ = native_item_id;
+    Vec::new()
+}
+
+fn omp_subagent_drafts(
+    native_item_id: Option<&str>,
+    tool: &AcpToolState,
+    state: &mut NormalizerState,
+    reference: &ProviderNativeReference,
+) -> Vec<ProviderEventDraft> {
+    let Some(input) = parsed_json_object(tool.input.as_deref()) else {
+        return Vec::new();
+    };
+    if let Some(tasks) = input.get("tasks").and_then(Value::as_array) {
+        let call_id = native_item_id.unwrap_or("task");
+        return tasks
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|task| {
+                let name = s(task, &["name"])?;
+                let agent_id = format!("{call_id}:{name}");
+                state.omp_agent_ids.insert(name.clone(), agent_id.clone());
+                let status = match tool.state {
+                    Some(RuntimeItemState::Pending) => RuntimeAgentStatus::Pending,
+                    Some(RuntimeItemState::Failed) => RuntimeAgentStatus::Failed,
+                    Some(RuntimeItemState::Cancelled) => RuntimeAgentStatus::Cancelled,
+                    _ => RuntimeAgentStatus::Running,
+                };
+                Some(state.agent_activity(
+                    agent_id,
+                    Some(name),
+                    s(task, &["agent"]),
+                    None,
+                    status,
+                    s(task, &["task"]),
+                    None,
+                    None,
+                    reference.clone(),
+                ))
+            })
+            .collect();
+    }
+
+    if s(&input, &["op"]).as_deref() != Some("wait") {
+        return Vec::new();
+    }
+    let results = tool
+        .output
+        .as_deref()
+        .map(omp_task_results)
+        .unwrap_or_default();
+    if !results.is_empty() {
+        return results
+            .into_iter()
+            .map(|result| {
+                let agent_id = state
+                    .omp_agent_ids
+                    .get(&result.id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("omp:{}", result.id));
+                state.agent_activity(
+                    agent_id,
+                    Some(result.id),
+                    None,
+                    None,
+                    agent_status(Some(&result.status), RuntimeAgentStatus::Completed),
+                    None,
+                    result.output,
+                    None,
+                    reference.clone(),
+                )
+            })
+            .collect();
+    }
+
+    let jobs = parsed_json_object(tool.output.as_deref())
+        .and_then(|output| output.get("details").and_then(Value::as_object).cloned())
+        .and_then(|details| details.get("jobs").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    if !jobs.is_empty() {
+        return jobs
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|job| {
+                let id = s(job, &["id"])?;
+                let agent_id = state
+                    .omp_agent_ids
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("omp:{id}"));
+                Some(state.agent_activity(
+                    agent_id,
+                    s(job, &["label"]).or_else(|| Some(id)),
+                    None,
+                    s(job, &["resolvedModel"]),
+                    agent_status(s(job, &["status"]).as_deref(), RuntimeAgentStatus::Waiting),
+                    None,
+                    None,
+                    None,
+                    reference.clone(),
+                ))
+            })
+            .collect();
+    }
+
+    input
+        .get("ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|id| {
+            let agent_id = state
+                .omp_agent_ids
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("omp:{id}"));
+            state.agent_activity(
+                agent_id,
+                Some(id.to_string()),
+                None,
+                None,
+                RuntimeAgentStatus::Waiting,
+                None,
+                None,
+                None,
+                reference.clone(),
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct OmpTaskResult {
+    id: String,
+    status: String,
+    output: Option<String>,
+}
+
+fn omp_task_results(text: &str) -> Vec<OmpTaskResult> {
+    let mut remaining = text;
+    let mut results = Vec::new();
+    while let Some(start) = remaining.find("<task-result ") {
+        remaining = &remaining[start + "<task-result ".len()..];
+        let Some(header_end) = remaining.find('>') else {
+            break;
+        };
+        let header = &remaining[..header_end];
+        let body = &remaining[header_end + 1..];
+        let Some(result_end) = body.find("</task-result>") else {
+            break;
+        };
+        let result_body = &body[..result_end];
+        let Some(id) = xml_attribute(header, "id") else {
+            remaining = &body[result_end + "</task-result>".len()..];
+            continue;
+        };
+        let status = xml_attribute(header, "status").unwrap_or_else(|| "completed".into());
+        let output = result_body
+            .split_once("<output>")
+            .and_then(|(_, value)| value.split_once("</output>").map(|(value, _)| value.trim()))
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                parsed_json_object(Some(value))
+                    .and_then(|object| s(&object, &["summary"]))
+                    .unwrap_or_else(|| value.to_string())
+            });
+        results.push(OmpTaskResult { id, status, output });
+        remaining = &body[result_end + "</task-result>".len()..];
+    }
+    results
+}
+
+fn xml_attribute(header: &str, name: &str) -> Option<String> {
+    let marker = format!("{name}=\"");
+    let value = header.split_once(&marker)?.1;
+    Some(value.split_once('"')?.0.to_string())
+}
+
+fn labeled_line(text: &str, label: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix(label))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn acp_tool_draft(
@@ -2092,9 +2738,9 @@ fn normalize_pi(
                     Some(reference),
                 )]);
             }
-            Ok(vec![payload_draft(
+            let mut drafts = vec![payload_draft(
                 RuntimeEventKind::tool(),
-                Some(call_id),
+                Some(call_id.clone()),
                 None,
                 RuntimeEventPayload {
                     title: Some(name.clone()),
@@ -2102,13 +2748,31 @@ fn normalize_pi(
                     tool: Some(RuntimeToolCall {
                         name,
                         input: json_string(Some(&Value::Object(args.clone()))),
-                        output,
+                        output: output.clone(),
                         state: item_state,
                     }),
                     ..Default::default()
                 },
-                Some(reference),
-            )])
+                Some(reference.clone()),
+            )];
+            if lowered == "subagent" {
+                drafts.push(state.agent_activity(
+                    call_id,
+                    s(args, &["task", "description", "prompt"]),
+                    s(args, &["agent", "role"]),
+                    s(args, &["model"]),
+                    match item_state {
+                        RuntimeItemState::Running => RuntimeAgentStatus::Running,
+                        RuntimeItemState::Failed => RuntimeAgentStatus::Failed,
+                        _ => RuntimeAgentStatus::Completed,
+                    },
+                    s(args, &["task", "description", "prompt"]),
+                    output,
+                    None,
+                    reference,
+                ));
+            }
+            Ok(drafts)
         }
         "extension_ui_request" => {
             let method = s(object, &["method"]).unwrap_or_else(|| "unknown".into());
@@ -2391,9 +3055,72 @@ fn runtime_state(value: Option<&str>) -> RuntimeItemState {
     }
 }
 
-/// Cursor Agent 2026.07.09 exposes this provider failure only as one ACP
-/// assistant chunk and still returns `stopReason: end_turn`. Keep the fallback
-/// deliberately narrow so ordinary prose containing "Error" stays normal text.
+fn agent_status(value: Option<&str>, fallback: RuntimeAgentStatus) -> RuntimeAgentStatus {
+    match value.map(|value| value.to_lowercase()).as_deref() {
+        Some("pending") => RuntimeAgentStatus::Pending,
+        Some("in_progress") | Some("inprogress") | Some("running") | Some("active") => {
+            RuntimeAgentStatus::Running
+        }
+        Some("waiting") | Some("paused") | Some("backgrounded") => RuntimeAgentStatus::Waiting,
+        Some("idle") => RuntimeAgentStatus::Idle,
+        Some("cancelled") | Some("canceled") | Some("interrupted") | Some("killed") => {
+            RuntimeAgentStatus::Cancelled
+        }
+        Some("failed") | Some("error") | Some("lost") | Some("timeout") | Some("timed_out") => {
+            RuntimeAgentStatus::Failed
+        }
+        Some("completed") | Some("complete") | Some("success") | Some("succeeded") => {
+            RuntimeAgentStatus::Completed
+        }
+        _ => fallback,
+    }
+}
+
+fn cursor_subagent_type(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) if !value.trim().is_empty() => Some(value.clone()),
+        Value::Object(value) => match value.get("custom") {
+            Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            Some(Value::Object(custom)) if custom.len() == 1 => custom.keys().next().cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn cursor_task_output(output: Option<&str>) -> Option<String> {
+    let output = output?.trim();
+    if output.is_empty() {
+        return None;
+    }
+    let metadata_only = parsed_json_object(Some(output)).is_some_and(|value| {
+        !value.is_empty()
+            && value
+                .keys()
+                .all(|key| matches!(key.as_str(), "durationMs" | "isBackground"))
+    });
+    (!metadata_only).then(|| output.to_string())
+}
+
+fn hermes_dispatched_goals(output: Option<&str>) -> Option<Vec<String>> {
+    let output = parsed_json_object(output)?;
+    if s(&output, &["status"]).as_deref() != Some("dispatched") {
+        return None;
+    }
+    let goals = output
+        .get("goals")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|goal| !goal.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    (!goals.is_empty()).then_some(goals)
+}
+
+/// Older Cursor ACP builds emitted provider failures as assistant text and
+/// still reported `end_turn`. Keep this narrow fallback for saved sessions.
 fn cursor_provider_failure(text: &str) -> Option<RuntimeStructuredError> {
     let message = text.trim();
     if !message.starts_with("Error: NonRetriableError: Provider Error ") {
@@ -2408,6 +3135,15 @@ fn cursor_provider_failure(text: &str) -> Option<RuntimeStructuredError> {
             "Select Auto or another available model, then retry the turn.".into(),
         ),
     })
+}
+
+fn parsed_json_object(text: Option<&str>) -> Option<Object> {
+    let value: Value = serde_json::from_str(text?).ok()?;
+    match value {
+        Value::Object(object) => Some(object),
+        Value::String(text) => parsed_json_object(Some(&text)),
+        _ => None,
+    }
 }
 
 fn usage(object: &Object) -> RuntimeUsage {
@@ -2913,5 +3649,484 @@ fn redact_inline_images(value: &Value) -> Value {
             )
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod agent_activity_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn agents(value: Value, provider: ChatProvider) -> Vec<RuntimeAgentActivity> {
+        normalize(
+            serde_json::to_string(&value).unwrap().as_bytes(),
+            provider,
+            &mut NormalizerState::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn claude_native_task_started_becomes_agent_activity() {
+        let result = agents(
+            json!({
+                "type": "system", "subtype": "task_started", "session_id": "session",
+                "task_id": "task-1", "description": "Investigate tests", "subagent_type": "Explore"
+            }),
+            ChatProvider::Claude,
+        );
+        assert_eq!(result[0].id, "task-1");
+        assert_eq!(result[0].role.as_deref(), Some("Explore"));
+        assert_eq!(result[0].status, RuntimeAgentStatus::Running);
+    }
+
+    #[test]
+    fn cursor_task_completion_reuses_tool_output() {
+        let mut state = NormalizerState::default();
+        let started = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "call-126", "title": "Task",
+                "status": "in_progress", "rawInput": {
+                    "description": "Explore codebase", "prompt": "Find authentication",
+                    "subagentType": "explore", "model": "composer"
+                }
+            }}
+        });
+        let running = normalize(
+            serde_json::to_string(&started).unwrap().as_bytes(),
+            ChatProvider::Cursor,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(running.id, "call-126");
+        assert_eq!(running.status, RuntimeAgentStatus::Running);
+
+        let tool_output = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-126",
+                "status": "completed", "content": [{"type": "content", "content": {
+                    "type": "text", "text": "Authentication is handled in auth.ts"
+                }}]
+            }}
+        });
+        normalize(
+            serde_json::to_string(&tool_output).unwrap().as_bytes(),
+            ChatProvider::Cursor,
+            &mut state,
+        )
+        .unwrap();
+        let completed = json!({
+            "method": "cursor/task", "params": {
+                "toolCallId": "call-126", "description": "Explore codebase",
+                "prompt": "Find authentication", "subagentType": {"custom": "researcher"},
+                "model": "composer", "agentId": "agent-7", "durationMs": 1250
+            }
+        });
+        let completed = normalize(
+            serde_json::to_string(&completed).unwrap().as_bytes(),
+            ChatProvider::Cursor,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(completed.id, "call-126");
+        assert_eq!(completed.role.as_deref(), Some("researcher"));
+        assert_eq!(completed.status, RuntimeAgentStatus::Completed);
+        assert_eq!(
+            completed.output.as_deref(),
+            Some("Authentication is handled in auth.ts")
+        );
+    }
+
+    #[test]
+    fn cursor_task_completion_does_not_present_timing_metadata_as_output() {
+        let mut state = NormalizerState::default();
+        let started = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "call-126",
+                "title": "Task: Subagent task", "status": "pending",
+                "rawInput": {"_toolName": "task"}
+            }}
+        });
+        normalize(
+            serde_json::to_string(&started).unwrap().as_bytes(),
+            ChatProvider::Cursor,
+            &mut state,
+        )
+        .unwrap();
+        let tool_completed = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "call-126",
+                "status": "completed", "rawOutput": {"durationMs": 32149, "isBackground": false}
+            }}
+        });
+        let tool_agent = normalize(
+            serde_json::to_string(&tool_completed).unwrap().as_bytes(),
+            ChatProvider::Cursor,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(tool_agent.output, None);
+
+        let completed = json!({
+            "jsonrpc": "2.0", "id": 0, "method": "cursor/task", "params": {
+                "toolCallId": "call-126", "description": "cursor_smoke",
+                "prompt": "Inspect README.md", "subagentType": {"custom": {"unspecified": {}}},
+                "model": "default", "agentId": "agent-7", "durationMs": 32149
+            }
+        });
+        let completed = normalize(
+            serde_json::to_string(&completed).unwrap().as_bytes(),
+            ChatProvider::Cursor,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(completed.title, "cursor_smoke");
+        assert_eq!(completed.role.as_deref(), Some("unspecified"));
+        assert_eq!(completed.status, RuntimeAgentStatus::Completed);
+        assert_eq!(completed.output, None);
+    }
+
+    #[test]
+    fn grok_task_tools_carry_native_subagent_lifecycle_and_output() {
+        let mut state = NormalizerState::default();
+        let spawn = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "spawn-1", "title": "spawn_subagent",
+                "status": "pending", "rawInput": {
+                    "description": "smoke_child", "prompt": "Inspect", "subagent_type": "explore",
+                    "run_in_background": true, "variant": "Task"
+                }
+            }}
+        });
+        normalize(
+            serde_json::to_string(&spawn).unwrap().as_bytes(),
+            ChatProvider::Grok,
+            &mut state,
+        )
+        .unwrap();
+        let accepted = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "spawn-1", "title": "smoke_child",
+                "status": "completed", "rawOutput": "Subagent started in background.\nsubagent_id: child-1\ntype: explore\ndescription: smoke_child"
+            }}
+        });
+        let accepted = normalize(
+            serde_json::to_string(&accepted).unwrap().as_bytes(),
+            ChatProvider::Grok,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(accepted.id, "child-1");
+        assert_eq!(accepted.title, "smoke_child");
+        assert_eq!(accepted.status, RuntimeAgentStatus::Running);
+
+        let output = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "output-1", "title": "get_command_or_subagent_output",
+                "status": "pending", "rawInput": {
+                    "task_ids": ["child-1"], "timeout_ms": 120000, "variant": "TaskOutput"
+                }
+            }}
+        });
+        normalize(
+            serde_json::to_string(&output).unwrap().as_bytes(),
+            ChatProvider::Grok,
+            &mut state,
+        )
+        .unwrap();
+        let completed = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "output-1", "status": "completed",
+                "rawOutput": {"Result": {
+                    "task_id": "child-1", "status": "completed",
+                    "output": "Found it\nSUBAGENT_OUTPUT_OK\n\n<subagent_meta>ignored</subagent_meta>"
+                }}
+            }}
+        });
+        let completed = normalize(
+            serde_json::to_string(&completed).unwrap().as_bytes(),
+            ChatProvider::Grok,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(completed.id, "child-1");
+        assert_eq!(completed.status, RuntimeAgentStatus::Completed);
+        assert_eq!(
+            completed.output.as_deref(),
+            Some("Found it\nSUBAGENT_OUTPUT_OK")
+        );
+    }
+
+    #[test]
+    fn hermes_exact_delegation_tool_is_observed() {
+        let result = agents(
+            json!({
+                "method": "session/update",
+                "params": {"update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "call-1",
+                    "title": "delegate: research", "status": "in_progress", "rawInput": {"task": "Inspect"}
+                }}
+            }),
+            ChatProvider::Hermes,
+        );
+        assert_eq!(result[0].status, RuntimeAgentStatus::Running);
+    }
+
+    #[test]
+    fn hermes_background_delegation_stays_active_until_the_ledger_result() {
+        let mut state = NormalizerState::default();
+        let dispatched = json!({
+            "method": "session/update",
+            "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "call-1",
+                "title": "delegate: smoke", "status": "completed",
+                "rawInput": {"task": "Inspect"},
+                "rawOutput": serde_json::to_string(&json!({
+                    "status": "dispatched", "delegation_id": "deleg-1",
+                    "goals": ["First task", "Second task"]
+                })).unwrap()
+            }}
+        });
+        let running = normalize(
+            serde_json::to_string(&dispatched).unwrap().as_bytes(),
+            ChatProvider::Hermes,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+        assert_eq!(running.len(), 2);
+        assert_eq!(running[0].id, "call-1");
+        assert_eq!(running[1].id, "call-1:1");
+        assert!(running
+            .iter()
+            .all(|agent| agent.status == RuntimeAgentStatus::Running && agent.output.is_none()));
+
+        let completed = json!({
+            "method": "_hermes/delegation",
+            "params": {"sessionId": "session", "agentId": "call-1",
+                "status": "completed", "goal": "First task",
+                "model": "anthropic/claude-fable-5", "output": "SUBAGENT_OUTPUT_OK"}
+        });
+        let completed = normalize(
+            serde_json::to_string(&completed).unwrap().as_bytes(),
+            ChatProvider::Hermes,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(completed.id, "call-1");
+        assert_eq!(completed.status, RuntimeAgentStatus::Completed);
+        assert_eq!(completed.output.as_deref(), Some("SUBAGENT_OUTPUT_OK"));
+        assert_eq!(completed.model.as_deref(), Some("anthropic/claude-fable-5"));
+    }
+
+    #[test]
+    fn omp_task_and_wait_tools_carry_native_subagent_lifecycle_and_output() {
+        let mut state = NormalizerState::default();
+        let spawn = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "spawn-1",
+                "title": "Spawning smoke_child subagent", "status": "in_progress",
+                "rawInput": {"context": "Smoke test", "tasks": [{
+                    "agent": "scout", "name": "smoke_child", "task": "Inspect"
+                }]}
+            }}
+        });
+        let running = normalize(
+            serde_json::to_string(&spawn).unwrap().as_bytes(),
+            ChatProvider::Omp,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(running.id, "spawn-1:smoke_child");
+        assert_eq!(running.title, "smoke_child");
+        assert_eq!(running.status, RuntimeAgentStatus::Running);
+
+        let wait = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "wait-1", "title": "Waiting for smoke_child",
+                "status": "pending", "rawInput": {"ids": ["smoke_child"], "op": "wait"}
+            }}
+        });
+        normalize(
+            serde_json::to_string(&wait).unwrap().as_bytes(),
+            ChatProvider::Omp,
+            &mut state,
+        )
+        .unwrap();
+        let completed = json!({
+            "method": "session/update", "params": {"sessionId": "session", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": "wait-1", "status": "completed",
+                "rawOutput": "## Completed (1)\n\n<task-result id=\"smoke_child\" agent=\"scout\" status=\"completed\">\n<output>\n{\"summary\":\"Found it\\nSUBAGENT_OUTPUT_OK\",\"files\":[]}\n</output>\n</task-result>"
+            }}
+        });
+        let completed = normalize(
+            serde_json::to_string(&completed).unwrap().as_bytes(),
+            ChatProvider::Omp,
+            &mut state,
+        )
+        .unwrap()
+        .into_iter()
+        .find_map(|draft| match draft {
+            ProviderEventDraft::Payload { payload, .. } => payload.agent,
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(completed.id, "spawn-1:smoke_child");
+        assert_eq!(completed.status, RuntimeAgentStatus::Completed);
+        assert_eq!(
+            completed.output.as_deref(),
+            Some("Found it\nSUBAGENT_OUTPUT_OK")
+        );
+    }
+
+    #[test]
+    fn openclaw_spawn_acceptance_stays_running_until_the_gateway_task_finishes() {
+        let mut state = NormalizerState::default();
+        let accepted = normalize(
+            serde_json::to_string(&json!({
+                "method": "session/update",
+                "params": {"sessionId": "session", "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "title": "sessions_spawn: task: Inspect the tests",
+                    "status": "completed",
+                    "rawInput": {"task": "Inspect the tests", "agentId": "researcher"},
+                    "rawOutput": {"status": "accepted", "runId": "run-1", "model": "openai/gpt-5"}
+                }}
+            }))
+            .unwrap()
+            .as_bytes(),
+            ChatProvider::Openclaw,
+            &mut state,
+        )
+        .unwrap();
+        let accepted = accepted
+            .into_iter()
+            .find_map(|draft| match draft {
+                ProviderEventDraft::Payload { payload, .. } => payload.agent,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(accepted.id, "run-1");
+        assert_eq!(accepted.status, RuntimeAgentStatus::Running);
+        assert_eq!(accepted.role.as_deref(), Some("researcher"));
+        assert_eq!(state.active_agent_ids(), vec!["run-1"]);
+
+        let completed = normalize(
+            serde_json::to_string(&json!({
+                "method": "_openclaw/task",
+                "params": {"task": {
+                    "taskId": "task-1", "runId": "run-1", "status": "completed",
+                    "title": "Inspect the tests…", "progressSummary": "Found the cause"
+                }}
+            }))
+            .unwrap()
+            .as_bytes(),
+            ChatProvider::Openclaw,
+            &mut state,
+        )
+        .unwrap();
+        let completed = completed
+            .into_iter()
+            .find_map(|draft| match draft {
+                ProviderEventDraft::Payload { payload, .. } => payload.agent,
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(completed.id, "run-1");
+        assert_eq!(completed.title, "Inspect the tests");
+        assert_eq!(completed.status, RuntimeAgentStatus::Completed);
+        assert_eq!(completed.output.as_deref(), Some("Found the cause"));
+        assert!(state.active_agent_ids().is_empty());
+    }
+
+    #[test]
+    fn openclaw_task_uses_parent_run_for_nested_activity() {
+        let result = agents(
+            json!({
+                "method": "_openclaw/task",
+                "params": {"task": {
+                    "taskId": "child-task", "runId": "child-run", "parentRunId": "parent-run",
+                    "status": "running", "title": "Nested review", "agentId": "reviewer"
+                }}
+            }),
+            ChatProvider::Openclaw,
+        );
+        assert_eq!(result[0].id, "child-run");
+        assert_eq!(result[0].parent_id.as_deref(), Some("parent-run"));
+        assert_eq!(result[0].status, RuntimeAgentStatus::Running);
+    }
+
+    #[test]
+    fn pi_only_observes_the_explicit_subagent_extension_tool() {
+        let result = agents(
+            json!({
+                "type": "tool_execution_start", "toolCallId": "call-1", "toolName": "subagent",
+                "args": {"agent": "explorer", "task": "Inspect"}
+            }),
+            ChatProvider::Pi,
+        );
+        assert_eq!(result[0].role.as_deref(), Some("explorer"));
+        assert_eq!(result[0].status, RuntimeAgentStatus::Running);
     }
 }

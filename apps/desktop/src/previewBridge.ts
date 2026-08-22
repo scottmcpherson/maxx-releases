@@ -3,6 +3,7 @@ import type {
   ChatProject,
   ChatProvider,
   ChatThread,
+  ProviderRuntimeEvent,
   ProviderProfile,
   WorkspaceDocument,
 } from "./contract/types";
@@ -13,6 +14,49 @@ import { DEFAULT_VOICE_SETTINGS } from "./voice/types";
 const APPLE_EPOCH_OFFSET = 978_307_200;
 const now = () => Date.now() / 1_000 - APPLE_EPOCH_OFFSET;
 const clone = <T,>(value: T): T => structuredClone(value);
+
+function sampleAgentActivity(threadID: string, updatedAt: number): ProviderRuntimeEvent[] {
+  if (threadID !== "pairing-review") return [];
+  const shared = {
+    schemaVersion: 1,
+    providerInstanceID: "codex-default",
+    threadID,
+    turnID: `${threadID}-turn`,
+    kind: "agent.activity",
+  } as const;
+  return [
+    {
+      ...shared,
+      id: `${threadID}-agent-1`,
+      itemID: `${threadID}-agent-research`,
+      sequence: 1,
+      occurredAt: updatedAt - 24,
+      payload: { agent: {
+        id: "research",
+        title: "Research harness behavior",
+        role: "explorer",
+        model: "gpt-5.6-codex",
+        status: "completed",
+        output: "Compared native lifecycle signals across the installed harnesses.",
+      } },
+    },
+    {
+      ...shared,
+      id: `${threadID}-agent-2`,
+      itemID: `${threadID}-agent-implementation`,
+      sequence: 2,
+      occurredAt: updatedAt - 12,
+      payload: { agent: {
+        id: "implementation",
+        title: "Implement provider adapters",
+        role: "worker",
+        model: "gpt-5.6-codex",
+        status: "running",
+        detail: "Normalizing native task and child-session events.",
+      } },
+    },
+  ];
+}
 
 const profiles: ProviderProfile[] = [
   {
@@ -107,7 +151,7 @@ function sampleThread(
         createdAt: updatedAt,
       },
     ],
-    runtimeEvents: [],
+    runtimeEvents: sampleAgentActivity(id, updatedAt),
     interactionRequests: [],
     createdAt: updatedAt - 3_600,
     updatedAt,

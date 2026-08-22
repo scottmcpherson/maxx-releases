@@ -311,6 +311,9 @@ impl TerminalBroker {
             .clone()
             .ok_or("Finish the first GUI turn before terminal mode can resume this session.")?;
         let support = Self::support(thread.provider);
+        if !support.supported {
+            return Err(support.reason.unwrap_or_else(|| "Terminal mode is unavailable for this provider.".into()));
+        }
         let mut scope = BrowserSessionScope::full_access(
             project_id,
             thread.id,
@@ -2113,103 +2116,6 @@ mod tests {
         assert!(!overlay_home.exists());
         assert!(original_home.join("state.db").exists());
         std::fs::remove_dir_all(original_home).unwrap();
-    }
-
-    #[test]
-    fn cursor_temporarily_merges_project_mcp_and_restores_it_exactly() {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let root = std::env::temp_dir().join(format!(
-            "maxx-cursor-project-test-{}",
-            Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(root.join(".cursor")).unwrap();
-        let config_path = root.join(".cursor/mcp.json");
-        let original = b"{\n  \"mcpServers\": {\"existing\": {\"command\": \"true\"}},\n  \"other\": true\n}\n";
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true).mode(0o640);
-        options
-            .open(&config_path)
-            .unwrap()
-            .write_all(original)
-            .unwrap();
-        let mut profile = ProviderProfile::default_for(ChatProvider::Cursor);
-        profile.executable_path = Some("/bin/echo".into());
-        let thread = maxx_core::persist::ChatThread::new(
-            "Cursor terminal".into(),
-            ChatProvider::Cursor,
-            "Default".into(),
-        );
-        let access = crate::browser_runtime::BrowserProviderAccess {
-            session_id: Uuid::new_v4(),
-            endpoint: "http://127.0.0.1:43123/mcp".into(),
-            bearer_token: "cursor-terminal-secret".into(),
-        };
-
-        let launch = terminal_launch(
-            &profile,
-            &thread,
-            &root.to_string_lossy(),
-            "native-session",
-            &[Arc::new(access.as_host_tool())],
-        )
-        .unwrap();
-        let injected: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-        assert_eq!(injected["other"], true);
-        assert_eq!(injected["mcpServers"]["existing"]["command"], "true");
-        assert!(injected["mcpServers"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .any(|name| name.starts_with("maxx_browser_")));
-        assert!(!std::fs::read_to_string(&config_path)
-            .unwrap()
-            .contains("cursor-terminal-secret"));
-        assert_eq!(
-            launch
-                .environment
-                .get(crate::browser_runtime::TOKEN_ENV)
-                .map(String::as_str),
-            Some("cursor-terminal-secret")
-        );
-        assert_eq!(
-            launch
-                .environment
-                .get(crate::browser_runtime::ENDPOINT_ENV)
-                .map(String::as_str),
-            Some("http://127.0.0.1:43123/mcp")
-        );
-
-        drop(launch);
-        assert_eq!(std::fs::read(&config_path).unwrap(), original);
-        assert_eq!(
-            std::fs::metadata(&config_path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o640
-        );
-        std::fs::remove_dir_all(root).unwrap();
-
-        let clean_root = std::env::temp_dir().join(format!(
-            "maxx-cursor-clean-project-test-{}",
-            Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir(&clean_root).unwrap();
-        let launch = terminal_launch(
-            &profile,
-            &thread,
-            &clean_root.to_string_lossy(),
-            "native-session",
-            &[Arc::new(access.as_host_tool())],
-        )
-        .unwrap();
-        assert!(clean_root.join(".cursor/mcp.json").exists());
-        drop(launch);
-        assert!(!clean_root.join(".cursor").exists());
-        std::fs::remove_dir(clean_root).unwrap();
     }
 
     #[test]

@@ -14,6 +14,39 @@ pub struct LaunchConfiguration {
     pub environment: HashMap<String, String>,
 }
 
+/// Cursor and Grok can both install a binary named `agent`. Maxx deliberately
+/// resolves `cursor-agent`, then verifies that a configured override actually
+/// exposes Cursor's documented ACP entry point before starting a session.
+pub async fn verify_cursor_acp(configuration: &LaunchConfiguration) -> Result<(), String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::process::Command::new(&configuration.executable)
+            .args(["acp", "--help"])
+            .envs(&configuration.environment)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Cursor CLI ACP capability check timed out.".to_string())?
+    .map_err(|error| format!("Could not inspect the configured Cursor CLI: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let detail = if detail.is_empty() {
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    } else {
+        detail
+    };
+    Err(format!(
+        "The configured executable is not Cursor CLI: `cursor-agent acp --help` failed{}. The `agent` command on this Mac may be Grok; select ~/.local/bin/cursor-agent instead.",
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        }
+    ))
+}
+
 pub fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {

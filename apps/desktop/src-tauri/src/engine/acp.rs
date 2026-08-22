@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use maxx_core::contract::*;
 use maxx_core::normalize::{normalize, NormalizerState, ProviderEventDraft};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -23,6 +23,11 @@ use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
 const ACP_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+const HERMES_DELEGATION_APPEAR_TIMEOUT: Duration = Duration::from_secs(30);
+const HERMES_DELEGATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const OPENCLAW_TASK_APPEAR_TIMEOUT: Duration = Duration::from_secs(30);
+const OPENCLAW_TASK_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const OPENCLAW_TASK_QUERY_TIMEOUT: Duration = Duration::from_secs(8);
 const HERMES_MAXX_BROWSER_POLICY: &str = "Maxx Browser is the only browser-control surface available in this session. Use the maxx_browser MCP tools for every browser action. Reuse the assigned tab, observe before acting, require an observed state change after each interaction, and never launch or attach to Chrome from terminal tools.";
 const HERMES_MAXX_AUTOMATION_POLICY: &str = "Maxx Automations is the only scheduling and reminder surface available in this session. For requests such as remind me, notify me later, schedule a task, or create a cron job, first use tool_describe with the exact name mcp__maxx_automations__schedule when its schema is not loaded, then call that tool. Never substitute terminal sleep, at, cron, launchd, osascript, Apple Reminders, or a harness-native scheduler, and never claim that no reminder tool exists while maxx_automations is available.";
 
@@ -87,6 +92,20 @@ impl AcpEngine {
     }
 }
 
+fn cursor_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
+    if request.agent_instructions.is_some() {
+        return Err(
+            "Cursor's ACP transport does not expose a per-session system instruction channel, so it cannot run Maxx custom agents safely."
+                .into(),
+        );
+    }
+    Ok(vec![
+        "--model".into(),
+        request.selected_model().unwrap_or_else(|| "auto".into()),
+        "acp".into(),
+    ])
+}
+
 fn grok_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
     let mut arguments = Vec::new();
     let mut rules = request.agent_instructions.clone().unwrap_or_default();
@@ -111,16 +130,6 @@ fn grok_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
     }
     arguments.push("stdio".into());
     Ok(arguments)
-}
-
-fn cursor_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
-    if request.agent_instructions.is_some() {
-        return Err(
-            "Cursor's ACP transport does not expose a per-session system instruction channel, so it cannot run Maxx custom agents safely."
-                .into(),
-        );
-    }
-    Ok(vec!["acp".into()])
 }
 
 fn openclaw_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
@@ -190,6 +199,24 @@ struct PendingInteraction {
     is_question: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HermesDelegationTask {
+    agent_id: String,
+    goal: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HermesDelegationLaunch {
+    delegation_id: String,
+    tasks: Vec<HermesDelegationTask>,
+}
+
+#[derive(Clone, Debug)]
+struct HermesDelegationSnapshot {
+    state: String,
+    result: Option<Value>,
+}
+
 #[derive(Default)]
 struct SessionState {
     process: Option<Arc<JsonLineProcess>>,
@@ -202,6 +229,7 @@ struct SessionState {
     supports_http_mcp: bool,
     current_model: Option<String>,
     current_effort: Option<String>,
+    hermes_delegations: HashMap<String, HermesDelegationLaunch>,
 }
 
 struct AcpSession {
@@ -498,7 +526,6 @@ async fn discard_acp_session(
         return discard_cursor_session(&configuration.home.join(".cursor/projects"), session_id)
             .await;
     }
-
     let arguments = acp_cleanup_arguments(provider, session_id).ok_or_else(|| {
         format!(
             "{} has no session cleanup command.",
@@ -1027,6 +1054,7 @@ async fn retire_session(session: &Arc<AcpSession>) {
         state.session_id = None;
         state.current_model = None;
         state.current_effort = None;
+        state.hermes_delegations.clear();
         state.normalizer = NormalizerState::default();
         state.supports_load_session = false;
         state.supports_http_mcp = false;
@@ -1070,12 +1098,16 @@ async fn begin(
                 session.provider.display_name()
             ));
         }
+        state.hermes_delegations.clear();
         state.current_turn = Some((request.turn_id, sink.clone()));
     }
 
     let needs_process = session.state.lock().await.process.is_none();
     if needs_process {
         let configuration = super::launch::launch_configuration(&request.profile)?;
+        if session.provider == ChatProvider::Cursor {
+            super::launch::verify_cursor_acp(&configuration).await?;
+        }
         let mut environment = configuration.environment;
         configure_acp_environment(session.provider, &request.host_tools, &mut environment);
         let process = JsonLineProcess::spawn(&LaunchSpec {
@@ -1109,6 +1141,11 @@ async fn begin(
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "unknown".into())
             ));
+        }
+        if session.provider == ChatProvider::Cursor {
+            rpc_request(session, "authenticate", json!({"methodId": "cursor_login"}))
+                .await
+                .map_err(|error| format!("Cursor CLI authentication failed: {error}"))?;
         }
         let supports_load = init
             .get("agentCapabilities")
@@ -1308,8 +1345,16 @@ async fn begin(
     )
     .await?;
 
+    if session.provider == ChatProvider::Hermes {
+        monitor_hermes_delegations(session, request, &session_id, &sink).await?;
+    }
+
+    if session.provider == ChatProvider::Openclaw {
+        monitor_openclaw_tasks(session, request, &session_id, &sink).await?;
+    }
+
     // Reuse the normalizer's stop-reason mapping (including a pending failed
-    // terminal from a Cursor provider-error chunk).
+    // terminal from a provider-error chunk).
     let wrapped = json!({"result": response});
     let line = serde_json::to_vec(&wrapped).map_err(|e| e.to_string())?;
     let drafts = {
@@ -1333,6 +1378,527 @@ async fn begin(
         yield_draft(&sink, ProviderEventDraft::Completed).await;
     }
     Ok(())
+}
+
+fn hermes_delegation_launch(value: &Value) -> Option<HermesDelegationLaunch> {
+    let update = value.pointer("/params/update")?.as_object()?;
+    let tool_call_id = update.get("toolCallId")?.as_str()?;
+    let output = update.get("rawOutput")?;
+    let output = match output {
+        Value::String(output) => output.clone(),
+        Value::Object(output) => Value::Object(output.clone()).to_string(),
+        _ => return None,
+    };
+    hermes_delegation_launch_from_output(tool_call_id, &output)
+}
+
+fn hermes_delegation_launch_from_output(
+    tool_call_id: &str,
+    output: &str,
+) -> Option<HermesDelegationLaunch> {
+    let output = serde_json::from_str::<Value>(output).ok()?;
+    let output = output.as_object()?;
+    if output.get("status").and_then(Value::as_str) != Some("dispatched") {
+        return None;
+    }
+    let delegation_id = output.get("delegation_id")?.as_str()?.to_owned();
+    let goals = output.get("goals")?.as_array()?;
+    let tasks = goals
+        .iter()
+        .enumerate()
+        .filter_map(|(index, goal)| {
+            let goal = goal.as_str()?.trim();
+            (!goal.is_empty()).then(|| HermesDelegationTask {
+                agent_id: if index == 0 {
+                    tool_call_id.to_owned()
+                } else {
+                    format!("{tool_call_id}:{index}")
+                },
+                goal: goal.to_owned(),
+            })
+        })
+        .collect::<Vec<_>>();
+    (!tasks.is_empty()).then_some(HermesDelegationLaunch {
+        delegation_id,
+        tasks,
+    })
+}
+
+fn hermes_delegation_launch_from_drafts(
+    drafts: &[ProviderEventDraft],
+) -> Option<HermesDelegationLaunch> {
+    drafts.iter().find_map(|draft| {
+        let ProviderEventDraft::Payload {
+            item_id: Some(tool_call_id),
+            payload,
+            ..
+        } = draft
+        else {
+            return None;
+        };
+        let output = payload.output.as_deref().or_else(|| {
+            payload
+                .tool
+                .as_ref()
+                .and_then(|tool| tool.output.as_deref())
+        })?;
+        hermes_delegation_launch_from_output(tool_call_id, output)
+    })
+}
+
+async fn monitor_hermes_delegations(
+    session: &Arc<AcpSession>,
+    request: &TurnRequest,
+    session_id: &str,
+    sink: &DraftSender,
+) -> Result<(), String> {
+    let launches = session
+        .state
+        .lock()
+        .await
+        .hermes_delegations
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    if launches.is_empty() {
+        return Ok(());
+    }
+
+    let configuration = super::launch::launch_configuration(&request.profile)?;
+    let hermes_home = configuration
+        .environment
+        .get("HERMES_HOME")
+        .map(|path| profile_path(path, &configuration.home))
+        .unwrap_or_else(|| configuration.home.join(".hermes"));
+    let store = hermes_home.join("state.db");
+    let mut pending = launches
+        .iter()
+        .map(|launch| launch.delegation_id.clone())
+        .collect::<HashSet<_>>();
+    let started_at = Instant::now();
+
+    loop {
+        if sink.is_closed() {
+            return Ok(());
+        }
+        let ids = pending.iter().cloned().collect::<Vec<_>>();
+        let snapshots = read_hermes_delegation_snapshots(&store, ids).await?;
+        for launch in &launches {
+            if !pending.contains(&launch.delegation_id) {
+                continue;
+            }
+            let Some(snapshot) = snapshots.get(&launch.delegation_id) else {
+                continue;
+            };
+            if !hermes_delegation_is_terminal(&snapshot.state) {
+                continue;
+            }
+            emit_hermes_delegation_result(session, sink, session_id, launch, snapshot).await?;
+            pending.remove(&launch.delegation_id);
+        }
+
+        if pending.is_empty() {
+            session.state.lock().await.hermes_delegations.clear();
+            return Ok(());
+        }
+        if started_at.elapsed() >= ACP_REQUEST_TIMEOUT {
+            let message = "Hermes subagent monitoring timed out before the delegation ledger reached a terminal state.";
+            fail_hermes_delegations(session, sink, session_id, &launches, &pending, message).await;
+            return Err(message.into());
+        }
+        if snapshots.is_empty() && started_at.elapsed() >= HERMES_DELEGATION_APPEAR_TIMEOUT {
+            let message =
+                "Hermes dispatched subagent work but did not publish it to the delegation ledger.";
+            fail_hermes_delegations(session, sink, session_id, &launches, &pending, message).await;
+            return Err(message.into());
+        }
+        tokio::time::sleep(HERMES_DELEGATION_POLL_INTERVAL).await;
+    }
+}
+
+fn hermes_delegation_is_terminal(state: &str) -> bool {
+    matches!(
+        state.to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "error" | "cancelled" | "canceled" | "timeout" | "timed_out"
+    )
+}
+
+async fn read_hermes_delegation_snapshots(
+    path: &std::path::Path,
+    delegation_ids: Vec<String>,
+) -> Result<HashMap<String, HermesDelegationSnapshot>, String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+        let connection = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| {
+            format!(
+                "Could not open the Hermes delegation ledger {}: {error}",
+                path.display()
+            )
+        })?;
+        let mut snapshots = HashMap::new();
+        for delegation_id in delegation_ids {
+            let row = connection
+                .query_row(
+                    "SELECT state, result_json FROM async_delegations WHERE delegation_id = ?1",
+                    [&delegation_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(|error| {
+                    format!("Could not read Hermes delegation {delegation_id}: {error}")
+                })?;
+            let Some((state, result)) = row else {
+                continue;
+            };
+            let result = result
+                .map(|result| {
+                    serde_json::from_str(&result).map_err(|error| {
+                        format!("Hermes delegation {delegation_id} stored invalid JSON: {error}")
+                    })
+                })
+                .transpose()?;
+            snapshots.insert(delegation_id, HermesDelegationSnapshot { state, result });
+        }
+        Ok(snapshots)
+    })
+    .await
+    .map_err(|error| format!("Hermes delegation reader stopped unexpectedly: {error}"))?
+}
+
+async fn emit_hermes_delegation_result(
+    session: &Arc<AcpSession>,
+    sink: &DraftSender,
+    session_id: &str,
+    launch: &HermesDelegationLaunch,
+    snapshot: &HermesDelegationSnapshot,
+) -> Result<(), String> {
+    let results = snapshot
+        .result
+        .as_ref()
+        .and_then(|result| result.get("results"))
+        .and_then(Value::as_array);
+    for (index, task) in launch.tasks.iter().enumerate() {
+        let result = results.and_then(|results| {
+            results
+                .iter()
+                .find(|result| {
+                    result.get("task_index").and_then(Value::as_u64) == Some(index as u64)
+                })
+                .or_else(|| results.get(index))
+        });
+        let native_status = result
+            .and_then(|result| result.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or(&snapshot.state);
+        let status = match native_status.to_ascii_lowercase().as_str() {
+            "completed" => "completed",
+            "cancelled" | "canceled" => "cancelled",
+            _ => "failed",
+        };
+        let output = result
+            .and_then(|result| result.get("summary").or_else(|| result.get("error")))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                snapshot
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.get("error"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        let model = result
+            .and_then(|result| result.get("model"))
+            .and_then(Value::as_str);
+        let line = serde_json::to_vec(&json!({
+            "method": "_hermes/delegation",
+            "params": {
+                "sessionId": session_id,
+                "agentId": task.agent_id,
+                "delegationId": launch.delegation_id,
+                "status": status,
+                "goal": task.goal,
+                "model": model,
+                "output": output
+            }
+        }))
+        .map_err(|error| error.to_string())?;
+        let drafts = {
+            let mut state = session.state.lock().await;
+            normalize(&line, ChatProvider::Hermes, &mut state.normalizer)
+                .map_err(|error| error.to_string())?
+        };
+        for draft in drafts {
+            yield_draft(sink, draft).await;
+        }
+    }
+    Ok(())
+}
+
+async fn fail_hermes_delegations(
+    session: &Arc<AcpSession>,
+    sink: &DraftSender,
+    session_id: &str,
+    launches: &[HermesDelegationLaunch],
+    pending: &HashSet<String>,
+    message: &str,
+) {
+    for launch in launches
+        .iter()
+        .filter(|launch| pending.contains(&launch.delegation_id))
+    {
+        let snapshot = HermesDelegationSnapshot {
+            state: "failed".into(),
+            result: Some(json!({"error": message})),
+        };
+        let _ = emit_hermes_delegation_result(session, sink, session_id, launch, &snapshot).await;
+    }
+}
+
+async fn monitor_openclaw_tasks(
+    session: &Arc<AcpSession>,
+    request: &TurnRequest,
+    session_id: &str,
+    sink: &DraftSender,
+) -> Result<(), String> {
+    let root_run_ids: HashSet<String> = session
+        .state
+        .lock()
+        .await
+        .normalizer
+        .active_agent_ids()
+        .into_iter()
+        .collect();
+    if root_run_ids.is_empty() {
+        return Ok(());
+    }
+
+    let configuration = super::launch::launch_configuration(&request.profile)?;
+    let started_at = Instant::now();
+    let mut last_snapshot_by_task = HashMap::<String, String>::new();
+    let mut consecutive_failures = 0usize;
+
+    loop {
+        if sink.is_closed() {
+            return Ok(());
+        }
+
+        match openclaw_task_snapshot(&configuration, &request.working_directory).await {
+            Ok(tasks) => {
+                consecutive_failures = 0;
+                let relevant = relevant_openclaw_tasks(&tasks, &root_run_ids);
+                let found_roots: HashSet<&str> = relevant
+                    .iter()
+                    .filter_map(|task| task.get("runId").and_then(Value::as_str))
+                    .filter(|run_id| root_run_ids.contains(*run_id))
+                    .collect();
+
+                for task in &relevant {
+                    let Some(task_id) = task.get("taskId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let snapshot = serde_json::to_string(task).unwrap_or_default();
+                    if last_snapshot_by_task.get(task_id) == Some(&snapshot) {
+                        continue;
+                    }
+                    last_snapshot_by_task.insert(task_id.to_string(), snapshot);
+                    let line = serde_json::to_vec(&json!({
+                        "method": "_openclaw/task",
+                        "params": {"sessionId": session_id, "task": task}
+                    }))
+                    .map_err(|error| error.to_string())?;
+                    let drafts = {
+                        let mut state = session.state.lock().await;
+                        normalize(&line, ChatProvider::Openclaw, &mut state.normalizer)
+                            .map_err(|error| error.to_string())?
+                    };
+                    for draft in drafts {
+                        yield_draft(sink, draft).await;
+                    }
+                }
+
+                if found_roots.len() == root_run_ids.len()
+                    && relevant.iter().all(openclaw_task_is_terminal)
+                {
+                    return Ok(());
+                }
+                if found_roots.is_empty() && started_at.elapsed() >= OPENCLAW_TASK_APPEAR_TIMEOUT {
+                    let message = "OpenClaw accepted the subagent run but did not publish it to the Gateway task ledger.";
+                    fail_openclaw_runs(session, sink, session_id, &root_run_ids, message).await;
+                    return Err(message.into());
+                }
+            }
+            Err(error) => {
+                consecutive_failures += 1;
+                if consecutive_failures >= 5 {
+                    let message = format!(
+                        "OpenClaw subagent monitoring stopped after repeated Gateway errors: {error}"
+                    );
+                    fail_openclaw_runs(session, sink, session_id, &root_run_ids, &message).await;
+                    return Err(message);
+                }
+            }
+        }
+
+        tokio::time::sleep(OPENCLAW_TASK_POLL_INTERVAL).await;
+    }
+}
+
+async fn openclaw_task_snapshot(
+    configuration: &super::launch::LaunchConfiguration,
+    working_directory: &str,
+) -> Result<Vec<Value>, String> {
+    let params = json!({"limit": 500}).to_string();
+    let mut command = tokio::process::Command::new(&configuration.executable);
+    command
+        .args([
+            "gateway",
+            "call",
+            "tasks.list",
+            "--json",
+            "--timeout",
+            "5000",
+            "--params",
+            params.as_str(),
+        ])
+        .envs(&configuration.environment)
+        .env("OPENCLAW_HIDE_BANNER", "1")
+        .env("OPENCLAW_SUPPRESS_NOTES", "1")
+        .current_dir(working_directory)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(OPENCLAW_TASK_QUERY_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "Gateway tasks.list timed out".to_string())?
+        .map_err(|error| format!("Could not query Gateway tasks.list: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Gateway tasks.list exited {}",
+            output.status.code().unwrap_or(-1)
+        ));
+    }
+    let response: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Gateway tasks.list returned invalid JSON: {error}"))?;
+    if response.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(response
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Gateway rejected tasks.list")
+            .to_string());
+    }
+    response
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| "Gateway tasks.list omitted its task array".to_string())
+}
+
+fn relevant_openclaw_tasks(tasks: &[Value], root_run_ids: &HashSet<String>) -> Vec<Value> {
+    let mut relevant_task_ids: HashSet<String> = tasks
+        .iter()
+        .filter(|task| {
+            task.get("runId")
+                .and_then(Value::as_str)
+                .is_some_and(|run_id| root_run_ids.contains(run_id))
+        })
+        .filter_map(|task| task.get("taskId").and_then(Value::as_str).map(String::from))
+        .collect();
+
+    loop {
+        let discovered: Vec<String> = tasks
+            .iter()
+            .filter(|task| {
+                task.get("parentTaskId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|parent_id| relevant_task_ids.contains(parent_id))
+            })
+            .filter_map(|task| task.get("taskId").and_then(Value::as_str).map(String::from))
+            .filter(|task_id| !relevant_task_ids.contains(task_id))
+            .collect();
+        if discovered.is_empty() {
+            break;
+        }
+        relevant_task_ids.extend(discovered);
+    }
+
+    let run_id_by_task: HashMap<&str, &str> = tasks
+        .iter()
+        .filter_map(|task| Some((task.get("taskId")?.as_str()?, task.get("runId")?.as_str()?)))
+        .collect();
+    let mut relevant: Vec<Value> = tasks
+        .iter()
+        .filter(|task| {
+            task.get("taskId")
+                .and_then(Value::as_str)
+                .is_some_and(|task_id| relevant_task_ids.contains(task_id))
+                && openclaw_task_is_subagent(task)
+        })
+        .cloned()
+        .map(|mut task| {
+            let parent_run_id = task
+                .get("parentTaskId")
+                .and_then(Value::as_str)
+                .and_then(|task_id| run_id_by_task.get(task_id))
+                .copied();
+            if let (Some(parent_run_id), Some(object)) = (parent_run_id, task.as_object_mut()) {
+                object.insert("parentRunId".into(), Value::String(parent_run_id.into()));
+            }
+            task
+        })
+        .collect();
+    relevant.sort_by(|left, right| {
+        left.get("createdAt")
+            .and_then(Value::as_i64)
+            .cmp(&right.get("createdAt").and_then(Value::as_i64))
+            .then_with(|| {
+                left.get("taskId")
+                    .and_then(Value::as_str)
+                    .cmp(&right.get("taskId").and_then(Value::as_str))
+            })
+    });
+    relevant
+}
+
+fn openclaw_task_is_subagent(task: &Value) -> bool {
+    task.get("kind").and_then(Value::as_str) == Some("subagent")
+        || task.get("runtime").and_then(Value::as_str) == Some("subagent")
+}
+
+fn openclaw_task_is_terminal(task: &Value) -> bool {
+    matches!(
+        task.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "timed_out" | "cancelled")
+    )
+}
+
+async fn fail_openclaw_runs(
+    session: &Arc<AcpSession>,
+    sink: &DraftSender,
+    session_id: &str,
+    run_ids: &HashSet<String>,
+    message: &str,
+) {
+    for run_id in run_ids {
+        let line = serde_json::to_vec(&json!({
+            "method": "_openclaw/task",
+            "params": {"sessionId": session_id, "task": {
+                "runId": run_id, "status": "failed", "error": message
+            }}
+        }))
+        .unwrap_or_default();
+        let drafts = {
+            let mut state = session.state.lock().await;
+            normalize(&line, ChatProvider::Openclaw, &mut state.normalizer).unwrap_or_default()
+        };
+        for draft in drafts {
+            yield_draft(sink, draft).await;
+        }
+    }
 }
 
 async fn ensure_openclaw_model(
@@ -1549,6 +2115,7 @@ fn spawn_reader(session: Arc<AcpSession>, process: Arc<JsonLineProcess>) {
                     state.session_id = None;
                     state.current_model = None;
                     state.current_effort = None;
+                    state.hermes_delegations.clear();
                     state.normalizer = NormalizerState::default();
                     state.supports_load_session = false;
                     state.supports_http_mcp = false;
@@ -1652,6 +2219,10 @@ async fn receive(session: &Arc<AcpSession>, line: &[u8]) {
         return;
     }
 
+    let mut hermes_launch = (session.provider == ChatProvider::Hermes)
+        .then(|| hermes_delegation_launch(&value))
+        .flatten();
+
     let drafts = match normalize(line, session.provider, &mut state.normalizer) {
         Ok(drafts) => drafts,
         Err(error) => {
@@ -1663,6 +2234,16 @@ async fn receive(session: &Arc<AcpSession>, line: &[u8]) {
             return;
         }
     };
+    if session.provider == ChatProvider::Hermes {
+        if hermes_launch.is_none() {
+            hermes_launch = hermes_delegation_launch_from_drafts(&drafts);
+        }
+        if let Some(launch) = hermes_launch {
+            state
+                .hermes_delegations
+                .insert(launch.delegation_id.clone(), launch);
+        }
+    }
 
     // Server → client request: remember the native id for resolve(); answer
     // unsupported methods with -32601 like the Swift runtime.
@@ -1842,6 +2423,7 @@ async fn reset_timed_out_session(session: &Arc<AcpSession>, request_id: &str, me
         state.interactions.clear();
         state.current_model = None;
         state.current_effort = None;
+        state.hermes_delegations.clear();
         state.normalizer = NormalizerState::default();
         state.supports_load_session = false;
         state.supports_http_mcp = false;
@@ -1931,6 +2513,23 @@ mod browser_mcp_tests {
     }
 
     #[test]
+    fn cursor_launch_selects_the_cli_model_before_starting_acp() {
+        let mut request = crate::engine::test_request(ChatProvider::Cursor);
+        request.model = "gpt-5.6-sol-high".into();
+
+        assert_eq!(
+            cursor_arguments(&request).unwrap(),
+            ["--model", "gpt-5.6-sol-high", "acp"]
+        );
+
+        request.model = "default".into();
+        assert_eq!(
+            cursor_arguments(&request).unwrap(),
+            ["--model", "auto", "acp"]
+        );
+    }
+
+    #[test]
     fn reads_omp_acp_config_values() {
         let response = json!({
             "sessionId": "session-id",
@@ -1964,6 +2563,70 @@ mod browser_mcp_tests {
 
         assert!(!session.exists());
         assert!(sibling.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hermes_dispatch_maps_each_goal_to_a_stable_agent_id() {
+        let launch = hermes_delegation_launch(&json!({
+            "params": {"update": {
+                "toolCallId": "tool-1",
+                "rawOutput": serde_json::to_string(&json!({
+                    "status": "dispatched",
+                    "delegation_id": "deleg-1",
+                    "goals": ["First", "Second"]
+                })).unwrap()
+            }}
+        }))
+        .unwrap();
+
+        assert_eq!(launch.delegation_id, "deleg-1");
+        assert_eq!(launch.tasks[0].agent_id, "tool-1");
+        assert_eq!(launch.tasks[1].agent_id, "tool-1:1");
+        assert_eq!(launch.tasks[1].goal, "Second");
+    }
+
+    #[tokio::test]
+    async fn reads_hermes_durable_delegation_results() {
+        let root = std::env::temp_dir().join(format!("maxx-hermes-ledger-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.db");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE async_delegations (
+                    delegation_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL,
+                    result_json TEXT
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO async_delegations (delegation_id, state, result_json)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "deleg-1",
+                    "completed",
+                    json!({"results": [{"task_index": 0, "status": "completed", "summary": "OK"}]})
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let snapshots = read_hermes_delegation_snapshots(&path, vec!["deleg-1".into()])
+            .await
+            .unwrap();
+        assert_eq!(snapshots["deleg-1"].state, "completed");
+        assert_eq!(
+            snapshots["deleg-1"]
+                .result
+                .as_ref()
+                .and_then(|result| result.pointer("/results/0/summary"))
+                .and_then(Value::as_str),
+            Some("OK")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2029,7 +2692,7 @@ mod browser_mcp_tests {
             "http://127.0.0.1:43123/mcp",
             "secret-token",
         ));
-        configure_acp_environment(ChatProvider::Cursor, &[browser], &mut environment);
+        configure_acp_environment(ChatProvider::Grok, &[browser], &mut environment);
         assert!(environment.is_empty());
     }
 
@@ -2125,7 +2788,7 @@ mod browser_mcp_tests {
 
         assert!(acp_session_mcp_servers(ChatProvider::Openclaw, &tools, false).is_empty());
         assert_eq!(
-            acp_session_mcp_servers(ChatProvider::Cursor, &tools, false).len(),
+            acp_session_mcp_servers(ChatProvider::Grok, &tools, false).len(),
             1
         );
     }
@@ -2150,6 +2813,38 @@ mod browser_mcp_tests {
                 .unwrap_err()
                 .contains("whitespace")
         );
+    }
+
+    #[test]
+    fn openclaw_task_snapshot_keeps_only_spawned_runs_and_nested_children() {
+        let tasks = vec![
+            json!({
+                "taskId": "root-task", "runId": "root-run", "kind": "subagent", "status": "running",
+                "title": "Root", "createdAt": 1
+            }),
+            json!({
+                "taskId": "child-task", "runId": "child-run", "parentTaskId": "root-task",
+                "kind": "subagent", "status": "completed", "title": "Child", "createdAt": 2
+            }),
+            json!({
+                "taskId": "internal-cli", "runId": "root-run", "parentTaskId": "root-task",
+                "kind": "cli", "status": "completed", "title": "Internal wrapper", "createdAt": 3
+            }),
+            json!({
+                "taskId": "unrelated-task", "runId": "other-run", "status": "running",
+                "title": "Unrelated", "createdAt": 0
+            }),
+        ];
+        let root_run_ids = HashSet::from(["root-run".to_string()]);
+
+        let relevant = relevant_openclaw_tasks(&tasks, &root_run_ids);
+
+        assert_eq!(relevant.len(), 2);
+        assert_eq!(relevant[0]["runId"], "root-run");
+        assert_eq!(relevant[1]["runId"], "child-run");
+        assert_eq!(relevant[1]["parentRunId"], "root-run");
+        assert!(!openclaw_task_is_terminal(&relevant[0]));
+        assert!(openclaw_task_is_terminal(&relevant[1]));
     }
 
     #[test]
@@ -2325,61 +3020,8 @@ mod browser_mcp_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test]
-    async fn cursor_jsonl_messages_become_gui_turns_and_are_discovered_by_session_id() {
-        let root = std::env::temp_dir().join(format!(
-            "maxx-cursor-session-test-{}",
-            Uuid::new_v4().simple()
-        ));
-        let session_id = Uuid::new_v4();
-        let transcript = root
-            .join("projects")
-            .join("Users-scott-Developer-project")
-            .join("agent-transcripts")
-            .join(session_id.to_string())
-            .join(format!("{session_id}.jsonl"));
-        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-        std::fs::write(
-            &transcript,
-            [
-                json!({"role":"system","message":{"content":[{"type":"text","text":"hidden rules"}]}}).to_string(),
-                json!({"role":"user","timestamp":"2026-08-13T12:00:01Z","message":{"content":[{"type":"text","text":"<user_query>\nbaseline prompt\n</user_query>"}]}}).to_string(),
-                json!({"role":"assistant","message":{"content":[{"type":"text","text":"baseline answer"}]}}).to_string(),
-                json!({"role":"tool","message":{"content":[{"type":"text","text":"tool output"}]}}).to_string(),
-                json!({"role":"user","timestamp":1_786_203_719_000.0,"message":{"content":[{"type":"text","text":"terminal prompt"}]}}).to_string(),
-                json!({"role":"assistant","message":{"content":[{"type":"thinking","text":"private thinking"},{"type":"text","text":"native answer"}]}}).to_string(),
-            ]
-            .join("\n"),
-        )
-        .unwrap();
-
-        assert_eq!(
-            find_cursor_transcript(&root.join("projects"), &session_id.to_string())
-                .await
-                .unwrap(),
-            transcript
-        );
-        let turns = read_cursor_transcript(&transcript, &session_id.to_string())
-            .await
-            .unwrap();
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].user_content, "baseline prompt");
-        assert_eq!(turns[0].assistant_content, "baseline answer");
-        assert_eq!(turns[1].user_content, "terminal prompt");
-        assert_eq!(turns[1].assistant_content, "native answer");
-        assert_eq!(turns[1].started_at.unix_seconds(), 1_786_203_719.0);
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn acp_harnesses_without_privileged_instructions_reject_custom_agents() {
-        let mut cursor = crate::engine::test_request(ChatProvider::Cursor);
-        cursor.agent_instructions = Some("You are Dana.".into());
-        assert!(cursor_arguments(&cursor)
-            .unwrap_err()
-            .contains("cannot run Maxx custom agents safely"));
-
         let mut hermes = crate::engine::test_request(ChatProvider::Hermes);
         hermes.agent_instructions = Some("You are Dana.".into());
         assert!(hermes_arguments(&hermes)

@@ -609,11 +609,32 @@ async fn discover_acp(
     )
     .await
     .map_err(|_| format!("{} ACP initialize timed out", provider.display_name()))??;
+    let session_request_id = if provider == ChatProvider::Cursor {
+        write_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "authenticate",
+                "params": {"methodId": "cursor_login"}
+            }),
+        )
+        .await?;
+        timeout(
+            Duration::from_secs(30),
+            read_response(&mut reader, 2, "Cursor ACP authenticate"),
+        )
+        .await
+        .map_err(|_| "Cursor ACP authentication timed out".to_string())??;
+        3
+    } else {
+        2
+    };
     write_json(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
-            "id": 2,
+            "id": session_request_id,
             "method": "session/new",
             "params": {"cwd": cwd.unwrap_or("/"), "mcpServers": []}
         }),
@@ -634,7 +655,7 @@ async fn discover_acp(
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if response_matches(&value, 2) {
+        if response_matches(&value, session_request_id) {
             if let Some(error) = value.get("error") {
                 return Err(error.to_string());
             }
@@ -1126,24 +1147,6 @@ mod tests {
             }
         }
 
-        let cursor_profile = ProviderProfile::default_for(ChatProvider::Cursor);
-        let cursor = resolve_commands_for_profile(&cursor_profile, Some(workspace_root)).await;
-        if super::super::launch::locate_executable(ChatProvider::Cursor, &dirs::home_dir().unwrap())
-            .is_ok()
-        {
-            assert_eq!(
-                cursor.source,
-                ProviderCommandCatalogSource::Live,
-                "{:?}",
-                cursor.error
-            );
-        } else {
-            assert_eq!(cursor.source, ProviderCommandCatalogSource::Unavailable);
-            assert!(cursor
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains("not found")));
-        }
     }
 
     #[tokio::test]

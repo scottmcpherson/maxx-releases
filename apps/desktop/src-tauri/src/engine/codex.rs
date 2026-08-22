@@ -36,6 +36,15 @@ struct PendingInteraction {
     elicitation_schema: Option<Value>,
 }
 
+#[derive(Clone)]
+struct CollabChild {
+    root_thread_id: String,
+    title: String,
+    role: Option<String>,
+    parent_id: Option<String>,
+    output: Option<String>,
+}
+
 const MAXX_BROWSER_DEVELOPER_INSTRUCTIONS: &str = "The maxx_browser MCP tools are the only browser controls available in Maxx. Use them directly instead of loading any browser-control skill or client. Reuse known tabs. To open a requested URL, call browser_open_tab directly; it selects and reveals the new tab, so do not precede it with status/list calls or follow it with select unless the task specifically requires those operations.";
 const ORDINARY_THREAD_DEVELOPER_INSTRUCTIONS: &str = "The maxx_browser MCP tools are the only browser controls available in Maxx. Use them directly instead of loading any browser-control skill or client. Reuse known tabs. To open a requested URL, call browser_open_tab directly; it selects and reveals the new tab, so do not precede it with status/list calls or follow it with select unless the task specifically requires those operations. This is an ordinary Maxx chat, not a preconfigured agent turn. Do not adopt or prefix replies with a named persona solely because of the working directory, project files, prior messages, or remembered context. A named persona is active only when Maxx supplies it separately as developer instructions.";
 const ORDINARY_THREAD_CONTEXT: &str = "No named Maxx agent persona is active for this turn. Do not adopt a persona or prefix the response with a person's name based on prior messages, the working directory, project files, or external memory. Named-agent identity is supplied separately by Maxx and is absent here.";
@@ -47,6 +56,7 @@ struct InstanceState {
     native_thread_by_thread: HashMap<Uuid, String>,
     active_by_native_thread: HashMap<String, ActiveTurn>,
     interactions: HashMap<Uuid, PendingInteraction>,
+    collab_children: HashMap<String, CollabChild>,
 }
 
 #[derive(Default)]
@@ -609,16 +619,27 @@ async fn handle_incoming(
         Err(_) => return,
     };
     let mut state = instance.state.lock().await;
-    let drafts = match normalize(&line, ChatProvider::Codex, &mut state.normalizer) {
-        Ok(drafts) => drafts,
-        Err(error) => {
-            let sink = lookup_sink(&state, native_thread.as_deref());
-            drop(state);
-            if let Some(sink) = sink {
-                yield_error(&sink, error.to_string()).await;
+    let mut routed_thread = native_thread.clone();
+    let collab_drafts = codex_collab_drafts(
+        &method,
+        &params,
+        native_thread.as_deref(),
+        &mut routed_thread,
+        &mut state.collab_children,
+    );
+    let drafts = match collab_drafts {
+        Some(drafts) => drafts,
+        None => match normalize(&line, ChatProvider::Codex, &mut state.normalizer) {
+            Ok(drafts) => drafts,
+            Err(error) => {
+                let sink = lookup_sink(&state, routed_thread.as_deref());
+                drop(state);
+                if let Some(sink) = sink {
+                    yield_error(&sink, error.to_string()).await;
+                }
+                return;
             }
-            return;
-        }
+        },
     };
 
     // Server requests carry an id and expect a JSON-RPC response; remember the
@@ -671,7 +692,7 @@ async fn handle_incoming(
     if terminal {
         finished_thread = native_thread.clone();
     }
-    let sink = lookup_sink(&state, native_thread.as_deref());
+    let sink = lookup_sink(&state, routed_thread.as_deref());
     if let (Some(thread), true) = (finished_thread, terminal) {
         state.active_by_native_thread.remove(&thread);
     }
@@ -679,6 +700,196 @@ async fn handle_incoming(
     let Some(sink) = sink else { return };
     for draft in drafts {
         yield_draft(&sink, draft).await;
+    }
+}
+
+fn codex_collab_drafts(
+    method: &str,
+    params: &Map<String, Value>,
+    native_thread: Option<&str>,
+    routed_thread: &mut Option<String>,
+    children: &mut HashMap<String, CollabChild>,
+) -> Option<Vec<ProviderEventDraft>> {
+    if method == "thread/started" {
+        let thread = params.get("thread")?.as_object()?;
+        let child_id = thread.get("id")?.as_str()?.to_string();
+        let spawn = thread
+            .get("source")?
+            .get("subAgent")?
+            .get("thread_spawn")?
+            .as_object()?;
+        let parent_id = spawn
+            .get("parent_thread_id")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let immediate_parent = parent_id.clone()?;
+        let root_thread_id = children
+            .get(&immediate_parent)
+            .map(|parent| parent.root_thread_id.clone())
+            .unwrap_or(immediate_parent);
+        let path = spawn.get("agent_path").and_then(Value::as_str);
+        let title = spawn
+            .get("agent_nickname")
+            .and_then(Value::as_str)
+            .or_else(|| path.and_then(|value| value.rsplit('/').find(|part| !part.is_empty())))
+            .unwrap_or("Agent")
+            .to_string();
+        let child = CollabChild {
+            root_thread_id: root_thread_id.clone(),
+            title,
+            role: spawn
+                .get("agent_role")
+                .and_then(Value::as_str)
+                .map(String::from),
+            parent_id,
+            output: None,
+        };
+        children.insert(child_id.clone(), child.clone());
+        *routed_thread = Some(root_thread_id);
+        return Some(vec![codex_agent_draft(
+            child_id,
+            child,
+            RuntimeAgentStatus::Running,
+            None,
+            method,
+        )]);
+    }
+
+    if matches!(method, "item/started" | "item/completed") {
+        if let Some(item) = params.get("item").and_then(Value::as_object) {
+            if item.get("type").and_then(Value::as_str) == Some("subAgentActivity") {
+                let child_id = item.get("agentThreadId")?.as_str()?.to_string();
+                let root_thread_id = native_thread?.to_string();
+                let path = item.get("agentPath").and_then(Value::as_str);
+                let child = children
+                    .get(&child_id)
+                    .cloned()
+                    .unwrap_or_else(|| CollabChild {
+                        root_thread_id: root_thread_id.clone(),
+                        title: path
+                            .and_then(|value| value.rsplit('/').find(|part| !part.is_empty()))
+                            .unwrap_or("Agent")
+                            .to_string(),
+                        role: None,
+                        parent_id: None,
+                        output: None,
+                    });
+                children.insert(child_id.clone(), child.clone());
+                let status = if item.get("kind").and_then(Value::as_str) == Some("interrupted") {
+                    RuntimeAgentStatus::Cancelled
+                } else {
+                    RuntimeAgentStatus::Running
+                };
+                return Some(vec![codex_agent_draft(
+                    child_id, child, status, None, method,
+                )]);
+            }
+        }
+    }
+
+    let child_id = native_thread?;
+    let mut child = children.get(child_id)?.clone();
+    *routed_thread = Some(child.root_thread_id.clone());
+    if method == "item/completed" {
+        if let Some(item) = params.get("item").and_then(Value::as_object) {
+            if matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("agentMessage" | "agent_message")
+            ) {
+                if let Some(output) = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(String::from)
+                {
+                    child.output = Some(output);
+                    children.insert(child_id.to_string(), child.clone());
+                    return Some(vec![codex_agent_draft(
+                        child_id.to_string(),
+                        child,
+                        RuntimeAgentStatus::Running,
+                        None,
+                        method,
+                    )]);
+                }
+            }
+        }
+    }
+    let status = match method {
+        "turn/started" => Some(RuntimeAgentStatus::Running),
+        "turn/completed" => Some(
+            match params
+                .get("turn")
+                .and_then(|turn| turn.get("status"))
+                .and_then(Value::as_str)
+            {
+                Some("failed") => RuntimeAgentStatus::Failed,
+                Some("interrupted") | Some("cancelled") => RuntimeAgentStatus::Cancelled,
+                _ => RuntimeAgentStatus::Completed,
+            },
+        ),
+        "thread/status/changed" => Some(
+            match params
+                .get("status")
+                .and_then(|status| status.get("type"))
+                .and_then(Value::as_str)
+            {
+                Some("systemError") => RuntimeAgentStatus::Failed,
+                Some("idle") => RuntimeAgentStatus::Completed,
+                _ => RuntimeAgentStatus::Running,
+            },
+        ),
+        "thread/closed" => None,
+        "error" if params.get("willRetry").and_then(Value::as_bool) != Some(true) => {
+            Some(RuntimeAgentStatus::Failed)
+        }
+        _ => None,
+    };
+    Some(
+        status
+            .map(|status| {
+                vec![codex_agent_draft(
+                    child_id.to_string(),
+                    child,
+                    status,
+                    None,
+                    method,
+                )]
+            })
+            .unwrap_or_default(),
+    )
+}
+
+fn codex_agent_draft(
+    id: String,
+    child: CollabChild,
+    status: RuntimeAgentStatus,
+    detail: Option<String>,
+    method: &str,
+) -> ProviderEventDraft {
+    ProviderEventDraft::Payload {
+        kind: RuntimeEventKind::agent_activity(),
+        item_id: Some(format!("agent:{id}")),
+        request_id: None,
+        payload: RuntimeEventPayload {
+            agent: Some(RuntimeAgentActivity {
+                id,
+                parent_id: child.parent_id,
+                title: child.title,
+                role: child.role,
+                model: None,
+                status,
+                detail,
+                output: child.output,
+            }),
+            ..Default::default()
+        },
+        native_reference: Some(ProviderNativeReference {
+            protocol_name: "codex-app-server".into(),
+            event_type: Some(method.into()),
+            ..Default::default()
+        }),
     }
 }
 
@@ -1019,5 +1230,93 @@ mod browser_mcp_tests {
         assert_eq!(turns[0].user_content, "Build it");
         assert_eq!(turns[0].assistant_content, "Working on it.\n\nDone.");
         assert_eq!(turns[0].started_at.unix_seconds(), 1_700_000_000.0);
+    }
+
+    #[test]
+    fn native_collab_child_routes_to_parent_as_agent_activity() {
+        let mut children = HashMap::new();
+        let params = json!({
+            "thread": {
+                "id": "child",
+                "source": {"subAgent": {"thread_spawn": {
+                    "parent_thread_id": "parent", "agent_nickname": "researcher",
+                    "agent_role": "explorer", "agent_path": "/root/researcher"
+                }}}
+            }
+        });
+        let mut routed = None;
+        let drafts = codex_collab_drafts(
+            "thread/started",
+            params.as_object().unwrap(),
+            Some("child"),
+            &mut routed,
+            &mut children,
+        )
+        .unwrap();
+        assert_eq!(routed.as_deref(), Some("parent"));
+        let ProviderEventDraft::Payload { payload, .. } = &drafts[0] else {
+            panic!()
+        };
+        assert_eq!(payload.agent.as_ref().unwrap().title, "researcher");
+    }
+
+    #[test]
+    fn native_collab_child_output_is_carried_into_completion() {
+        let mut children = HashMap::new();
+        let started = json!({
+            "thread": {
+                "id": "child",
+                "source": {"subAgent": {"thread_spawn": {
+                    "parent_thread_id": "parent", "agent_nickname": "researcher"
+                }}}
+            }
+        });
+        let mut routed = None;
+        codex_collab_drafts(
+            "thread/started",
+            started.as_object().unwrap(),
+            Some("child"),
+            &mut routed,
+            &mut children,
+        )
+        .unwrap();
+
+        let message = json!({
+            "item": {
+                "id": "message", "type": "agentMessage",
+                "text": "Found the provider flow", "phase": "final_answer"
+            }
+        });
+        let drafts = codex_collab_drafts(
+            "item/completed",
+            message.as_object().unwrap(),
+            Some("child"),
+            &mut routed,
+            &mut children,
+        )
+        .unwrap();
+        let ProviderEventDraft::Payload { payload, .. } = &drafts[0] else {
+            panic!()
+        };
+        assert_eq!(
+            payload.agent.as_ref().unwrap().output.as_deref(),
+            Some("Found the provider flow")
+        );
+
+        let completed = json!({"turn": {"status": "completed"}});
+        let drafts = codex_collab_drafts(
+            "turn/completed",
+            completed.as_object().unwrap(),
+            Some("child"),
+            &mut routed,
+            &mut children,
+        )
+        .unwrap();
+        let ProviderEventDraft::Payload { payload, .. } = &drafts[0] else {
+            panic!()
+        };
+        let agent = payload.agent.as_ref().unwrap();
+        assert_eq!(agent.status, RuntimeAgentStatus::Completed);
+        assert_eq!(agent.output.as_deref(), Some("Found the provider flow"));
     }
 }

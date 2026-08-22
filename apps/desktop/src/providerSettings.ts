@@ -20,7 +20,7 @@ export const PROVIDER_INSTALL_GUIDES: Record<ChatProvider, ProviderInstallGuide>
     executable: "grok",
   },
   cursor: {
-    url: "https://docs.cursor.com/en/cli/installation",
+    url: "https://cursor.com/docs/cli/acp",
     executable: "cursor-agent",
   },
   openclaw: {
@@ -76,7 +76,7 @@ export function setModelVisibility(
 }
 
 export function providerCanBeEnabled(health: ProviderHealth | undefined): boolean {
-  return health?.state === "ready";
+  return health?.state === "ready" || health?.state === "authenticationRequired";
 }
 
 export function disableUnavailableProfiles(

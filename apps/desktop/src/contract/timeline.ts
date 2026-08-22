@@ -132,6 +132,7 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
         break;
       }
       case EventKind.sessionBinding:
+      case EventKind.agentActivity:
         break; // bookkeeping, not a visible card
       case EventKind.approvalRequest:
       case EventKind.userInputRequest: {
