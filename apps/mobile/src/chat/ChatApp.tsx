@@ -48,7 +48,14 @@ import {
   type RuntimeEventEnvelope,
   type TurnFinishedEnvelope,
 } from "../types";
-import { choosePhotoOrVideo, pasteClipboardImage, pickDocument, takePhoto, uploadAttachment } from "./attachments";
+import {
+  choosePhotoOrVideo,
+  pasteClipboardImage,
+  pickDocument,
+  takePhoto,
+  uploadAttachment,
+  type ComposerAttachment,
+} from "./attachments";
 import { canPreviewAsNativeImage } from "./attachmentTypes";
 import {
   activityPresentation,
@@ -481,8 +488,8 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const [draft, setDraft] = useState("");
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
-  const attachmentsRef = useRef<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [runtimeUpdating, setRuntimeUpdating] = useState(false);
@@ -723,7 +730,7 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
     }
   };
 
-  const removeAttachment = useCallback((attachment: ChatAttachment) => {
+  const removeAttachment = useCallback((attachment: ComposerAttachment) => {
     setAttachments((items) => {
       const next = items.filter((candidate) => candidate.id !== attachment.id);
       attachmentsRef.current = next;
@@ -1077,26 +1084,6 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
         ]}
         onLayout={(event) => setComposerHeight(event.nativeEvent.layout.height)}
       >
-        {attachments.length ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.attachmentTray}>
-            {attachments.map((item) => (
-              <View key={item.id} style={styles.attachmentChip}>
-                <SymbolView name={item.mimeType.startsWith("image/") ? "photo" : "doc.fill"} size={15} tintColor={colors.accent} />
-                <Text numberOfLines={1} style={styles.attachmentName}>{item.displayName}</Text>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Remove ${item.displayName}`}
-                  accessibilityState={{ disabled: sending }}
-                  disabled={sending}
-                  onPress={() => removeAttachment(item)}
-                >
-                  <SymbolView name="xmark.circle.fill" size={17} tintColor={colors.tertiary} />
-                </Pressable>
-              </View>
-            ))}
-          </ScrollView>
-        ) : null}
-
         {conversationActive ? <Text style={styles.voiceStatus}>{conversationStatus(conversationPhase)}</Text> : null}
         {voice.error ? <Text style={styles.voiceError}>{voice.error}</Text> : null}
         <View style={styles.composerRow}>
@@ -1106,6 +1093,23 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
             style={styles.composer}
             fallbackStyle={[styles.composerFallback, (voice.recording || conversationActive) && styles.composerRecording]}
           >
+            {attachments.length ? (
+              <ScrollView
+                horizontal
+                bounces={false}
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.attachmentTray}
+              >
+                {attachments.map((item) => (
+                  <ComposerAttachmentChip
+                    key={item.id}
+                    attachment={item}
+                    disabled={sending}
+                    onRemove={() => removeAttachment(item)}
+                  />
+                ))}
+              </ScrollView>
+            ) : null}
             <TextInput
               ref={composerInputRef}
               accessibilityLabel="Message"
@@ -1156,6 +1160,43 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
         </View>
       </Animated.View>
 
+    </View>
+  );
+}
+
+function ComposerAttachmentChip({ attachment, disabled, onRemove }: {
+  attachment: ComposerAttachment;
+  disabled: boolean;
+  onRemove: () => void;
+}) {
+  const [previewFailed, setPreviewFailed] = useState(false);
+  const showPreview = !!attachment.previewUri && !previewFailed;
+  return (
+    <View style={styles.attachmentChip}>
+      {showPreview ? (
+        <Image
+          source={{ uri: attachment.previewUri }}
+          style={styles.attachmentThumbnail}
+          resizeMode="cover"
+          onError={() => setPreviewFailed(true)}
+        />
+      ) : (
+        <View style={styles.attachmentIcon}>
+          <SymbolView name={attachmentSymbol(attachment.mimeType)} size={17} tintColor={colors.accent} />
+        </View>
+      )}
+      <Text numberOfLines={1} style={styles.attachmentName}>{attachment.displayName}</Text>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Remove ${attachment.displayName}`}
+        accessibilityState={{ disabled }}
+        disabled={disabled}
+        hitSlop={8}
+        style={styles.attachmentRemove}
+        onPress={onRemove}
+      >
+        <SymbolView name="xmark.circle.fill" size={17} tintColor={colors.tertiary} />
+      </Pressable>
     </View>
   );
 }
@@ -2102,14 +2143,17 @@ const styles = StyleSheet.create({
   emptyTitle: { color: colors.text, fontSize: 24, fontWeight: "700", textAlign: "center" },
   emptyBody: { color: colors.secondary, fontSize: 15, lineHeight: 22, textAlign: "center", maxWidth: 370 },
   emptyAction: { marginTop: 6 },
-  attachmentTray: { paddingHorizontal: 12, paddingVertical: 7, gap: 8 },
-  attachmentChip: { maxWidth: 230, height: 36, borderRadius: 12, paddingHorizontal: 10, flexDirection: "row", gap: 7, alignItems: "center", backgroundColor: colors.elevatedSoft, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.borderStrong },
+  attachmentTray: { paddingHorizontal: 5, paddingTop: 5, paddingBottom: 1, gap: 8 },
+  attachmentChip: { maxWidth: 240, height: 44, borderRadius: 14, paddingHorizontal: 5, flexDirection: "row", gap: 8, alignItems: "center", backgroundColor: colors.elevatedSoft, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.borderStrong },
+  attachmentThumbnail: { width: 34, height: 34, borderRadius: 10, backgroundColor: colors.elevated },
+  attachmentIcon: { width: 34, height: 34, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(92,139,219,0.16)" },
   attachmentName: { color: colors.text, fontSize: 12, flexShrink: 1 },
+  attachmentRemove: { width: 22, height: 34, alignItems: "center", justifyContent: "center" },
   voiceError: { color: colors.danger, fontSize: 11, paddingHorizontal: 18, paddingBottom: 4 },
   voiceStatus: { color: colors.accent, fontSize: 11, fontWeight: "700", paddingHorizontal: 18, paddingBottom: 4 },
   composerOverlay: { position: "absolute", left: 0, right: 0, bottom: 0, zIndex: 20 },
   composerRow: { paddingHorizontal: 10, paddingTop: 7 },
-  composer: { width: "100%", minHeight: 92, maxHeight: 196, borderRadius: 25, overflow: "hidden", paddingHorizontal: 4, paddingTop: 4, paddingBottom: 4 },
+  composer: { width: "100%", minHeight: 92, maxHeight: 244, borderRadius: 25, overflow: "hidden", paddingHorizontal: 4, paddingTop: 4, paddingBottom: 4 },
   composerFallback: { backgroundColor: "rgba(23,28,37,0.94)" },
   composerRecording: { backgroundColor: "rgba(88,31,40,0.94)" },
   composerInput: { minHeight: 42, maxHeight: 135, paddingTop: 10, paddingBottom: 7, paddingHorizontal: 11, color: colors.text, fontSize: 16, lineHeight: 21 },

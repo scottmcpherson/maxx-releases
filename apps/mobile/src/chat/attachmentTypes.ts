@@ -51,6 +51,14 @@ export function canPreviewAsNativeImage(mimeType: string): boolean {
   return NATIVE_IMAGE_MIME_TYPES.has(mimeType.toLowerCase());
 }
 
+export function localImagePreviewUri(
+  mimeType: string,
+  source: { uri: string } | { dataBase64: string },
+): string | undefined {
+  if (!mimeType.toLowerCase().startsWith("image/")) return undefined;
+  return "uri" in source ? source.uri : `data:${mimeType};base64,${source.dataBase64}`;
+}
+
 export function clipboardImageBase64(dataUri: string): string {
   const match = /^data:image\/(?:png|jpeg);base64,(.+)$/is.exec(dataUri);
   if (!match?.[1]) throw new Error("The clipboard image could not be read.");

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attachmentMimeType, canPreviewAsNativeImage, clipboardImageBase64 } from "./attachmentTypes";
+import { attachmentMimeType, canPreviewAsNativeImage, clipboardImageBase64, localImagePreviewUri } from "./attachmentTypes";
 
 describe("mobile attachment types", () => {
   it.each([
@@ -29,6 +29,12 @@ describe("mobile attachment types", () => {
     expect(canPreviewAsNativeImage("image/svg+xml")).toBe(false);
     expect(canPreviewAsNativeImage("image/heic")).toBe(false);
     expect(canPreviewAsNativeImage("image/avif")).toBe(false);
+  });
+
+  it("keeps local image sources for pending composer thumbnails", () => {
+    expect(localImagePreviewUri("image/heic", { uri: "file:///photo.heic" })).toBe("file:///photo.heic");
+    expect(localImagePreviewUri("image/png", { dataBase64: "cG5n" })).toBe("data:image/png;base64,cG5n");
+    expect(localImagePreviewUri("video/mp4", { uri: "file:///movie.mp4" })).toBeUndefined();
   });
 
   it("extracts image bytes from Expo clipboard data URIs", () => {

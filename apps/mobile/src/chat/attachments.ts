@@ -5,7 +5,7 @@ import { File } from "expo-file-system";
 import * as ImagePicker from "expo-image-picker";
 import type { MaxxHostClient } from "../connection/MaxxHostClient";
 import type { ChatAttachment } from "../types";
-import { attachmentMimeType, clipboardImageBase64 } from "./attachmentTypes";
+import { attachmentMimeType, clipboardImageBase64, localImagePreviewUri } from "./attachmentTypes";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 
@@ -13,6 +13,10 @@ type AttachmentUpload = {
   name: string;
   mimeType: string;
 } & ({ uri: string } | { dataBase64: string });
+
+export type ComposerAttachment = ChatAttachment & {
+  previewUri?: string;
+};
 
 export async function pickDocument() {
   const result = await DocumentPicker.getDocumentAsync({
@@ -63,16 +67,17 @@ export async function pasteClipboardImage(): Promise<AttachmentUpload> {
 export async function uploadAttachment(
   client: MaxxHostClient,
   item: AttachmentUpload | null,
-): Promise<ChatAttachment | null> {
+): Promise<ComposerAttachment | null> {
   if (!item) return null;
   const bytes = "uri" in item
     ? Buffer.from(await new File(item.uri).arrayBuffer())
     : Buffer.from(item.dataBase64, "base64");
   if (bytes.byteLength === 0) throw new Error("The attachment is empty.");
   if (bytes.byteLength > MAX_BYTES) throw new Error("Attachments must be 20 MB or smaller.");
-  return client.request<ChatAttachment>("upload_media", {
+  const attachment = await client.request<ChatAttachment>("upload_media", {
     dataBase64: bytes.toString("base64"),
     mimeType: item.mimeType,
     displayName: item.name,
   });
+  return { ...attachment, previewUri: localImagePreviewUri(item.mimeType, item) };
 }
