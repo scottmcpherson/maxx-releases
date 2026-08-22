@@ -466,12 +466,18 @@ export function ThreadView({
   return (
     <div className="workspace-stage flex h-full min-h-0 min-w-0 flex-1 bg-background" aria-hidden={browserExpanded} inert={browserExpanded}>
       <main className="flex min-w-0 flex-1 flex-col bg-background">
-        <header className={cn("flex h-10 shrink-0 items-center gap-2 px-3 [-webkit-app-region:drag]", !sidebarOpen && "ps-12")} onMouseDown={beginWindowDrag}>
+        <header
+          className={cn(
+            "flex h-[var(--titlebar-height)] shrink-0 items-center gap-2 pe-3 [-webkit-app-region:drag]",
+            sidebarOpen ? "ps-3" : "ps-[var(--collapsed-content-clearance)]",
+          )}
+          onMouseDown={beginWindowDrag}
+        >
           {!sidebarOpen && <span className="window-sidebar-toggle-cutout" aria-hidden="true" />}
           <div className="flex items-center gap-2 [-webkit-app-region:no-drag]">
             {!sidebarOpen && (
               <>
-                <IconButton label="New agent" tooltip="New agent" onClick={() => startNewThread()}>
+                <IconButton label="New chat" tooltip="New chat" onClick={() => startNewThread()}>
                   <Icons.compose />
                 </IconButton>
                 <span className="h-4 w-px bg-border" aria-hidden="true" />
@@ -1235,7 +1241,10 @@ function NewAgentView({
   return (
     <main className="relative flex min-w-0 flex-1 flex-col bg-background">
       <header
-        className={cn("h-10 shrink-0 [-webkit-app-region:drag]", !sidebarOpen && "ps-12")}
+        className={cn(
+          "h-[var(--titlebar-height)] shrink-0 pe-3 [-webkit-app-region:drag]",
+          sidebarOpen ? "ps-3" : "ps-[var(--collapsed-content-clearance)]",
+        )}
         onMouseDown={beginWindowDrag}
       >
         {!sidebarOpen && <span className="window-sidebar-toggle-cutout" aria-hidden="true" />}

@@ -24,6 +24,7 @@ import {
   CommandGroup,
   CommandItem,
   CommandList,
+  CommandShortcut,
 } from "./ui/command";
 import { Button } from "./ui/button";
 import { Spinner } from "./ui/spinner";
@@ -274,9 +275,9 @@ function OpenSlashCommandMenu({ menu }: { menu: SlashCommandMenuState }) {
             <strong className="truncate font-medium">{item.displayName || item.invocation}</strong>
             <small className="truncate text-xs text-muted-foreground">{item.description || item.argumentHint || item.source}</small>
           </span>
-          <span className="max-w-28 truncate text-xs capitalize text-muted-foreground">
+          <CommandShortcut className="max-w-28 truncate capitalize tracking-normal">
             {item.scope || (item.kind === "skill" ? "Skill" : item.kind === "prompt" ? "Prompt" : "Command")}
-          </span>
+          </CommandShortcut>
         </CommandItem>
         ))}
         </CommandGroup>

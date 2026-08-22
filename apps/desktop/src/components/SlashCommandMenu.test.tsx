@@ -46,6 +46,7 @@ describe("SlashCommandMenu", () => {
     expect(markup).toContain("overscroll-contain");
     expect(markup.match(/data-slot="command-item"/g)).toHaveLength(8);
     expect(markup.match(/data-command-index=/g)).toHaveLength(8);
+    expect(markup.match(/data-slot="command-shortcut"/g)).toHaveLength(8);
     expect(markup).toContain("hover:bg-muted");
   });
 
