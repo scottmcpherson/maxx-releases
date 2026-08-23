@@ -65,6 +65,7 @@ export function orderedEvents(events: ProviderRuntimeEvent[]): ProviderRuntimeEv
 export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   const indexByKey = new Map<string, number>();
+  const terminalStateByTurn = new Map<string, ProviderTurnTerminalState>();
 
   const upsert = (key: string, item: TimelineItem) => {
     const existing = indexByKey.get(key);
@@ -147,12 +148,14 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
         break;
       }
       case EventKind.turnTerminal: {
+        const terminalState = payload.terminalState ?? "completed";
+        terminalStateByTurn.set(event.turnID, terminalState);
         const key = `terminal:${event.turnID}`;
         upsert(key, {
           type: "terminal",
           key,
           turnID: event.turnID,
-          state: payload.terminalState ?? "completed",
+          state: terminalState,
         });
         break;
       }
@@ -167,5 +170,32 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
       }
     }
   }
-  return items;
+  return items.map((item) => {
+    if (item.type !== "card") return item;
+    const terminalState = terminalStateByTurn.get(item.turnID);
+    if (!terminalState) return item;
+
+    const itemState = item.event.payload.state ?? item.event.payload.tool?.state;
+    if (itemState !== "pending" && itemState !== "running" && itemState !== "waiting") {
+      return item;
+    }
+
+    const closedState = terminalState === "completed"
+      ? "completed"
+      : terminalState === "failed"
+        ? "failed"
+        : "cancelled";
+    const tool = item.event.payload.tool;
+    return {
+      ...item,
+      event: {
+        ...item.event,
+        payload: {
+          ...item.event.payload,
+          state: closedState,
+          tool: tool ? { ...tool, state: closedState } : undefined,
+        },
+      },
+    };
+  });
 }

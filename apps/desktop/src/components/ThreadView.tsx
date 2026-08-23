@@ -9,7 +9,7 @@ import {
   AgentDefinition,
   ChatProject,
   ChatThread,
-  ProviderProfile,
+  WorkspaceDocument,
   isChatsProject,
   projectName,
   RuntimeInteractionDecision,
@@ -17,8 +17,9 @@ import {
 import { formatKeyboardShortcut } from "../keyboardShortcuts";
 import { parseMessageContent } from "../media";
 import { providerSupportsSteering } from "../messageQueue";
-import { mentionedAgents, splitMentions } from "../mentions";
+import { splitMentions } from "../mentions";
 import { relativeTime } from "../relativeTime";
+import { parseMaxxAgentChatCommand } from "../slashCommands";
 import { useAppStore } from "../store/appStore";
 import { showsPinnedSummary } from "../summary";
 import { beginWindowDrag } from "../windowDrag";
@@ -64,10 +65,10 @@ import { Bubble, BubbleContent } from "./ui/bubble";
 import { Message, MessageContent } from "./ui/message";
 import { Marker, MarkerContent } from "./ui/marker";
 import { Spinner } from "./ui/spinner";
-import { Textarea } from "./ui/textarea";
 import { cn } from "../lib/utils";
 import { TimelineDisclosure } from "./TimelineDisclosure";
 import { SentAttachment } from "./SentAttachment";
+import { DelegationStatusRow } from "./DelegationStatusRow";
 
 // Stable references so Streamdown's memoization survives re-renders.
 const markdownPlugins = { code };
@@ -431,12 +432,17 @@ export function ThreadView({
   };
   const submit = async () => {
     if ((!draft.trim() && composerAttachments.attachments.length === 0 && browserAnnotations.length === 0) || submitting) return;
-    // A mention routes the message to those agents in a side thread; the main
-    // thread's provider never sees it. Multiple mentions respond in sequence.
-    const mentioned = mentionedAgents(draft, agents);
+    // Mentions are references for the current harness. Only Maxx's explicit
+    // `/chat @agent …` command branches into an immediately visible side thread.
+    const agentChat = parseMaxxAgentChatCommand(draft, agents);
+    if (agentChat && agentChat.agentIDs.length === 0) {
+      setSurfaceError("Use /chat @agent followed by the message for that agent.");
+      return;
+    }
+    setSurfaceError(null);
     setSubmitting(true);
-    const sent = await (mentioned.length > 0
-      ? startSideThread(project.id, thread.id, mentioned.map((agent) => agent.id), draft.trim(), composerAttachments.payload.attachmentPaths, [...browserAnnotations], composerAttachments.payload.attachmentIds)
+    const sent = await (agentChat
+      ? startSideThread(project.id, thread.id, agentChat.agentIDs, agentChat.prompt, composerAttachments.payload.attachmentPaths, [...browserAnnotations], composerAttachments.payload.attachmentIds)
       : sendPrompt(draft.trim(), composerAttachments.payload.attachmentPaths, [...browserAnnotations], composerAttachments.payload.attachmentIds));
     setSubmitting(false);
     if (!sent) return;
@@ -802,6 +808,7 @@ export function ThreadTimeline({
 }) {
   const [ready, setReady] = useState(false);
   const showProviderDiagnostics = useAppStore((state) => state.showProviderDiagnostics);
+  const revealAgentActivity = useAppStore((state) => state.revealAgentActivity);
   // Keep resize instant while the thread is settling (markdown/code layout
   // still resizing). Smooth stickiness only after that avoids a bounce.
   const [resizeMode, setResizeMode] = useState<"instant" | "smooth">("instant");
@@ -897,6 +904,16 @@ export function ThreadTimeline({
                 <summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 px-3 text-sm text-muted-foreground marker:hidden [&::-webkit-details-marker]:hidden"><Icons.terminal aria-hidden="true" />Terminal session</summary>
                 <pre className="max-h-[26.25rem] overflow-auto border-t border-border p-3 font-mono text-xs leading-snug text-foreground select-text">{row.text}</pre>
               </details>
+            );
+          }
+          if (row.kind === "delegation") {
+            return (
+              <DelegationStatusRow
+                key={row.key}
+                delegation={row.delegation}
+                agent={agentsByID?.get(row.delegation.agentID)}
+                onOpen={() => revealAgentActivity(threadID, `maxx:${row.delegation.id}`)}
+              />
             );
           }
           const byline = bylineByRowKey.get(row.key);
@@ -1122,12 +1139,13 @@ function NewAgentView({
   sidebarOpen,
 }: {
   projects: ChatProject[];
-  remotes: { host: { id: string; name: string }; workspace: { projects: ChatProject[]; providerProfiles?: ProviderProfile[] } }[];
+  remotes: { host: { id: string; name: string }; workspace: WorkspaceDocument }[];
   initialProjectID: string | null;
   initialHostID: string;
   sidebarOpen: boolean;
 }) {
-  const profiles = useAppStore((state) => state.workspace?.providerProfiles ?? []);
+  const localWorkspace = useAppStore((state) => state.workspace);
+  const profiles = localWorkspace?.providerProfiles ?? [];
   const createThreadAndSend = useAppStore((state) => state.createThreadAndSend);
   const addThread = useAppStore((state) => state.addThread);
   const requestVoiceConversation = useAppStore((state) => state.requestVoiceConversation);
@@ -1161,6 +1179,11 @@ function NewAgentView({
   ) ?? hosted.find((item) => item.project.id === initialProjectID);
   const projectID = selectedProject?.project.id ?? null;
   const selectedContextHostID = selectedProject?.hostId ?? "local";
+  const selectedWorkspace = selectedContextHostID === "local"
+    ? localWorkspace
+    : remotes.find((session) => session.host.id === selectedContextHostID)?.workspace ?? localWorkspace;
+  const selectedProfiles = selectedWorkspace?.providerProfiles ?? profiles;
+  const agents = selectedWorkspace?.agents ?? [];
   const dictationShortcut = useAppStore((state) => state.keyboardShortcuts.toggleDictation);
   const voiceSettings = useAppStore((state) => state.workspace?.voice ?? DEFAULT_VOICE_SETTINGS);
   const voiceEnabled = voiceSettings.isEnabled;
@@ -1183,6 +1206,15 @@ function NewAgentView({
   const [sending, setSending] = useState(false);
   const [addingOnHost, setAddingOnHost] = useState<{ id: string; name: string } | null>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const mentionMenu = useMentionMenu({ agents, textareaRef: textRef, setDraft });
+  const slashCommandMenu = useSlashCommandMenu({
+    provider: runtime.provider,
+    profileId: selectedProfiles.find((profile) => profile.provider === runtime.provider)?.id,
+    workingDirectory: selectedProject?.project.folderPath,
+    hostId: selectedContextHostID,
+    textareaRef: textRef,
+    setDraft,
+  });
   const composerAttachments = useComposerAttachments();
 
   useEffect(() => textRef.current?.focus(), []);
@@ -1275,21 +1307,41 @@ function NewAgentView({
               onAddRemoteProject={setAddingOnHost}
             />
             <div
-              className="flex flex-col gap-1 rounded-xl border border-border bg-card p-2.5"
+              className="relative flex flex-col gap-1 rounded-xl border border-border bg-card p-2.5"
               onPaste={composerAttachments.onPaste}
               onDragOver={composerAttachments.onDragOver}
               onDrop={composerAttachments.onDrop}
             >
+            <SlashCommandMenu menu={slashCommandMenu} />
+            <MentionMenu menu={mentionMenu} />
             {surface === "gui" && <PendingAttachmentStrip attachments={composerAttachments.attachments} onRemove={composerAttachments.remove} />}
-            <Textarea
+            <MentionTextarea
               ref={textRef}
-              variant="composer"
-              className="min-h-6 max-h-45 resize-none"
+              agents={agents}
+              rows={1}
               value={draft}
               aria-label="New agent prompt"
+              aria-controls={slashCommandMenu.open ? "composer-slash-menu" : undefined}
+              aria-expanded={slashCommandMenu.open}
               placeholder="Plan, build, or ask anything"
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                mentionMenu.refresh();
+                slashCommandMenu.refresh();
+              }}
+              onClick={() => {
+                mentionMenu.refresh();
+                slashCommandMenu.refresh();
+              }}
+              onKeyUp={(event) => {
+                if (event.key.startsWith("Arrow")) {
+                  mentionMenu.refresh();
+                  slashCommandMenu.refresh();
+                }
+              }}
               onKeyDown={(event) => {
+                if (slashCommandMenu.onKeyDown(event)) return;
+                if (mentionMenu.onKeyDown(event)) return;
                 if (event.key === "Escape" && dictation.isActive) {
                   event.preventDefault();
                   dictation.cancel();

@@ -36,6 +36,7 @@ import type {
 import type { GitBranchList, GitCommitResult, GitRepositoryStatus } from "./git";
 import {
   ActiveTurnRecord,
+  AgentDelegationUpdatedEnvelope,
   AgentDefinition,
   Automation,
   AutomationChangedEnvelope,
@@ -617,6 +618,8 @@ export const ipc = {
     listen<TurnFinishedEnvelope>("turn://finished", handler),
   onThreadTitleUpdated: (handler: (envelope: ThreadTitleUpdatedEnvelope) => void): Promise<UnlistenFn> =>
     listen<ThreadTitleUpdatedEnvelope>("thread://title-updated", handler),
+  onDelegationUpdated: (handler: (envelope: AgentDelegationUpdatedEnvelope) => void): Promise<UnlistenFn> =>
+    listen<AgentDelegationUpdatedEnvelope>("delegation://updated", handler),
 };
 
 export function mediaURL(path: string): string {

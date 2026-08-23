@@ -785,6 +785,7 @@ async fn generate_commit_message(
             session_id: None,
             ephemeral: false,
             unattended: false,
+            auto_approve_tools: false,
             profile,
             agent_id: None,
             host_tools: Vec::new(),

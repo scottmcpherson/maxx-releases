@@ -2,11 +2,19 @@
 """Fake OMP ACP server validating model/thinking config before prompting."""
 
 import json
+import os
 import sys
 
 
 def send(value):
     print(json.dumps(value), flush=True)
+
+
+EXPECTED_MODEL = os.environ.get("FAKE_OMP_EXPECT_MODEL", "sparky/qwen")
+EXPECTED_THINKING = os.environ.get("FAKE_OMP_EXPECT_THINKING", "off")
+EXPECTED_AGENT_NAME = os.environ.get("FAKE_OMP_EXPECT_AGENT_NAME")
+EXPECTED_AGENT_INSTRUCTIONS = os.environ.get("FAKE_OMP_EXPECT_AGENT_INSTRUCTIONS")
+EXPECTED_AUTO_APPROVE = os.environ.get("FAKE_OMP_EXPECT_AUTO_APPROVE") == "1"
 
 
 def config_options(model, thinking):
@@ -19,6 +27,7 @@ def config_options(model, thinking):
             "options": [
                 {"value": "default/model", "name": "Default Model"},
                 {"value": "sparky/qwen", "name": "Sparky Qwen"},
+                {"value": "sparky/deepseek", "name": "Sparky DeepSeek"},
             ],
         },
         {
@@ -29,13 +38,35 @@ def config_options(model, thinking):
             "options": [
                 {"value": "off", "name": "Off"},
                 {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
             ],
         },
     ]
 
 
-if sys.argv[1:] != ["acp"]:
-    raise SystemExit(f"expected only the acp subcommand, got {sys.argv[1:]}")
+arguments = sys.argv[1:]
+if not arguments or arguments.pop() != "acp":
+    raise SystemExit(f"unexpected OMP arguments: {sys.argv[1:]}")
+system_prompt = None
+auto_approve = False
+while arguments:
+    option = arguments.pop(0)
+    if option == "--append-system-prompt" and arguments:
+        system_prompt = arguments.pop(0)
+    elif option == "--auto-approve":
+        auto_approve = True
+    else:
+        raise SystemExit(f"unexpected OMP argument: {option}")
+if auto_approve != EXPECTED_AUTO_APPROVE:
+    raise SystemExit(
+        f"expected auto-approve={EXPECTED_AUTO_APPROVE}, received auto-approve={auto_approve}"
+    )
+if EXPECTED_AGENT_NAME and (system_prompt is None or EXPECTED_AGENT_NAME not in system_prompt):
+    raise SystemExit("expected Agent name was missing from the privileged system prompt")
+if EXPECTED_AGENT_INSTRUCTIONS and (
+    system_prompt is None or EXPECTED_AGENT_INSTRUCTIONS not in system_prompt
+):
+    raise SystemExit("expected Agent instructions were missing from the privileged system prompt")
 
 model = "default/model"
 thinking = "low"
@@ -60,6 +91,15 @@ for line in sys.stdin:
             }
         )
     elif method == "session/new":
+        if any(server.get("name") == "maxx_agents" for server in params.get("mcpServers", [])):
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32602, "message": "delegated Agent received maxx_agents"},
+                }
+            )
+            continue
         send(
             {
                 "jsonrpc": "2.0",
@@ -73,9 +113,9 @@ for line in sys.stdin:
     elif method == "session/set_config_option":
         config_id = params.get("configId")
         value = params.get("value")
-        if config_id == "model" and value == "sparky/qwen":
+        if config_id == "model" and value == EXPECTED_MODEL:
             model = value
-        elif config_id == "thinking" and value == "off" and model == "sparky/qwen":
+        elif config_id == "thinking" and value == EXPECTED_THINKING and model == EXPECTED_MODEL:
             thinking = value
         else:
             send(
@@ -94,7 +134,7 @@ for line in sys.stdin:
             }
         )
     elif method == "session/prompt":
-        if model != "sparky/qwen" or thinking != "off":
+        if model != EXPECTED_MODEL or thinking != EXPECTED_THINKING:
             send(
                 {
                     "jsonrpc": "2.0",

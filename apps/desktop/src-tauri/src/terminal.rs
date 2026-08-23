@@ -1301,6 +1301,7 @@ fn reconciliation_request(
         session_id: thread.provider_session_id.clone(),
         ephemeral: false,
         unattended: false,
+        auto_approve_tools: false,
         profile: profile.clone(),
         agent_id: thread.agent_id,
         host_tools,

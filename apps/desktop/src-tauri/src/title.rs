@@ -61,6 +61,7 @@ impl TitleGenerationCandidate {
             session_id: None,
             ephemeral: true,
             unattended: false,
+            auto_approve_tools: false,
             profile: self.profile.clone(),
             agent_id: None,
             host_tools: Vec::new(),

@@ -284,6 +284,30 @@ export interface AgentDefinition {
   updatedAt: number;
 }
 
+/** A Maxx-managed turn delegated from one chat to a configured workspace agent. */
+export interface AgentDelegation {
+  id: string;
+  agentID: string;
+  childThreadID: string;
+  task: string;
+  status: RuntimeAgentStatus | "needs_attention";
+  output?: string;
+  detail?: string;
+  provider?: ChatProvider;
+  providerInstanceID?: string;
+  model?: string;
+  effort?: string | null;
+  speed?: string | null;
+  agentName?: string;
+  agentInstructions?: string;
+  terminalState?: ProviderTurnTerminalState;
+  needsAttention?: string;
+  attempt?: number;
+  parentTurnID?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface ChatThread {
   id: string;
   title: string;
@@ -313,6 +337,8 @@ export interface ChatThread {
   agentID?: string;
   /** Parent transcript captured when the side thread was created. */
   contextSeed?: string;
+  /** Maxx-managed agents launched by this top-level chat. */
+  delegations?: AgentDelegation[];
   createdAt: number;
   updatedAt: number;
 }
@@ -477,6 +503,13 @@ export interface RuntimeEventEnvelope {
   projectID: string;
   threadID: string;
   event: ProviderRuntimeEvent;
+}
+
+/** Notification that a managed delegation or its child transcript changed. */
+export interface AgentDelegationUpdatedEnvelope {
+  projectID: string;
+  parentThreadID: string;
+  delegation: AgentDelegation;
 }
 
 export interface TurnFinishedEnvelope {

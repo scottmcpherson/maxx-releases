@@ -1,5 +1,6 @@
 import { orderedEvents } from "./timeline";
 import type {
+  AgentDelegation,
   ProviderRuntimeEvent,
   RuntimeAgentActivity,
   RuntimeAgentStatus,
@@ -38,4 +39,12 @@ export function buildAgentRuns(events: ProviderRuntimeEvent[]): AgentRun[] {
 
 export function isAgentActive(status: RuntimeAgentStatus): boolean {
   return status === "pending" || status === "running" || status === "waiting";
+}
+
+export function hasSubagentActivity(
+  events: ProviderRuntimeEvent[],
+  delegations: AgentDelegation[] | undefined,
+): boolean {
+  return events.some((event) => event.kind === EventKind.agentActivity)
+    || Boolean(delegations?.length);
 }

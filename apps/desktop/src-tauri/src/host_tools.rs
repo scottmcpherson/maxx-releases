@@ -8,12 +8,22 @@
 use std::fmt;
 
 pub const MAXX_COMPUTER_POLICY: &str = "maxx_computer is Maxx's native desktop-control surface. Use it for macOS applications and system UI, and use maxx_browser instead for websites. Observe the current desktop before acting and verify the resulting state after each action.";
+pub const MAXX_AGENT_COORDINATION_POLICY: &str = "maxx_agents is Maxx's saved-Agent delegation surface. When the user explicitly asks this coordinator to delegate to or communicate with a saved @Agent, use maxx_agents: list the saved Agents, start the selected Agent with the exact task you decide to pass, repeat bounded waits until it is terminal, independently verify its work, and send concrete follow-up fixes when needed. Do not load the `maxx-agent` skill or use the `maxx-agent` CLI or Maxx Control API for this request; those manage visible terminal tabs and are a different feature. A bare @mention identifies an Agent but does not by itself authorize delegation.";
 
 pub fn computer_policy(host_tools: &[std::sync::Arc<HostToolAccess>]) -> Option<&'static str> {
     host_tools
         .iter()
         .any(|tool| tool.name == "maxx_computer")
         .then_some(MAXX_COMPUTER_POLICY)
+}
+
+pub fn agent_coordination_policy(
+    host_tools: &[std::sync::Arc<HostToolAccess>],
+) -> Option<&'static str> {
+    host_tools
+        .iter()
+        .any(|tool| tool.name == "maxx_agents")
+        .then_some(MAXX_AGENT_COORDINATION_POLICY)
 }
 
 /// One authenticated, Maxx-owned MCP server available to a provider session.
@@ -90,5 +100,18 @@ mod tests {
             "MAXX_AUTOMATIONS_TOKEN"
         );
         assert!(!format!("{automation:?}").contains("automation-secret"));
+    }
+
+    #[test]
+    fn saved_agent_policy_disambiguates_terminal_tab_control() {
+        let agents = vec![std::sync::Arc::new(HostToolAccess::new(
+            "maxx_agents",
+            "http://127.0.0.1:43125/mcp",
+            "agent-secret",
+        ))];
+        let policy = agent_coordination_policy(&agents).unwrap();
+        assert!(policy.contains("exact task you decide to pass"));
+        assert!(policy.contains("Do not load the `maxx-agent` skill"));
+        assert!(agent_coordination_policy(&[]).is_none());
     }
 }

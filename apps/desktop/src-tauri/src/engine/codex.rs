@@ -974,6 +974,10 @@ fn codex_developer_instructions(request: &TurnRequest) -> String {
         instructions.push_str("\n\n");
         instructions.push_str(policy);
     }
+    if let Some(policy) = crate::host_tools::agent_coordination_policy(&request.host_tools) {
+        instructions.push_str("\n\n");
+        instructions.push_str(policy);
+    }
     instructions
 }
 
@@ -1153,6 +1157,19 @@ mod browser_mcp_tests {
         assert!(!MAXX_BROWSER_DEVELOPER_INSTRUCTIONS.contains("ordinary Maxx chat"));
         assert!(!ORDINARY_THREAD_DEVELOPER_INSTRUCTIONS.contains("<maxx-agent>"));
         assert!(!ORDINARY_THREAD_CONTEXT.contains("<maxx-agent>"));
+    }
+
+    #[test]
+    fn saved_agent_coordination_disambiguates_the_terminal_tab_skill() {
+        let mut request = crate::engine::test_request(ChatProvider::Codex);
+        request.host_tools.push(Arc::new(HostToolAccess::new(
+            "maxx_agents",
+            "http://127.0.0.1:43125/mcp",
+            "agent-secret",
+        )));
+        let developer = codex_developer_instructions(&request);
+        assert!(developer.contains("exact task you decide to pass"));
+        assert!(developer.contains("Do not load the `maxx-agent` skill"));
     }
 
     #[test]

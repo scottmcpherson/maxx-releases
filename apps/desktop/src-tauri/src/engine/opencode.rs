@@ -466,6 +466,12 @@ fn opencode_prompt_body(request: &TurnRequest) -> Result<Value, String> {
         }
         system.push_str(policy);
     }
+    if let Some(policy) = crate::host_tools::agent_coordination_policy(&request.host_tools) {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(policy);
+    }
     if !system.is_empty() {
         body["system"] = Value::String(system);
     }

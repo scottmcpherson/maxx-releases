@@ -701,6 +701,12 @@ fn pi_arguments(request: &TurnRequest) -> Vec<String> {
         }
         system.push_str(policy);
     }
+    if let Some(policy) = crate::host_tools::agent_coordination_policy(&request.host_tools) {
+        if !system.is_empty() {
+            system.push_str("\n\n");
+        }
+        system.push_str(policy);
+    }
     if !system.is_empty() {
         arguments.extend(["--append-system-prompt".into(), system]);
     }

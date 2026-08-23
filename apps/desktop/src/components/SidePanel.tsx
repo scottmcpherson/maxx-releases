@@ -21,6 +21,7 @@ import {
 import { useAppStore } from "../store/appStore";
 import { appendChatTextSelection } from "../sideChat";
 import { beginWindowDrag } from "../windowDrag";
+import { hasSubagentActivity } from "../contract/agentActivity";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,7 +45,6 @@ import { Icons } from "./Icons";
 import { ShellTerminalView } from "./ShellTerminalView";
 import { SideChatView } from "./SideChatView";
 import { AgentActivityView } from "./AgentActivityView";
-import { EventKind } from "../contract/types";
 
 const EMPTY_ANNOTATIONS: BrowserAnnotation[] = [];
 
@@ -129,7 +129,11 @@ export function SidePanel({
     () => project?.threads.find((candidate) => candidate.id === threadID),
     [project, threadID],
   );
-  const hasAgentActivity = Boolean(thread?.runtimeEvents.some((event) => event.kind === EventKind.agentActivity));
+  const managedChildThreads = useMemo(() => {
+    const childIDs = new Set(thread?.delegations?.map((delegation) => delegation.childThreadID) ?? []);
+    return project?.threads.filter((candidate) => childIDs.has(candidate.id)) ?? [];
+  }, [project, thread?.delegations]);
+  const hasAgentActivity = hasSubagentActivity(thread?.runtimeEvents ?? [], thread?.delegations);
   const agentTabID = `agents:${threadID}`;
   const sideChatThreadsByID = useMemo(
     () => new Map(sideChatThreads.map((candidate) => [candidate.id, candidate])),
@@ -152,6 +156,7 @@ export function SidePanel({
   const [chromeProfileID, setChromeProfileID] = useState<string | null>(null);
   const [importingChrome, setImportingChrome] = useState(false);
   const [importDismissed, setImportDismissed] = useState(false);
+  const [selectedAgentRunID, setSelectedAgentRunID] = useState<string | null>(null);
   const selectedRef = useRef<string | null>(null);
   const pendingNavigationRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -199,6 +204,7 @@ export function SidePanel({
 
   useEffect(() => {
     if (pendingAgentActivityReveal?.threadID !== threadID) return;
+    setSelectedAgentRunID(pendingAgentActivityReveal.runID ?? null);
     selectAgentsTab();
     consumeAgentActivityReveal(threadID);
   }, [consumeAgentActivityReveal, pendingAgentActivityReveal, selectAgentsTab, threadID]);
@@ -884,7 +890,7 @@ export function SidePanel({
               <Icons.agent className="size-5" data-icon="inline-start" />
               <span className="flex min-w-0 flex-col items-start gap-0.5">
                 <strong className="font-semibold text-foreground">Subagents</strong>
-                <span className="text-xs font-normal text-muted-foreground">Watch native subagent activity</span>
+                <span className="text-xs font-normal text-muted-foreground">Watch native and Maxx agent activity</span>
               </span>
             </Button>
           </EmptyContent>
@@ -920,7 +926,15 @@ export function SidePanel({
         />
       )}
       {selectedPanelTab?.type === "agents" && thread && (
-        <AgentActivityView provider={thread.provider} events={thread.runtimeEvents} />
+        <AgentActivityView
+          provider={thread.provider}
+          events={thread.runtimeEvents}
+          delegations={thread.delegations}
+          agents={projectWorkspace?.agents}
+          childThreads={managedChildThreads}
+          selectedRunID={selectedAgentRunID}
+          onSelectedRunIDChange={setSelectedAgentRunID}
+        />
       )}
     </aside>
   );

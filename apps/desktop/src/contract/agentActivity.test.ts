@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildAgentRuns } from "./agentActivity";
-import { EventKind, type ProviderRuntimeEvent } from "./types";
+import { buildAgentRuns, hasSubagentActivity } from "./agentActivity";
+import { EventKind, type AgentDelegation, type ProviderRuntimeEvent } from "./types";
 
 function event(
   sequence: number,
@@ -45,5 +45,22 @@ describe("buildAgentRuns", () => {
     ]);
     expect(runs.map((run) => run.id)).toEqual(["parent", "child"]);
     expect(runs[1].parentID).toBe("parent");
+  });
+});
+
+describe("hasSubagentActivity", () => {
+  it("recognizes a durable delegation without native runtime events", () => {
+    const delegation = {
+      id: "delegation-1",
+      agentID: "bob",
+      childThreadID: "child-1",
+      task: "Implement the plan",
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+    } satisfies AgentDelegation;
+
+    expect(hasSubagentActivity([], [delegation])).toBe(true);
+    expect(hasSubagentActivity([], [])).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { AgentDefinition, ChatAttachment, ChatTextSelection, ChatThread, EventKind } from "./types";
+import { AgentDefinition, AgentDelegation, ChatAttachment, ChatTextSelection, ChatThread, EventKind } from "./types";
 import { TimelineItem } from "./timeline";
 import { isProviderDiagnostic } from "../../../../shared/providerDiagnostics";
 import type { BrowserAnnotation } from "../browser";
@@ -13,6 +13,7 @@ export type TimelineRow =
   // context handoff notice), rendered as a quiet inline marker.
   | { key: string; at: number; kind: "system"; messageID: string; text: string }
   | { key: string; at: number; kind: "terminalArchive"; archiveID: string; text: string }
+  | { key: string; at: number; kind: "delegation"; delegation: AgentDelegation }
   | { key: string; at: number; kind: "item"; item: TimelineItem };
 
 export function buildRows(
@@ -56,9 +57,34 @@ export function buildRows(
     const existing = eventTimes.get(event.turnID);
     if (existing === undefined || event.occurredAt < existing) eventTimes.set(event.turnID, event.occurredAt);
   }
+  const launchTimes = new Map<string, number>();
+  const unmatchedDelegations = new Set((thread.delegations ?? []).map((delegation) => delegation.id));
   timeline.forEach((item, index) => {
-    rows.push({ key: item.key, at: (eventTimes.get(item.turnID) ?? 0) + index / 1_000_000, kind: "item", item });
+    const at = (eventTimes.get(item.turnID) ?? 0) + index / 1_000_000;
+    rows.push({ key: item.key, at, kind: "item", item });
+    if (item.type !== "card" || item.kind !== EventKind.tool || item.event.payload.tool?.name !== "start_agent") {
+      return;
+    }
+    const toolText = `${item.event.payload.tool.input ?? ""}\n${item.event.payload.tool.output ?? ""}`;
+    const candidates = (thread.delegations ?? []).filter((delegation) => (
+      unmatchedDelegations.has(delegation.id)
+      && (!delegation.parentTurnID || delegation.parentTurnID === item.turnID)
+    ));
+    const matched = candidates.find((delegation) => toolText.includes(delegation.id))
+      ?? candidates.find((delegation) => toolText.includes(delegation.agentID))
+      ?? candidates[0];
+    if (!matched) return;
+    launchTimes.set(matched.id, at);
+    unmatchedDelegations.delete(matched.id);
   });
+  for (const delegation of thread.delegations ?? []) {
+    rows.push({
+      key: `delegation-${delegation.id}`,
+      at: launchTimes.get(delegation.id) ?? delegation.createdAt,
+      kind: "delegation",
+      delegation,
+    });
+  }
   return rows.sort((a, b) => a.at - b.at);
 }
 
@@ -83,11 +109,23 @@ export function rendersRow(
     case "card":
       return (
         item.kind !== EventKind.sessionState
+        && (showProviderDiagnostics || !isManagedAgentControl(item))
         && (showProviderDiagnostics || !isProviderDiagnostic(item.event))
       );
     default:
       return false;
   }
+}
+
+/**
+ * Maxx turns these control calls into first-class delegation UI. Keeping the
+ * raw protocol traffic in the normal transcript duplicates the launch row and
+ * can produce dozens of meaningless wait rows during a long-running task.
+ */
+function isManagedAgentControl(item: Extract<TimelineItem, { type: "card" }>): boolean {
+  if (item.kind !== EventKind.tool) return false;
+  const name = item.event.payload.tool?.name;
+  return name === "start_agent" || name === "wait_for_agents";
 }
 
 /**

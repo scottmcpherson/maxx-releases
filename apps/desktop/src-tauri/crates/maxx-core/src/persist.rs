@@ -130,6 +130,87 @@ pub struct AgentDefinition {
     pub updated_at: AppleDate,
 }
 
+/// A Maxx-owned delegation from one coordinator chat to a saved Agent.
+///
+/// The child is a normal persisted `ChatThread`; this parent-owned record is
+/// the durable control-plane link used by the coordinator MCP tools and the
+/// Subagents UI. Runtime fields are snapshotted so follow-up turns keep using
+/// the Agent configuration that was selected when the delegation began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDelegationStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    NeedsAttention,
+}
+
+impl AgentDelegationStatus {
+    pub fn is_terminal(self) -> bool {
+        self != Self::Running
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentDelegation {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    #[serde(rename = "agentID")]
+    pub agent_id: Uuid,
+    #[serde(rename = "childThreadID")]
+    pub child_thread_id: Uuid,
+    pub task: String,
+    pub status: AgentDelegationStatus,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub detail: Option<String>,
+    pub provider: ChatProvider,
+    #[serde(rename = "providerInstanceID")]
+    pub provider_instance_id: Uuid,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub speed: Option<String>,
+    #[serde(rename = "agentName")]
+    pub agent_name: String,
+    /// Privileged instructions pinned for durable follow-up turns. This field
+    /// remains in the local workspace document and is never returned by the
+    /// Agent MCP tools or delegation update events.
+    #[serde(rename = "agentInstructions", default)]
+    pub agent_instructions: String,
+    #[serde(
+        rename = "terminalState",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub terminal_state: Option<ProviderTurnTerminalState>,
+    #[serde(
+        rename = "needsAttention",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub needs_attention: Option<String>,
+    #[serde(default = "default_delegation_attempt")]
+    pub attempt: u32,
+    #[serde(
+        rename = "parentTurnID",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub parent_turn_id: Option<Uuid>,
+    #[serde(rename = "createdAt", default)]
+    pub created_at: AppleDate,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: AppleDate,
+}
+
+fn default_delegation_attempt() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChatSurface {
@@ -207,6 +288,9 @@ pub struct ChatThread {
     /// Rendered terminal scrollback captured at terminal-to-GUI handoff.
     #[serde(rename = "terminalArchives", default)]
     pub terminal_archives: Vec<TerminalArchive>,
+    /// Maxx-owned named-Agent runs delegated by this coordinator thread.
+    #[serde(default)]
+    pub delegations: Vec<AgentDelegation>,
     /// Set on side threads: the main thread this conversation branched from.
     #[serde(
         rename = "parentThreadID",
@@ -258,6 +342,7 @@ impl ChatThread {
             runtime_events: Vec::new(),
             interaction_requests: Vec::new(),
             terminal_archives: Vec::new(),
+            delegations: Vec::new(),
             parent_thread_id: None,
             anchor_message_id: None,
             agent_id: None,

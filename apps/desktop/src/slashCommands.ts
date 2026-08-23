@@ -1,4 +1,5 @@
-import type { ChatProvider } from "./contract/types";
+import type { AgentDefinition, ChatProvider } from "./contract/types";
+import { mentionedAgents } from "./mentions";
 
 export type SlashCommandKind = "command" | "skill" | "prompt";
 
@@ -25,6 +26,60 @@ export interface SlashToken {
   from: number;
   to: number;
   query: string;
+}
+
+export interface MaxxAgentChatCommand {
+  agentIDs: string[];
+  prompt: string;
+}
+
+export const MAXX_CHAT_COMMAND_ID = "maxx:command:chat";
+
+/** Maxx-owned command that deliberately opens an agent side thread. */
+export function maxxChatSlashCommand(provider: ChatProvider): SlashCommandItem {
+  return {
+    id: MAXX_CHAT_COMMAND_ID,
+    name: "chat",
+    invocation: "/chat",
+    displayName: "Chat with an agent",
+    description: "Open a side-panel chat with a configured @agent",
+    kind: "command",
+    source: "Maxx",
+    scope: "Maxx",
+    argumentHint: "@agent message",
+    provider,
+  };
+}
+
+/** Keep Maxx commands available alongside the live provider-native catalog. */
+export function withMaxxSlashCommands(
+  items: SlashCommandItem[],
+  provider: ChatProvider,
+): SlashCommandItem[] {
+  return [
+    maxxChatSlashCommand(provider),
+    ...items.filter((item) => item.invocation.toLocaleLowerCase() !== "/chat"),
+  ];
+}
+
+/**
+ * Parse the explicit side-thread form. Ordinary @mentions intentionally return
+ * null so they remain in the prompt sent to the current harness.
+ */
+export function parseMaxxAgentChatCommand(
+  text: string,
+  agents: AgentDefinition[],
+): MaxxAgentChatCommand | null {
+  const match = /^\s*\/chat(?:\s+|$)/iu.exec(text);
+  if (!match) return null;
+  const prompt = text.slice(match[0].length);
+  const mentioned = mentionedAgents(prompt, agents);
+  if (mentioned.length === 0) return { agentIDs: [], prompt };
+  const firstMention = `@${mentioned[0].name}`;
+  if (!prompt.toLocaleLowerCase().startsWith(firstMention.toLocaleLowerCase())) {
+    return { agentIDs: [], prompt };
+  }
+  return { agentIDs: mentioned.map((agent) => agent.id), prompt };
 }
 
 const QUERY_CHAR = /^[\p{L}\p{N}_:-]*$/u;

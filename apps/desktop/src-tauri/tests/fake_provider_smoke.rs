@@ -43,6 +43,7 @@ async fn fake_claude_turn_streams_and_terminates_exactly_once() {
         session_id: None,
         ephemeral: false,
         unattended: false,
+        auto_approve_tools: false,
         agent_id: None,
         host_tools: Vec::new(),
         profile,

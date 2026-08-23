@@ -5,8 +5,7 @@
 
 use super::{
     acp::AcpEngine, claude::ClaudeEngine, codex::CodexEngine, opencode::OpenCodeEngine,
-    pi::PiEngine, DraftReceiver, ProviderEngine, ReconciledSessionTurn,
-    SteerRequest, TurnRequest,
+    pi::PiEngine, DraftReceiver, ProviderEngine, ReconciledSessionTurn, SteerRequest, TurnRequest,
 };
 use maxx_core::contract::*;
 use maxx_core::normalize::ProviderEventDraft;
@@ -44,6 +43,7 @@ pub struct Runtime {
     live_turns: Mutex<HashMap<Uuid, LiveTurn>>,
     request_routes: Mutex<HashMap<Uuid, ChatProvider>>,
     browser: Option<Arc<BrowserRuntime>>,
+    agents: RwLock<Option<Arc<crate::agent_service::AgentDelegationService>>>,
     automations: RwLock<Option<Arc<crate::automation_service::AutomationService>>>,
     computer: RwLock<Option<Arc<crate::computer_use::ComputerUseService>>>,
     host_tools_reload_pending: AtomicBool,
@@ -77,6 +77,7 @@ impl Runtime {
             live_turns: Mutex::new(HashMap::new()),
             request_routes: Mutex::new(HashMap::new()),
             browser,
+            agents: RwLock::new(None),
             automations: RwLock::new(None),
             computer: RwLock::new(None),
             host_tools_reload_pending: AtomicBool::new(false),
@@ -124,6 +125,38 @@ impl Runtime {
             .automations
             .write()
             .expect("automation runtime lock poisoned") = Some(service);
+    }
+
+    pub fn set_agent_service(&self, service: Arc<crate::agent_service::AgentDelegationService>) {
+        *self.agents.write().expect("Agent runtime lock poisoned") = Some(service);
+    }
+
+    pub fn agent_access_for(
+        &self,
+        project_id: Uuid,
+        parent_thread_id: Uuid,
+    ) -> Option<Arc<crate::host_tools::HostToolAccess>> {
+        self.agents
+            .read()
+            .expect("Agent runtime lock poisoned")
+            .as_ref()
+            .map(|service| {
+                service.access_for_scope(crate::agent_service::AgentScope {
+                    project_id,
+                    parent_thread_id,
+                })
+            })
+    }
+
+    pub async fn cancel_agent_delegations_for_parent_turn(&self, turn_id: Uuid) {
+        let service = self
+            .agents
+            .read()
+            .expect("Agent runtime lock poisoned")
+            .clone();
+        if let Some(service) = service {
+            service.cancel_for_parent_turn(turn_id).await;
+        }
     }
 
     pub fn automation_access_for(
@@ -235,6 +268,14 @@ impl Runtime {
             !request.unattended,
         ) {
             request.host_tools.push(access);
+        }
+        request.host_tools.retain(|tool| tool.name != "maxx_agents");
+        // Named Agent turns never receive delegation authority. This makes the
+        // parent coordinator the sole owner of a depth-one delegation graph.
+        if request.agent_id.is_none() && provider_supports_agent_coordination(request.provider) {
+            if let Some(access) = self.agent_access_for(project_id, request.thread_id) {
+                request.host_tools.push(access);
+            }
         }
 
         let stamper = TurnStamper::new(
@@ -493,6 +534,12 @@ impl Runtime {
     }
 }
 
+/// Every current harness can consume a scoped per-session MCP server except
+/// OpenClaw, whose Gateway-backed ACP bridge rejects non-empty MCP lists.
+pub(crate) fn provider_supports_agent_coordination(provider: ChatProvider) -> bool {
+    provider != ChatProvider::Openclaw
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,10 +561,33 @@ mod tests {
             session_id: None,
             ephemeral: false,
             unattended: false,
+            auto_approve_tools: false,
             agent_id: None,
             host_tools: Vec::new(),
             profile: ProviderProfile::default_for(ChatProvider::Claude),
         }
+    }
+
+    #[test]
+    fn coordinator_support_matrix_matches_harness_transport_capabilities() {
+        for provider in [
+            ChatProvider::Codex,
+            ChatProvider::Claude,
+            ChatProvider::Grok,
+            ChatProvider::Cursor,
+            ChatProvider::Hermes,
+            ChatProvider::Omp,
+            ChatProvider::Opencode,
+            ChatProvider::Pi,
+        ] {
+            assert!(
+                provider_supports_agent_coordination(provider),
+                "{provider:?}"
+            );
+        }
+        assert!(!provider_supports_agent_coordination(
+            ChatProvider::Openclaw
+        ));
     }
 
     #[tokio::test]

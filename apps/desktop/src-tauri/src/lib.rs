@@ -1,3 +1,4 @@
+pub mod agent_service;
 pub mod attachments;
 pub mod automation;
 pub mod automation_service;

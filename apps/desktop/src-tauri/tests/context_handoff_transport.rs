@@ -58,6 +58,7 @@ async fn echoed_prompt(prompt: String) -> String {
         session_id: None,
         ephemeral: false,
         unattended: false,
+        auto_approve_tools: false,
         agent_id: None,
         host_tools: Vec::new(),
         profile,

@@ -85,6 +85,22 @@ describe("side panel tabs", () => {
     expect(reconcileSidePanelTabs(state, [], [], null, null)).toEqual(state);
   });
 
+  it("does not select a newly discovered agents tab over the current panel", () => {
+    const state = reconcileSidePanelTabs(
+      {
+        tabs: [{ id: "browser-1", type: "browser" }],
+        selectedTabID: "browser-1",
+      },
+      ["browser-1"],
+      [],
+      "browser-1",
+      "agents:thread",
+    );
+
+    expect(state.tabs).toContainEqual({ id: "agents:thread", type: "agents", title: "Subagents" });
+    expect(state.selectedTabID).toBe("browser-1");
+  });
+
   it("normalizes a persisted agents tab to the unambiguous subagents label", () => {
     expect(reconcileSidePanelTabs({
       tabs: [{ id: "agents:thread", type: "agents", title: "Agents" }],

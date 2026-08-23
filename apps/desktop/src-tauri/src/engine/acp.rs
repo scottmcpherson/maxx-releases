@@ -115,6 +115,12 @@ fn grok_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
         }
         rules.push_str(policy);
     }
+    if let Some(policy) = crate::host_tools::agent_coordination_policy(&request.host_tools) {
+        if !rules.is_empty() {
+            rules.push_str("\n\n");
+        }
+        rules.push_str(policy);
+    }
     if !rules.is_empty() {
         arguments.extend(["--rules".into(), rules]);
     }
@@ -183,11 +189,20 @@ fn omp_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
         }
         instructions.push_str(policy);
     }
+    if let Some(policy) = crate::host_tools::agent_coordination_policy(&request.host_tools) {
+        if !instructions.is_empty() {
+            instructions.push_str("\n\n");
+        }
+        instructions.push_str(policy);
+    }
     if !instructions.is_empty() {
         arguments.extend(["--append-system-prompt".into(), instructions]);
     }
     if request.ephemeral {
         arguments.push("--no-session".into());
+    }
+    if request.auto_approve_tools {
+        arguments.push("--auto-approve".into());
     }
     arguments.push("acp".into());
     Ok(arguments)
@@ -1990,6 +2005,9 @@ fn configure_acp_environment(
     {
         policies.push(HERMES_MAXX_AUTOMATION_POLICY);
     }
+    if let Some(policy) = crate::host_tools::agent_coordination_policy(host_tools) {
+        policies.push(policy);
+    }
     if !policies.is_empty() {
         environment.insert(
             "HERMES_ACP_EPHEMERAL_SYSTEM_PROMPT".into(),
@@ -2496,7 +2514,7 @@ mod browser_mcp_tests {
     }
 
     #[test]
-    fn omp_launch_uses_its_native_instruction_channel_and_ephemeral_mode() {
+    fn omp_launch_scopes_auto_approval_to_autonomous_turns() {
         let mut request = crate::engine::test_request(ChatProvider::Omp);
         request.agent_instructions = Some("You are Dana.".into());
         request.ephemeral = true;
@@ -2507,6 +2525,18 @@ mod browser_mcp_tests {
                 "--append-system-prompt",
                 "You are Dana.",
                 "--no-session",
+                "acp"
+            ]
+        );
+
+        request.auto_approve_tools = true;
+        assert_eq!(
+            omp_arguments(&request).unwrap(),
+            [
+                "--append-system-prompt",
+                "You are Dana.",
+                "--no-session",
+                "--auto-approve",
                 "acp"
             ]
         );

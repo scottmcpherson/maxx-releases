@@ -56,6 +56,18 @@ describe("automation IPC", () => {
   });
 });
 
+describe("delegation IPC", () => {
+  it("subscribes to Maxx-managed delegation updates", async () => {
+    const listen = vi.fn(() => () => {});
+    vi.stubGlobal("window", { maxx: { invoke, listen } });
+    const handler = vi.fn();
+
+    await ipc.onDelegationUpdated(handler);
+
+    expect(listen).toHaveBeenCalledWith("delegation://updated", handler);
+  });
+});
+
 describe("voice IPC", () => {
   const listen = vi.fn();
 

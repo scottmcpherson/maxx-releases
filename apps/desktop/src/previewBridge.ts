@@ -120,6 +120,17 @@ const agents: AgentDefinition[] = [
     createdAt: now() - 86_400,
     updatedAt: now() - 3_600,
   },
+  {
+    id: "bob",
+    name: "Bob",
+    instructions: "Implement focused plans and report verification evidence.",
+    provider: "omp",
+    model: "sparky/deepseek",
+    colorHex: "#16a34a",
+    emoji: "🛠️",
+    createdAt: now() - 172_800,
+    updatedAt: now() - 1_800,
+  },
 ];
 
 function sampleThread(
@@ -130,7 +141,7 @@ function sampleThread(
   minutesAgo: number,
 ): ChatThread {
   const updatedAt = now() - minutesAgo * 60;
-  return {
+  const thread: ChatThread = {
     id,
     title,
     provider,
@@ -156,6 +167,56 @@ function sampleThread(
     createdAt: updatedAt - 3_600,
     updatedAt,
   };
+  if (id === "pairing-review") {
+    thread.delegations = [{
+      id: "bob-delegation",
+      agentID: "bob",
+      childThreadID: "bob-delegation-chat",
+      task: "Implement the approved host-pairing plan and run focused tests.",
+      status: "completed",
+      output: "Implemented the pairing changes and confirmed the focused tests pass.",
+      provider: "omp",
+      model: "sparky/deepseek",
+      agentName: "Bob",
+      attempt: 1,
+      parentTurnID: `${id}-turn`,
+      terminalState: "completed",
+      createdAt: updatedAt - 70,
+      updatedAt: updatedAt - 5,
+    }];
+  }
+  return thread;
+}
+
+function sampleDelegationThread(): ChatThread {
+  const updatedAt = now() - 4 * 60;
+  return {
+    id: "bob-delegation-chat",
+    title: "Bob · Implement host pairing plan",
+    provider: "omp",
+    model: "sparky/deepseek",
+    parentThreadID: "pairing-review",
+    agentID: "bob",
+    messages: [
+      {
+        id: "bob-delegation-task",
+        role: "user",
+        content: "Implement the approved host-pairing plan and run focused tests.",
+        createdAt: updatedAt - 65,
+      },
+      {
+        id: "bob-delegation-result",
+        role: "assistant",
+        content: "Implemented the pairing changes and confirmed the focused tests pass.",
+        agentID: "bob",
+        createdAt: updatedAt,
+      },
+    ],
+    runtimeEvents: [],
+    interactionRequests: [],
+    createdAt: updatedAt - 70,
+    updatedAt,
+  };
 }
 
 let localWorkspace: WorkspaceDocument = {
@@ -166,6 +227,7 @@ let localWorkspace: WorkspaceDocument = {
       folderPath: "/Users/scott/Developer/maxx-tauri",
       threads: [
         sampleThread("pairing-review", "Review host pairing", "codex", "gpt-5.6-codex", 4),
+        sampleDelegationThread(),
         sampleThread("desktop-polish", "Desktop polish", "claude", "claude-opus-4.1", 38),
       ],
     },

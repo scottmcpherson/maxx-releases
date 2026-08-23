@@ -814,10 +814,10 @@ describe("thread-scoped panels", () => {
       summaryPopoverOpen: true,
     });
 
-    useAppStore.getState().revealAgentActivity("thread-a");
+    useAppStore.getState().revealAgentActivity("thread-a", "maxx:delegation-1");
     expect(useAppStore.getState()).toMatchObject({
       browserOpen: true,
-      pendingAgentActivityReveal: { threadID: "thread-a" },
+      pendingAgentActivityReveal: { threadID: "thread-a", runID: "maxx:delegation-1" },
       summaryPopoverOpen: false,
     });
 

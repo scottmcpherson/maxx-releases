@@ -200,7 +200,8 @@ export function AgentsView() {
               <h1 className="text-xl font-semibold">Agents</h1>
               <p className="max-w-2xl text-sm text-muted-foreground">
                 Preconfigured personas with pinned instructions and a harness/model. Mention one in
-                a thread — “@Charlie please review this” — and it replies in a side thread.
+                a prompt to let the current harness coordinate with it, or use “/chat @Charlie …”
+                to open a direct side-panel chat.
               </p>
             </div>
           </header>

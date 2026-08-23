@@ -71,6 +71,35 @@ describe("buildTimeline", () => {
     expect(card.event.payload.state).toBe("completed");
   });
 
+  it.each([
+    ["completed", "completed"],
+    ["failed", "failed"],
+    ["cancelled", "cancelled"],
+    ["interrupted", "cancelled"],
+  ] as const)("closes a running tool when its turn is %s", (terminalState, expectedState) => {
+    const items = buildTimeline([
+      event({
+        kind: EventKind.tool,
+        itemID: "wait-for-agents",
+        payload: {
+          title: "wait_for_agents",
+          state: "running",
+          tool: { name: "wait_for_agents", state: "running" },
+        },
+      }),
+      event({ kind: EventKind.turnTerminal, payload: { terminalState } }),
+    ]);
+    const card = items.find((item) => item.type === "card");
+    expect(card).toMatchObject({
+      event: {
+        payload: {
+          state: expectedState,
+          tool: { state: expectedState },
+        },
+      },
+    });
+  });
+
   it("keeps one card when a sparse update supplies the item kind later", () => {
     const items = buildTimeline([
       event({

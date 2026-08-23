@@ -53,6 +53,7 @@ impl EventSink for SidecarEvents {
 
 struct SidecarState {
     app: Arc<AppState>,
+    agents: Arc<crate::agent_service::AgentDelegationService>,
     automations: Arc<crate::automation_service::AutomationService>,
     browser: Arc<BrowserRuntime>,
     voice: Arc<VoiceState>,
@@ -1185,8 +1186,12 @@ async fn run_async() -> Result<(), String> {
             .await?;
     app.runtime.set_automation_service(automations.clone());
     automations.bind_app(&app)?;
+    let agents = crate::agent_service::AgentDelegationService::start(events.clone()).await?;
+    agents.bind_app(&app).await?;
+    app.runtime.set_agent_service(agents.clone());
     let state = Arc::new(SidecarState {
         app,
+        agents,
         automations,
         browser: browser.clone(),
         voice: Arc::new(VoiceState::default()),
@@ -1310,6 +1315,7 @@ async fn run_async() -> Result<(), String> {
             _ => {}
         }
     }
+    state.agents.shutdown().await;
     state.automations.shutdown().await;
     state.app.terminals.shutdown().await;
     match tokio::time::timeout(std::time::Duration::from_secs(5), browser.shutdown()).await {

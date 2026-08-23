@@ -93,6 +93,7 @@ const initialDefaultRuntime = loadDefaultRuntime();
 
 interface AgentActivityReveal {
   threadID: string;
+  runID?: string;
 }
 
 interface AppStoreState {
@@ -272,7 +273,7 @@ interface AppStoreState {
   toggleBrowser: () => void;
   revealBrowserTab: (reveal: BrowserUiReveal) => void;
   consumeBrowserReveal: (tabID: string) => void;
-  revealAgentActivity: (threadID: string) => void;
+  revealAgentActivity: (threadID: string, runID?: string) => void;
   consumeAgentActivityReveal: (threadID: string) => void;
   requestSideChat: (request: SideChatRequest) => void;
   consumeSideChatRequest: (requestID: string) => void;
@@ -471,6 +472,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         await ipc.onRuntimeEvent((envelope) => get().applyRuntimeEvent(envelope));
         await ipc.onTurnFinished((envelope) => get().applyTurnFinished(envelope));
         await ipc.onThreadTitleUpdated((envelope) => get().applyThreadTitleUpdated(envelope));
+        await ipc.onDelegationUpdated(() => { void get().refresh(); });
         await ipc.onUpdateStatus((status) => get().setUpdateStatus(status));
         await ipc.onBrowserReveal((event) => get().revealBrowserTab(event));
         await ipc.onHostEvent((message) => {
@@ -480,6 +482,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             get().applyTurnFinished(message.payload as TurnFinishedEnvelope, message.hostId);
           } else if (message.event === "thread://title-updated") {
             get().applyThreadTitleUpdated(message.payload as ThreadTitleUpdatedEnvelope, message.hostId);
+          } else if (message.event === "delegation://updated") {
+            void get().refreshHost(message.hostId);
           } else if (message.event === "host://disconnected") {
             get().markHostDisconnected(message.hostId);
             void get().refreshHostStatus();
@@ -1391,11 +1395,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   consumeBrowserReveal: (tabID) => set((state) => (
     state.pendingBrowserReveal?.tabId === tabID ? { pendingBrowserReveal: null } : {}
   )),
-  revealAgentActivity: (threadID) => set((state) => (
+  revealAgentActivity: (threadID, runID) => set((state) => (
     state.selectedThreadID === threadID
       ? {
           browserOpen: true,
-          pendingAgentActivityReveal: { threadID },
+          pendingAgentActivityReveal: { threadID, ...(runID ? { runID } : {}) },
           summaryPopoverOpen: false,
         }
       : {}

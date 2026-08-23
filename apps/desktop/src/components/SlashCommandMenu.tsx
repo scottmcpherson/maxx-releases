@@ -14,9 +14,11 @@ import { ipc } from "../ipc";
 import {
   applySlashCompletion,
   filterSlashCommands,
+  MAXX_CHAT_COMMAND_ID,
   slashTokenAt,
   type SlashCommandItem,
   type SlashToken,
+  withMaxxSlashCommands,
 } from "../slashCommands";
 import { Icons } from "./Icons";
 import {
@@ -125,12 +127,15 @@ export function useSlashCommandMenu({
   }, [catalog, loadCatalog, loading, textareaRef]);
 
   const candidates = useMemo(
-    () => filterSlashCommands((catalog?.items ?? []) as SlashCommandItem[], token?.query ?? ""),
-    [catalog?.items, token?.query],
+    () => filterSlashCommands(
+      withMaxxSlashCommands((catalog?.items ?? []) as SlashCommandItem[], provider),
+      token?.query ?? "",
+    ),
+    [catalog?.items, provider, token?.query],
   );
   const open = !!token
     && dismissedToken !== tokenKey
-    && (loading || !!error || !!catalog);
+    && (loading || !!error || !!catalog || candidates.length > 0);
 
   useEffect(() => {
     setActiveIndex((index) => Math.min(index, Math.max(0, candidates.length - 1)));
@@ -268,8 +273,13 @@ function OpenSlashCommandMenu({ menu }: { menu: SlashCommandMenuState }) {
           <span className={cn(
             "flex size-6 items-center justify-center rounded-md bg-muted text-muted-foreground",
             item.kind === "skill" && "bg-primary/15 text-primary",
+            item.id === MAXX_CHAT_COMMAND_ID && "bg-primary/15 text-primary",
           )}>
-            {item.kind === "skill" ? <Icons.sparkles aria-hidden="true" /> : <Icons.terminal aria-hidden="true" />}
+            {item.kind === "skill"
+              ? <Icons.sparkles aria-hidden="true" />
+              : item.id === MAXX_CHAT_COMMAND_ID
+                ? <Icons.bubble aria-hidden="true" />
+                : <Icons.terminal aria-hidden="true" />}
           </span>
           <span className="min-w-0 flex flex-col gap-0.5">
             <strong className="truncate font-medium">{item.displayName || item.invocation}</strong>

@@ -60,6 +60,11 @@ pub struct TurnRequest {
     /// Background scheduled turns may never create or mutate further
     /// automations and must stop for interactive approval/input.
     pub unattended: bool,
+    /// A coordinator-owned delegated Agent may use provider tools without
+    /// pausing for interactive approval. Provider adapters must opt into an
+    /// explicit native mode; ordinary Agent chats and automations leave this
+    /// disabled.
+    pub auto_approve_tools: bool,
     pub profile: ProviderProfile,
     /// Preconfigured agent handling this turn, when it is an agent turn.
     pub agent_id: Option<Uuid>,
@@ -116,6 +121,7 @@ pub(crate) fn test_request(provider: ChatProvider) -> TurnRequest {
         session_id: None,
         ephemeral: false,
         unattended: false,
+        auto_approve_tools: false,
         profile,
         agent_id: None,
         host_tools: Vec::new(),

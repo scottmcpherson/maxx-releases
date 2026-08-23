@@ -99,6 +99,21 @@ describe("rendersRow", () => {
     expect(rendersRow(status, new Set(["turn-1"]))).toBe(false);
     expect(rendersRow(terminal, new Set())).toBe(false);
   });
+
+  it.each(["start_agent", "wait_for_agents"])(
+    "hides the managed %s protocol call unless diagnostics are enabled",
+    (name) => {
+      const [item] = buildTimeline([
+        event({
+          kind: EventKind.tool,
+          itemID: name,
+          payload: { title: name, tool: { name, state: "running" } },
+        }),
+      ]);
+      expect(rendersRow(item, new Set())).toBe(false);
+      expect(rendersRow(item, new Set(), true)).toBe(true);
+    },
+  );
 });
 
 describe("buildRows", () => {
@@ -195,6 +210,59 @@ describe("buildRows", () => {
       annotations: [annotation],
     }];
     expect(buildRows(value, [])[0]).toMatchObject({ kind: "user", annotations: [annotation] });
+  });
+
+  it("places one durable delegation row at the managed launch time", () => {
+    const events = [
+      event({ turnID: "parent-turn", payload: { text: "I will delegate this." } }),
+      event({
+        turnID: "parent-turn",
+        kind: EventKind.tool,
+        itemID: "launch",
+        payload: {
+          title: "start_agent",
+          tool: {
+            name: "start_agent",
+            input: JSON.stringify({ agentID: "bob" }),
+            output: JSON.stringify({ id: "delegation-1" }),
+            state: "completed",
+          },
+        },
+      }),
+      event({ turnID: "parent-turn", itemID: "after-launch", payload: { text: "Bob is building it." } }),
+    ];
+    const value = thread(events);
+    value.messages = [{
+      id: "request",
+      role: "user",
+      content: "Delegate this",
+      createdAt: 1,
+      attachments: [],
+    }];
+    value.delegations = [{
+      id: "delegation-1",
+      agentID: "bob",
+      childThreadID: "child-1",
+      task: "Implement the plan",
+      status: "running",
+      parentTurnID: "parent-turn",
+      createdAt: 200,
+      updatedAt: 300,
+    }];
+
+    const rows = buildRows(value, buildTimeline(events));
+    expect(rows.map((row) => row.kind === "item" ? row.item.key : row.key)).toEqual([
+      "message-request",
+      expect.stringContaining("assistant"),
+      expect.stringContaining("launch"),
+      "delegation-delegation-1",
+      expect.stringContaining("assistant"),
+    ]);
+    expect(rows.find((row) => row.kind === "delegation")).toMatchObject({
+        key: "delegation-delegation-1",
+        kind: "delegation",
+        delegation: value.delegations[0],
+    });
   });
 });
 

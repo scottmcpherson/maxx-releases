@@ -549,7 +549,7 @@ fn provider_attachment_context(
 }
 
 /// Agent-id → display-name map for handoff attribution.
-fn agent_name_map(agents: &[AgentDefinition]) -> HashMap<Uuid, String> {
+pub(crate) fn agent_name_map(agents: &[AgentDefinition]) -> HashMap<Uuid, String> {
     agents.iter().map(|a| (a.id, a.name.clone())).collect()
 }
 
@@ -841,6 +841,7 @@ pub async fn send_prompt(
             session_id: thread.provider_session_id.clone(),
             ephemeral: false,
             unattended: false,
+            auto_approve_tools: false,
             agent_id: None,
             host_tools: Vec::new(),
             profile,
@@ -949,6 +950,7 @@ pub async fn run_automation_prompt(
             session_id: thread.provider_session_id.clone(),
             ephemeral: false,
             unattended: true,
+            auto_approve_tools: false,
             profile,
             agent_id: None,
             host_tools: Vec::new(),
@@ -1085,7 +1087,7 @@ fn prune_agent_images(agents: &[AgentDefinition]) {
 /// `record_user_message` is false for the follow-up turns of a multi-mention
 /// chain: the prompt is already in the transcript from the first agent's turn,
 /// and this agent receives it again only as the live prompt.
-fn prepare_agent_turn(
+pub(crate) fn prepare_agent_turn(
     profiles: &[ProviderProfile],
     agent_names: &HashMap<Uuid, String>,
     thread: &mut ChatThread,
@@ -1169,6 +1171,7 @@ fn prepare_agent_turn(
         session_id: thread.provider_session_id.clone(),
         ephemeral: false,
         unattended: false,
+        auto_approve_tools: false,
         agent_id: Some(agent.id),
         host_tools: Vec::new(),
         profile,
@@ -1456,6 +1459,10 @@ pub async fn send_agent_prompt(
 
 pub async fn cancel_turn(state: Arc<AppState>, turn_id: Uuid) -> Result<(), String> {
     state.runtime.cancel(turn_id).await;
+    state
+        .runtime
+        .cancel_agent_delegations_for_parent_turn(turn_id)
+        .await;
     Ok(())
 }
 
@@ -1477,6 +1484,10 @@ pub async fn voice_barge_in(
         .await?
     {
         state.runtime.cancel(turn_id).await;
+        state
+            .runtime
+            .cancel_agent_delegations_for_parent_turn(turn_id)
+            .await;
         // Provider adapters generally stop quickly, but a stuck child must
         // not hold the voice command indefinitely.  The finalizer owns the
         // registry cleanup; after this bound the frontend can refresh and the
