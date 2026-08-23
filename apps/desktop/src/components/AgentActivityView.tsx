@@ -1,5 +1,10 @@
 import { useMemo, useState } from "react";
-import { buildAgentRuns, isAgentActive, type AgentRun } from "@/contract/agentActivity";
+import {
+  buildAgentRuns,
+  delegationAgentStatus,
+  isAgentActive,
+  type AgentRun,
+} from "@/contract/agentActivity";
 import {
   providerDisplayName,
   type AgentDefinition,
@@ -8,7 +13,6 @@ import {
   type ChatProvider,
   type ChatThread,
   type ProviderRuntimeEvent,
-  type RuntimeAgentStatus,
 } from "@/contract/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,6 +27,7 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Separator } from "@/components/ui/separator";
+import { formatActivityName } from "@/lib/activityName";
 import { AgentAvatar } from "./AgentAvatar";
 import { Icons } from "./Icons";
 
@@ -40,17 +45,6 @@ export interface DisplayAgentRun extends AgentRun {
   attempt?: number;
   needsAttention?: string;
   requiresAttention?: boolean;
-}
-
-function managedStatus(delegation: AgentDelegation): RuntimeAgentStatus {
-  if (delegation.needsAttention || delegation.status === "needs_attention") return "waiting";
-  if (delegation.status) return delegation.status;
-  if (delegation.terminalState === "completed") return "completed";
-  if (delegation.terminalState === "failed") return "failed";
-  if (delegation.terminalState === "cancelled" || delegation.terminalState === "interrupted") {
-    return "cancelled";
-  }
-  return "pending";
 }
 
 function latestAssistantMessage(messages: ChatMessage[] | undefined): string | undefined {
@@ -89,7 +83,7 @@ export function buildManagedAgentRuns({
       title: delegation.agentName?.trim() || agent?.name || "Maxx agent",
       role: "Maxx agent",
       model: delegation.model || agent?.model || childThread?.model,
-      status: managedStatus(delegation),
+      status: delegationAgentStatus(delegation),
       detail: delegation.detail || delegation.needsAttention || task,
       output: delegation.output || latestAssistantMessage(childThread?.messages),
       turnID: delegation.parentTurnID || `delegation:${delegation.id}`,
@@ -308,6 +302,7 @@ export function AgentActivityView({
   const runs = useMemo<DisplayAgentRun[]>(() => {
     const nativeRuns = buildAgentRuns(events).map((run) => ({
       ...run,
+      title: formatActivityName(run.title),
       displayID: `native:${run.id}`,
       source: "native" as const,
       provider,

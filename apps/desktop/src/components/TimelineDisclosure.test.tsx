@@ -14,6 +14,7 @@ describe("TimelineDisclosure", () => {
     expect(markup).toContain('aria-expanded="false"');
     expect(markup).toContain('data-slot="collapsible-trigger"');
     expect(markup).toContain("lucide-chevron-right");
+    expect(markup).not.toContain("px-2");
     expect(markup).not.toContain("Private reasoning");
   });
 });

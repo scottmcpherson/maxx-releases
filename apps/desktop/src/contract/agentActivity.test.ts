@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildAgentRuns, hasSubagentActivity } from "./agentActivity";
+import { buildAgentRuns, countSubagents, hasSubagentActivity } from "./agentActivity";
 import { EventKind, type AgentDelegation, type ProviderRuntimeEvent } from "./types";
 
 function event(
@@ -62,5 +62,39 @@ describe("hasSubagentActivity", () => {
 
     expect(hasSubagentActivity([], [delegation])).toBe(true);
     expect(hasSubagentActivity([], [])).toBe(false);
+  });
+});
+
+describe("countSubagents", () => {
+  it("combines native harness and Maxx-managed subagents", () => {
+    const delegations = [{
+      id: "delegation-1",
+      agentID: "bob",
+      childThreadID: "child-1",
+      task: "Implement the plan",
+      status: "running",
+      createdAt: 1,
+      updatedAt: 1,
+    }] satisfies AgentDelegation[];
+    const events = [
+      event(1, { id: "research", title: "Research", status: "completed" }),
+    ];
+
+    expect(countSubagents(events, delegations)).toEqual({ total: 2, active: 1, done: 1 });
+  });
+
+  it("uses terminal Maxx delegation state as authoritative", () => {
+    const delegations = [{
+      id: "delegation-1",
+      agentID: "bob",
+      childThreadID: "child-1",
+      task: "Implement the plan",
+      status: "running",
+      terminalState: "completed",
+      createdAt: 1,
+      updatedAt: 2,
+    }] satisfies AgentDelegation[];
+
+    expect(countSubagents([], delegations)).toEqual({ total: 1, active: 0, done: 1 });
   });
 });

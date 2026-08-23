@@ -13,6 +13,7 @@ import {
 import { ipc } from "../ipc";
 import { browserArtifactDataURL } from "../browser";
 import { cn } from "../lib/utils";
+import { formatActivityName } from "../lib/activityName";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -74,14 +75,14 @@ function ActivityRow({ event, threadID }: { event: ProviderRuntimeEvent; threadI
       ? "Edit"
       : event.kind === EventKind.diff
         ? "Diff"
-        : payload.tool?.name ?? "Tool";
+        : formatActivityName(payload.tool?.name ?? "Tool") || "Tool";
   const rawTitle = event.kind === EventKind.command
     ? payload.title ?? payload.command
     : event.kind === EventKind.tool
       ? payload.title ?? payload.tool?.input
       : payload.title ?? payload.files?.map((file) => file.path).join(", ");
   const summaryTitle = firstLine(rawTitle);
-  const title = summaryTitle && summaryTitle !== verb ? summaryTitle : undefined;
+  const title = summaryTitle && formatActivityName(summaryTitle) !== verb ? summaryTitle : undefined;
   const detail = payload.command ?? payload.tool?.input ?? payload.detail;
   const output = payload.output ?? payload.tool?.output ?? payload.diff;
   const files = payload.files;
@@ -100,7 +101,7 @@ function ActivityRow({ event, threadID }: { event: ProviderRuntimeEvent; threadI
   );
 
   const row = !hasBody ? (
-    <div className="flex min-w-0 items-center gap-1.5 px-2 ps-7 text-xs text-muted-foreground">{summary}</div>
+    <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">{summary}</div>
   ) : (
     <TimelineDisclosure summary={summary} contentClassName="flex flex-col gap-1.5">
       {detail && <pre className={cn("max-h-64 max-w-full overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-2 font-mono text-xs text-muted-foreground", event.kind === EventKind.command && "before:content-['$ ']")}>{detail}</pre>}
@@ -117,7 +118,7 @@ function ActivityRow({ event, threadID }: { event: ProviderRuntimeEvent; threadI
   return (
     <div className="flex min-w-0 flex-col gap-2">
       {row}
-      <div className="flex min-w-0 flex-col gap-2 px-2">
+      <div className="flex min-w-0 flex-col gap-2">
         {imageArtifacts.map((artifact) => <BrowserArtifactImage key={artifact.id} artifact={artifact} threadID={threadID} />)}
       </div>
     </div>

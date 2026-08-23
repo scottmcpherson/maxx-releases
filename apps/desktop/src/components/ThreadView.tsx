@@ -4,6 +4,7 @@ import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
 import { buildTimeline } from "../contract/timeline";
+import { delegationAgentStatus } from "../contract/agentActivity";
 import { bylineAnchors, buildRows, rendersRow, TimelineRow } from "../contract/timelineRows";
 import {
   AgentDefinition,
@@ -66,9 +67,10 @@ import { Message, MessageContent } from "./ui/message";
 import { Marker, MarkerContent } from "./ui/marker";
 import { Spinner } from "./ui/spinner";
 import { cn } from "../lib/utils";
+import { formatActivityName } from "../lib/activityName";
 import { TimelineDisclosure } from "./TimelineDisclosure";
 import { SentAttachment } from "./SentAttachment";
-import { DelegationStatusRow } from "./DelegationStatusRow";
+import { SubagentStatusRow } from "./SubagentStatusRow";
 
 // Stable references so Streamdown's memoization survives re-renders.
 const markdownPlugins = { code };
@@ -907,11 +909,17 @@ export function ThreadTimeline({
             );
           }
           if (row.kind === "delegation") {
+            const delegationAgent = agentsByID?.get(row.delegation.agentID);
             return (
-              <DelegationStatusRow
+              <SubagentStatusRow
                 key={row.key}
-                delegation={row.delegation}
-                agent={agentsByID?.get(row.delegation.agentID)}
+                name={row.delegation.agentName?.trim() || delegationAgent?.name || "Agent"}
+                status={
+                  row.delegation.needsAttention || row.delegation.status === "needs_attention"
+                    ? "needs_attention"
+                    : delegationAgentStatus(row.delegation)
+                }
+                agent={delegationAgent}
                 onOpen={() => revealAgentActivity(threadID, `maxx:${row.delegation.id}`)}
               />
             );
@@ -932,7 +940,16 @@ export function ThreadTimeline({
                 </TimelineDisclosure>
               );
             case "status":
-              return <div key={row.key} className="px-2 text-xs text-muted-foreground">{item.text}</div>;
+              return <div key={row.key} className="text-xs text-muted-foreground">{item.text}</div>;
+            case "agent":
+              return (
+                <SubagentStatusRow
+                  key={row.key}
+                  name={formatActivityName(item.run.title)}
+                  status={item.run.status}
+                  onOpen={() => revealAgentActivity(threadID, `native:${item.run.id}`)}
+                />
+              );
             case "interaction":
               return (
                 <InteractionCard
@@ -945,7 +962,7 @@ export function ThreadTimeline({
                 />
               );
             case "terminal":
-              return <Badge key={row.key} variant={item.state === "failed" ? "destructive" : "secondary"} className="mx-2 w-fit">Turn {item.state}</Badge>;
+              return <Badge key={row.key} variant={item.state === "failed" ? "destructive" : "secondary"} className="w-fit">Turn {item.state}</Badge>;
             case "card":
               return <ActivityCard key={row.key} event={item.event} threadID={threadID} />;
             default:

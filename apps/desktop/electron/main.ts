@@ -43,6 +43,10 @@ const checkoutBuild = process.argv.includes("--checkout-build");
 const bundleID = process.argv.find((argument) => argument.startsWith("--bundle-id="))?.slice("--bundle-id=".length)
   || (checkoutBuild ? "com.maxx.preview" : "com.maxx.app");
 const developmentLabel = process.env.MAXX_DEV_LABEL?.trim() || "main";
+const packagedAppName = app.getName();
+const applicationDisplayName = development
+  ? `Maxx - ${developmentLabel}`
+  : checkoutBuild ? path.basename(process.execPath) : "Maxx";
 const developmentRendererURL = configuredDevelopmentRendererURL();
 const appSmoke = process.argv.includes("--app-smoke");
 const browserSmoke = process.argv.includes("--browser-smoke");
@@ -76,7 +80,7 @@ function isDevelopmentRendererURL(value: string): boolean {
 }
 const buildInstance = buildInstanceSettings(
   app.getPath("appData"),
-  app.getName(),
+  packagedAppName,
   projectDirectory,
   development,
   checkoutBuild,
@@ -84,6 +88,7 @@ const buildInstance = buildInstanceSettings(
 
 if (smokeMode) app.setPath("userData", smokeUserData || path.join(app.getPath("temp"), `maxx-browser-smoke-${process.pid}`));
 else if (buildInstance.userDataPath) app.setPath("userData", buildInstance.userDataPath);
+if (development || checkoutBuild) app.setName(applicationDisplayName);
 
 protocol.registerSchemesAsPrivileged([
   { scheme: "maxx-media", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false } },
@@ -261,7 +266,7 @@ function installTray(): void {
   const icon = nativeImage.createFromPath(trayIconPath());
   icon.setTemplateImage(true);
   tray = new Tray(icon);
-  tray.setToolTip(development ? `Maxx - ${developmentLabel}` : checkoutBuild ? app.getName() : "Maxx");
+  tray.setToolTip(applicationDisplayName);
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "Show Maxx", click: () => { mainWindow?.show(); mainWindow?.focus(); } },
     { label: "New Chat", click: () => { mainWindow?.show(); emitRenderer("menu://action", { id: "new_thread" }); } },
@@ -279,11 +284,15 @@ async function createWindow(): Promise<void> {
     height: 840,
     minWidth: 900,
     minHeight: 600,
-    title: development ? `Maxx - ${developmentLabel}` : checkoutBuild ? app.getName() : "Maxx",
+    title: applicationDisplayName,
     titleBarStyle: "hiddenInset",
     trafficLightPosition: { x: 14, y: 15 },
     backgroundColor: "#1c1c1e",
     webPreferences: { preload, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
+  });
+  mainWindow.webContents.on("page-title-updated", (event) => {
+    event.preventDefault();
+    mainWindow?.setTitle(applicationDisplayName);
   });
   if (appSmoke) {
     mainWindow.webContents.on("console-message", (_event, level, message) => {

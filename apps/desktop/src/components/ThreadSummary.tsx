@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { buildAgentRuns, isAgentActive } from "../contract/agentActivity";
+import { countSubagents } from "../contract/agentActivity";
 import { ChatProject, ChatThread, EventKind, isChatsProject, projectName, providerDisplayName } from "../contract/types";
 import { useAppStore } from "../store/appStore";
 import { summaryToggleAction, summaryToggleActive } from "../summary";
@@ -18,9 +18,12 @@ function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread
   const fileEvents = thread.runtimeEvents.filter((event) => event.kind === EventKind.fileChange);
   const changedFiles = new Set(fileEvents.flatMap((event) => event.payload.files?.map((file) => file.path) ?? [])).size;
   const pendingRequests = thread.interactionRequests.filter((request) => request.status === "pending").length;
-  const agentRuns = useMemo(() => buildAgentRuns(thread.runtimeEvents), [thread.runtimeEvents]);
-  const activeAgentCount = agentRuns.filter((run) => isAgentActive(run.status)).length;
-  const doneAgentCount = agentRuns.length - activeAgentCount;
+  const agentCounts = useMemo(
+    () => countSubagents(thread.runtimeEvents, thread.delegations),
+    [thread.delegations, thread.runtimeEvents],
+  );
+  const activeAgentCount = agentCounts.active;
+  const doneAgentCount = agentCounts.done;
   const revealAgentActivity = useAppStore((state) => state.revealAgentActivity);
   const rowClass = "grid min-h-7 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-2 text-xs";
   const valueClass = "max-w-24 truncate text-[0.65625rem] tabular-nums text-muted-foreground";
@@ -47,7 +50,7 @@ function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread
         <div className={rowClass}><Icons.activity size={14} aria-hidden="true" /><span>Requests</span><span className={valueClass}>{pendingRequests}</span></div>
       </section>
       <Separator />
-      {agentRuns.length > 0 && (
+      {agentCounts.total > 0 && (
         <>
           <section className="py-2.5">
             <h3 className={headingClass}>Subagents</h3>

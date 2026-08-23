@@ -14,12 +14,14 @@ APP_BINARY="$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 RUNTIME_BINARY="$APP_BUNDLE/Contents/Resources/bin/maxx-runtime"
 APP_BINARY_PATTERN="${APP_BINARY//./\.}"
 RUNTIME_BINARY_PATTERN="${RUNTIME_BINARY//./\.}"
+BUNDLE_ID_PATTERN="bundle-id=${BUNDLE_ID//./\.}"
 
 # Replace only this checkout's previous build. Installed Maxx and builds from
 # other checkouts keep running with their own data directories and ports.
+pkill -TERM -f "$BUNDLE_ID_PATTERN" >/dev/null 2>&1 || true
 pkill -TERM -f "$APP_BINARY_PATTERN" >/dev/null 2>&1 || true
 for _ in {1..30}; do
-  if ! pgrep -f "$APP_BINARY_PATTERN" >/dev/null; then
+  if ! pgrep -f "$BUNDLE_ID_PATTERN" >/dev/null && ! pgrep -f "$APP_BINARY_PATTERN" >/dev/null; then
     break
   fi
   sleep 0.1

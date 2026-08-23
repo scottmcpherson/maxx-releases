@@ -41,6 +41,34 @@ export function isAgentActive(status: RuntimeAgentStatus): boolean {
   return status === "pending" || status === "running" || status === "waiting";
 }
 
+export function delegationAgentStatus(delegation: AgentDelegation): RuntimeAgentStatus {
+  if (delegation.needsAttention || delegation.status === "needs_attention") return "waiting";
+  if (delegation.terminalState === "completed") return "completed";
+  if (delegation.terminalState === "failed") return "failed";
+  if (delegation.terminalState === "cancelled" || delegation.terminalState === "interrupted") {
+    return "cancelled";
+  }
+  return delegation.status;
+}
+
+export interface SubagentCounts {
+  total: number;
+  active: number;
+  done: number;
+}
+
+export function countSubagents(
+  events: ProviderRuntimeEvent[],
+  delegations: AgentDelegation[] | undefined,
+): SubagentCounts {
+  const statuses = [
+    ...buildAgentRuns(events).map((run) => run.status),
+    ...(delegations ?? []).map(delegationAgentStatus),
+  ];
+  const active = statuses.filter(isAgentActive).length;
+  return { total: statuses.length, active, done: statuses.length - active };
+}
+
 export function hasSubagentActivity(
   events: ProviderRuntimeEvent[],
   delegations: AgentDelegation[] | undefined,

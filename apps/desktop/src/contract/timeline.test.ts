@@ -71,6 +71,37 @@ describe("buildTimeline", () => {
     expect(card.event.payload.state).toBe("completed");
   });
 
+  it("keeps a native subagent pill at its launch position while its status updates", () => {
+    const items = buildTimeline([
+      event({ payload: { text: "I will delegate this." } }),
+      event({
+        kind: EventKind.agentActivity,
+        payload: {
+          agent: { id: "explorer", title: "Explore codebase", role: "explorer", status: "running" },
+        },
+      }),
+      event({ payload: { text: "The explorer is checking the architecture." } }),
+      event({
+        kind: EventKind.agentActivity,
+        payload: {
+          agent: { id: "explorer", title: "Explore codebase", status: "completed", output: "Done" },
+        },
+      }),
+    ]);
+
+    expect(items.map((item) => item.type)).toEqual(["assistantText", "agent", "assistantText"]);
+    expect(items[1]).toMatchObject({
+      type: "agent",
+      run: {
+        id: "explorer",
+        title: "Explore codebase",
+        role: "explorer",
+        status: "completed",
+        output: "Done",
+      },
+    });
+  });
+
   it.each([
     ["completed", "completed"],
     ["failed", "failed"],

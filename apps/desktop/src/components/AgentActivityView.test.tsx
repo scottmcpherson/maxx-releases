@@ -56,6 +56,24 @@ describe("AgentActivityView", () => {
     expect(markup).not.toContain("Private running detail");
   });
 
+  it("formats identifier-style native subagent names in the list and detail view", () => {
+    const events = [event(1, {
+      id: "explorer",
+      title: "explore_codebase",
+      status: "completed",
+      output: "Done",
+    })];
+    const list = renderToStaticMarkup(<AgentActivityView provider="codex" events={events} />);
+    const detail = renderToStaticMarkup(
+      <AgentActivityView provider="codex" events={events} selectedRunID="native:explorer" />,
+    );
+
+    expect(list).toContain("Explore codebase");
+    expect(detail).toContain("Explore codebase");
+    expect(list).not.toContain("explore_codebase");
+    expect(detail).not.toContain("explore_codebase");
+  });
+
   it("keeps the native provider empty state when no activity exists", () => {
     const markup = renderToStaticMarkup(<AgentActivityView provider="openclaw" events={[]} />);
 

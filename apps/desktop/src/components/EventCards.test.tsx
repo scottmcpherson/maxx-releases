@@ -34,9 +34,23 @@ describe("ActivityCard", () => {
 
     expect(markup).toContain('aria-expanded="false"');
     expect(markup).toContain("lucide-chevron-right");
-    expect(markup).toContain("read");
+    expect(markup).toContain("Read");
     expect(markup).toContain("Read package.json");
+    expect(markup).not.toContain("px-2");
     expect(markup).not.toContain("package contents");
+  });
+
+  it("formats identifier-style tool names as sentence-case labels", () => {
+    const event = toolEvent();
+    event.payload.title = "send_to_agent";
+    event.payload.tool!.name = "send_to_agent";
+
+    const markup = renderToStaticMarkup(
+      <ActivityCard event={event} threadID="thread-1" />,
+    );
+
+    expect(markup).toContain("Send to agent");
+    expect(markup).not.toContain("send_to_agent");
   });
 });
 

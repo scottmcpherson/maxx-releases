@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+const devLabelFile = path.join(".maxx-dev", "label");
 
 function hash(root, namespace) {
   return createHash("sha256").update(`${namespace}:${path.resolve(root)}`).digest();
@@ -16,7 +18,8 @@ function safeLabel(value) {
   const label = value
     .trim()
     .replace(/^refs\/heads\//u, "")
-    .replace(/[^a-zA-Z0-9._-]+/gu, "-")
+    .replace(/[^a-zA-Z0-9._ -]+/gu, "-")
+    .replace(/\s+/gu, " ")
     .replace(/^-+|-+$/gu, "")
     .slice(0, 32);
   return label || "detached";
@@ -61,6 +64,24 @@ function gitLabel(root) {
   }
 }
 
+function configuredLabel(root) {
+  try {
+    const label = readFileSync(path.join(root, devLabelFile), "utf8").trim();
+    return label || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setDevInstanceLabel(root, value) {
+  const label = safeLabel(value);
+  if (label === "detached") throw new Error("Choose a non-empty worktree label");
+  const stateDirectory = path.join(path.resolve(root), ".maxx-dev");
+  mkdirSync(stateDirectory, { recursive: true });
+  writeFileSync(path.join(stateDirectory, "label"), `${label}\n`);
+  return label;
+}
+
 export function loadDevInstance(root) {
   const resolvedRoot = path.resolve(root);
   let primary = false;
@@ -69,7 +90,7 @@ export function loadDevInstance(root) {
   } catch {
     // A missing or file-based .git entry is treated as a linked worktree.
   }
-  return deriveDevInstance(resolvedRoot, { primary, label: gitLabel(resolvedRoot) });
+  return deriveDevInstance(resolvedRoot, { primary, label: configuredLabel(resolvedRoot) || gitLabel(resolvedRoot) });
 }
 
 export function devInstanceEnvironment(instance, environment = process.env) {

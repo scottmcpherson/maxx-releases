@@ -10,11 +10,13 @@ import {
   ProviderTurnTerminalState,
   RuntimeEventPayload,
 } from "./types";
+import type { AgentRun } from "./agentActivity";
 
 export type TimelineItem =
   | { type: "assistantText"; key: string; turnID: string; text: string }
   | { type: "reasoning"; key: string; turnID: string; itemID: string; text: string }
   | { type: "status"; key: string; turnID: string; text: string }
+  | { type: "agent"; key: string; turnID: string; run: AgentRun }
   | { type: "card"; key: string; turnID: string; kind: string; event: ProviderRuntimeEvent }
   | {
       type: "interaction";
@@ -133,8 +135,34 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
         break;
       }
       case EventKind.sessionBinding:
-      case EventKind.agentActivity:
         break; // bookkeeping, not a visible card
+      case EventKind.agentActivity: {
+        const agent = payload.agent;
+        if (!agent) break;
+        const key = `agent:${agent.id}`;
+        const existing = indexByKey.get(key);
+        const previous = existing === undefined ? undefined : items[existing];
+        const previousRun = previous?.type === "agent" ? previous.run : undefined;
+        const turnID = previous?.type === "agent" ? previous.turnID : event.turnID;
+        upsert(key, {
+          type: "agent",
+          key,
+          turnID,
+          run: {
+            ...previousRun,
+            ...agent,
+            parentID: agent.parentID ?? previousRun?.parentID,
+            role: agent.role ?? previousRun?.role,
+            model: agent.model ?? previousRun?.model,
+            detail: agent.detail ?? previousRun?.detail,
+            output: agent.output ?? previousRun?.output,
+            turnID,
+            startedAt: previousRun?.startedAt ?? event.occurredAt,
+            updatedAt: event.occurredAt,
+          },
+        });
+        break;
+      }
       case EventKind.approvalRequest:
       case EventKind.userInputRequest: {
         const key = `interaction:${event.requestID ?? event.id}`;

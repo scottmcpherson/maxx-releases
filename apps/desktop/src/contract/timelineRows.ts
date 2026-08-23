@@ -100,6 +100,7 @@ export function rendersRow(
   switch (item.type) {
     case "assistantText":
     case "reasoning":
+    case "agent":
     case "interaction":
       return true;
     case "status":

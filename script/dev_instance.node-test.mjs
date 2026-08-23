@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { deriveDevInstance } from "./dev_instance.mjs";
+import { deriveDevInstance, loadDevInstance, setDevInstanceLabel } from "./dev_instance.mjs";
 
 test("the primary checkout keeps the familiar development ports and app identities", () => {
   const instance = deriveDevInstance("/repo/maxx", { primary: true, label: "main" });
@@ -27,5 +30,17 @@ test("linked worktrees receive stable isolated ports and native app identities",
   assert.match(first.mobileBundleID, /^com\.maxx\.mobile\.dev\.w[0-9a-f]{8}$/u);
   assert.match(first.mobileScheme, /^maxx-mobile-w[0-9a-f]{8}$/u);
   assert.match(first.previewBundleID, /^com\.maxx\.preview\.w[0-9a-f]{8}$/u);
-  assert.equal(first.label, "maxx-feature-one");
+  assert.equal(first.label, "maxx-feature one");
+});
+
+test("a persistent worktree label replaces the detached hash in native app identities", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "maxx-dev-label-"));
+  try {
+    assert.equal(setDevInstanceLabel(root, "Subagent UI"), "Subagent UI");
+    const instance = loadDevInstance(root);
+    assert.equal(instance.label, "Subagent UI");
+    assert.equal(instance.previewName, "Maxx Preview - Subagent UI");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
