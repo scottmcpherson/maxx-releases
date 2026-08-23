@@ -176,13 +176,18 @@ export function RuntimePicker({
     setRecents(loadRecents(recentsContextKey));
   }, [recentsContextKey]);
 
-  const ensureModels = useCallback((target: ChatProvider, force = false): Promise<void> =>
+  const ensureModels = useCallback((
+    target: ChatProvider,
+    force = false,
+    selectedModel?: string,
+  ): Promise<void> =>
     ensureCatalogModels({
       contextKey: catalogContextKey,
       provider: target,
       profiles,
       workingDirectory,
       hostId,
+      selectedModel,
       force,
     }), [catalogContextKey, ensureCatalogModels, hostId, profiles, workingDirectory]);
 
@@ -217,6 +222,7 @@ export function RuntimePicker({
   const draftEffortLevels = activeDraftModel?.effortLevels?.length
     ? activeDraftModel.effortLevels
     : null;
+  const effortLabel = draft.provider === "opencode" ? "Variant" : "Effort";
 
   const enabledProviders = useMemo(
     () => profileRows.filter((row) => row.enabled).map((row) => row.provider),
@@ -440,6 +446,12 @@ export function RuntimePicker({
     setQuery("");
     setRailSelection(provider);
     setOpen(true);
+    const selectedOption = knownModels.find(
+      (option) => option.model === committedSelection.model,
+    );
+    if (provider === "omp" && !selectedOption?.effortLevels?.length) {
+      void ensureModels(provider, true, committedSelection.model);
+    }
     requestAnimationFrame(() => searchRef.current?.focus());
   };
 
@@ -464,7 +476,11 @@ export function RuntimePicker({
     });
     setQuery("");
     setRailSelection(nextProvider);
-    void ensureModels(nextProvider);
+    void ensureModels(
+      nextProvider,
+      nextProvider === "omp",
+      nextProvider === "omp" ? nextModel : undefined,
+    );
   };
 
   const chooseModel = (nextProvider: ChatProvider, nextModel: string) => {
@@ -483,7 +499,11 @@ export function RuntimePicker({
     };
     setDraft(nextDraft);
     setRailSelection(nextProvider);
-    void ensureModels(nextProvider);
+    void ensureModels(
+      nextProvider,
+      nextProvider === "omp",
+      nextProvider === "omp" ? nextModel : undefined,
+    );
     commitSelection(nextDraft);
   };
 
@@ -508,7 +528,11 @@ export function RuntimePicker({
     };
     setDraft(nextDraft);
     setQuery("");
-    void ensureModels(recent.provider);
+    void ensureModels(
+      recent.provider,
+      recent.provider === "omp",
+      recent.provider === "omp" ? recent.model : undefined,
+    );
     commitSelection(nextDraft);
   };
 
@@ -817,8 +841,8 @@ export function RuntimePicker({
 
           <div ref={footerRef} className="runtime-effort-slot h-16 min-h-16 shrink-0">
             <div className="runtime-knobs">
-              <div className="runtime-knob-row" role="group" aria-label="Effort">
-                <span className="runtime-section-label">Effort</span>
+              <div className="runtime-knob-row" role="group" aria-label={effortLabel}>
+                <span className="runtime-section-label">{effortLabel}</span>
                 {draftEffortLevels ? (
                   <div className="runtime-segmented">
                     <Button
@@ -827,7 +851,7 @@ export function RuntimePicker({
                       size="sm"
                       className="min-w-0 flex-1 px-1.5"
                       aria-pressed={!draft.effort}
-                      title="Use the provider's default effort"
+                      title={`Use the provider's default ${effortLabel.toLowerCase()}`}
                       data-runtime-navigable
                       onClick={() => setEffort(null)}
                     >
@@ -852,7 +876,7 @@ export function RuntimePicker({
                   <span className="runtime-effort-empty">
                     {selectedCatalogEntry?.status === "live"
                       || selectedCatalogEntry?.status === "cached"
-                      ? "No configurable effort"
+                      ? `No configurable ${effortLabel.toLowerCase()}`
                       : ""}
                   </span>
                 )}

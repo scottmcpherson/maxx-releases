@@ -790,9 +790,13 @@ async function runAppSmoke(): Promise<void> {
 
 async function runBrowserSmoke(): Promise<void> {
   let stage = "fixture server";
+  const markStage = (next: string): void => {
+    stage = next;
+    process.stderr.write(`MAXX_BROWSER_SMOKE_STAGE ${stage}\n`);
+  };
   const fixture = createServer((_request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-    response.end("<!doctype html><title>Maxx Browser Acceptance</title><main><h1>Maxx Browser Test</h1><label>Store <input aria-label='Store'></label><button onclick=\"document.querySelector('#status').textContent='Selected: '+document.querySelector('input').value\">Select store</button><p id='status'>Waiting for selection</p></main>");
+    response.end(`<!doctype html><title>Maxx Browser Acceptance</title><main><h1>Maxx Browser Test</h1><form onsubmit="event.preventDefault();document.querySelector('#status').textContent='Selected: '+document.querySelector('#store').value"><label>Store <input id="store" aria-label="Store"></label><button id="select-store" type="submit">Select store</button></form><fieldset><legend>Theme</legend><label><input id="theme-light" type="radio" name="theme" value="light" checked>Light</label><label><input id="theme-dark" type="radio" name="theme" value="dark">Dark</label></fieldset><p id="status">Waiting for selection</p></main><script>console.debug('fixture debug');console.info('fixture info')</script>`);
   });
   await new Promise<void>((resolve, reject) => {
     fixture.once("error", reject);
@@ -816,8 +820,6 @@ async function runBrowserSmoke(): Promise<void> {
     emitHostEvent: () => undefined,
     chromeImporter: importer,
   });
-  manager.setBounds({ x: 0, y: 0, width: 1200, height: 800 });
-  manager.setVisible(true);
   const tabId = randomUUID();
   const context: BrowserEngineContext = { sessionId: randomUUID(), actionId: randomUUID(), tabId, controlEpoch: 0, fileRoots: [projectDirectory] };
   const run = (operation: BrowserOperation) => manager.execute({ ...context, actionId: randomUUID() }, operation);
@@ -831,9 +833,25 @@ async function runBrowserSmoke(): Promise<void> {
     return value;
   };
   try {
-    stage = "open tab";
+    markStage("open tab");
     await run({ operation: "open_tab", url: null });
-    stage = "rapid tab close";
+    await run({ operation: "navigate", tabId, url: fixtureURL });
+    markStage("first-open viewport readiness");
+    manager.setBounds({ x: 0, y: 0, width: 1200, height: 800 });
+    manager.setVisible(true);
+    const firstObserved = await run({ operation: "snapshot", tabId, includeScreenshot: true });
+    const firstValue = firstObserved.value as Record<string, JsonValue>;
+    const firstViewport = firstValue.viewport as Record<string, JsonValue> | undefined;
+    const firstOpenScreenshotBytes = firstObserved.artifacts[0]?.byteLength ?? 0;
+    const firstConsoleErrors = Array.isArray(firstValue.consoleErrors) ? firstValue.consoleErrors : [];
+    if (
+      Number(firstViewport?.width ?? 0) <= 0 ||
+      Number(firstViewport?.height ?? 0) <= 0 ||
+      String(firstValue.visibleText ?? "").length === 0 ||
+      firstOpenScreenshotBytes <= 0 ||
+      firstConsoleErrors.length > 0
+    ) throw new Error(`first snapshot was invalid: ${JSON.stringify({ firstViewport, firstOpenScreenshotBytes, firstConsoleErrors })}`);
+    markStage("rapid tab close");
     const transientTabId = randomUUID();
     const transientOpen = manager.execute(
       { ...context, tabId: transientTabId, actionId: randomUUID() },
@@ -846,19 +864,33 @@ async function runBrowserSmoke(): Promise<void> {
       error && typeof error === "object" && !Array.isArray(error) && error.code === "browser.cdp-attach"
     ));
     if (rapidCloseErrors.length > 0) throw new Error(`closing a new tab surfaced a CDP setup error: ${JSON.stringify(rapidCloseErrors)}`);
-    stage = "fixture snapshot";
-    const interactive = await observe(fixtureURL);
+    markStage("fixture snapshot");
+    const interactive = firstValue;
+    observed.push({ url: String(interactive.url ?? ""), title: String(interactive.title ?? ""), textLength: String(interactive.visibleText ?? "").length });
     const elements = Array.isArray(interactive.elements) ? interactive.elements as Array<Record<string, JsonValue>> : [];
     const input = elements.find((element) => element.role === "textbox");
     const button = elements.find((element) => element.role === "button" && element.name === "Select store");
-    if (typeof input?.reference !== "string" || typeof button?.reference !== "string") throw new Error("Semantic snapshot omitted the fixture controls");
-    stage = "fixture fill";
+    const lightRadio = elements.find((element) => element.role === "radio" && element.name === "Light");
+    if (typeof input?.reference !== "string" || typeof button?.reference !== "string" || typeof lightRadio?.reference !== "string") throw new Error("Semantic snapshot omitted the fixture controls");
+    markStage("fixture fill");
     await run({ operation: "fill", tabId, reference: input.reference, value: "Spring Hill" });
-    stage = "fixture click";
+    markStage("fixture enter submission");
+    await run({ operation: "press", tabId, key: "Enter" });
+    let status = await run({ operation: "evaluate", tabId, expression: "document.querySelector('#status')?.textContent ?? ''" });
+    if (status.value !== "Selected: Spring Hill") throw new Error("Enter did not submit the focused form");
+    await run({ operation: "fill", tabId, reference: input.reference, value: "Trusted Click" });
+    markStage("fixture trusted click");
     await run({ operation: "click", tabId, reference: button.reference });
-    const status = await run({ operation: "evaluate", tabId, expression: "document.querySelector('#status')?.textContent ?? ''" });
-    if (status.value !== "Selected: Spring Hill") throw new Error("DOM interactions did not affect the visible tab");
-    stage = "annotation selection";
+    status = await run({ operation: "evaluate", tabId, expression: "({status:document.querySelector('#status')?.textContent ?? '',active:document.activeElement?.id ?? ''})" });
+    const clickResult = status.value as Record<string, JsonValue>;
+    if (clickResult.status !== "Selected: Trusted Click" || clickResult.active !== "select-store") throw new Error(`Trusted click did not focus and activate the button: ${JSON.stringify(status.value)}`);
+    markStage("fixture radio keyboard navigation");
+    await run({ operation: "click", tabId, reference: lightRadio.reference });
+    await run({ operation: "press", tabId, key: "ArrowRight" });
+    const radio = await run({ operation: "evaluate", tabId, expression: "({checked:document.querySelector('input[name=theme]:checked')?.value,active:document.activeElement?.id})" });
+    const radioResult = radio.value as Record<string, JsonValue>;
+    if (radioResult.checked !== "dark" || radioResult.active !== "theme-dark") throw new Error(`ArrowRight did not move native radio selection: ${JSON.stringify(radio.value)}`);
+    markStage("annotation selection");
     await manager.setAnnotationMode(tabId, true);
     await run({ operation: "click", tabId, reference: button.reference });
     for (const key of "update") await run({ operation: "press", tabId, key });
@@ -894,20 +926,51 @@ async function runBrowserSmoke(): Promise<void> {
     if (hoveredInstruction.value !== "update") throw new Error("Annotation marker hover did not reveal its instruction");
     const selectedBeforeReload = await run({ operation: "evaluate", tabId, expression: "globalThis.__maxxAnnotation?.selectionList?.length ?? 0" });
     if (selectedBeforeReload.value !== 2) throw new Error("Annotation overlay did not receive the composer selections");
-    stage = "annotation reload persistence";
+    markStage("annotation reload persistence");
     await run({ operation: "reload", tabId });
     await run({ operation: "wait", tabId, condition: "globalThis.__maxxAnnotation?.selectionList?.length === 2", timeoutMs: 15_000 });
     const selectedAfterReload = await run({ operation: "evaluate", tabId, expression: "globalThis.__maxxAnnotation?.selectionList?.length ?? 0" });
     if (selectedAfterReload.value !== 2) throw new Error("Annotation overlay selections were lost on reload");
     await manager.setAnnotationMode(tabId, false);
-    stage = "Google";
+    markStage("parallel hidden-tab browser work");
+    const secondTabId = randomUUID();
+    const secondContext: BrowserEngineContext = { ...context, sessionId: randomUUID(), tabId: secondTabId, actionId: randomUUID() };
+    const runSecond = (operation: BrowserOperation) => manager.execute({ ...secondContext, actionId: randomUUID() }, operation);
+    await runSecond({ operation: "open_tab", url: fixtureURL });
+    await runSecond({ operation: "wait", tabId: secondTabId, condition: "document.readyState !== 'loading'", timeoutMs: 15_000 });
+    const [hiddenFirst, visibleSecond] = await Promise.all([
+      run({ operation: "snapshot", tabId, includeScreenshot: true }),
+      runSecond({ operation: "snapshot", tabId: secondTabId, includeScreenshot: true }),
+    ]);
+    const hiddenFirstValue = hiddenFirst.value as Record<string, JsonValue>;
+    const visibleSecondValue = visibleSecond.value as Record<string, JsonValue>;
+    const hiddenElements = Array.isArray(hiddenFirstValue.elements) ? hiddenFirstValue.elements as Array<Record<string, JsonValue>> : [];
+    const hiddenInput = hiddenElements.find((element) => element.role === "textbox");
+    if (typeof hiddenInput?.reference !== "string") throw new Error("Hidden-tab snapshot omitted the textbox");
+    await run({ operation: "fill", tabId, reference: hiddenInput.reference, value: "Hidden Bob" });
+    await run({ operation: "press", tabId, key: "Enter" });
+    const hiddenStatus = await run({ operation: "evaluate", tabId, expression: "document.querySelector('#status')?.textContent ?? ''" });
+    const hiddenFirstScreenshotBytes = hiddenFirst.artifacts[0]?.byteLength ?? 0;
+    const visibleSecondScreenshotBytes = visibleSecond.artifacts[0]?.byteLength ?? 0;
+    if (
+      !String(hiddenFirstValue.visibleText ?? "").includes("Maxx Browser Test") ||
+      !String(visibleSecondValue.visibleText ?? "").includes("Maxx Browser Test") ||
+      hiddenFirstScreenshotBytes <= 0 ||
+      visibleSecondScreenshotBytes <= 0 ||
+      hiddenStatus.value !== "Selected: Hidden Bob"
+    ) {
+      throw new Error(`Parallel hidden-tab work failed: ${JSON.stringify({ hiddenFirstScreenshotBytes, visibleSecondScreenshotBytes, hiddenStatus: hiddenStatus.value })}`);
+    }
+    manager.closeTab(secondTabId);
+    const parallelHiddenTabs = { hiddenFirstScreenshotBytes, visibleSecondScreenshotBytes, hiddenInteraction: hiddenStatus.value };
+    markStage("Google");
     await observe("https://www.google.com/");
-    stage = "Facebook";
+    markStage("Facebook");
     await observe("https://www.facebook.com/");
-    stage = "Best Buy";
+    markStage("Best Buy");
     const bestBuy = await observe(BEST_BUY_BENCHMARK);
     if (String(bestBuy.url ?? "").length === 0 || String(bestBuy.title ?? "").length === 0) throw new Error("Best Buy did not commit a document");
-    stage = "same-tab screenshot";
+    markStage("same-tab screenshot");
     const capture = await run({ operation: "screenshot", tabId, fullPage: true });
     const bytes = capture.artifacts[0]?.byteLength ?? 0;
     if (bytes <= 0 || bytes > 20 * 1024 * 1024) throw new Error("Same-tab screenshot was missing or unbounded");
@@ -915,7 +978,7 @@ async function runBrowserSmoke(): Promise<void> {
     const persistedBefore = persistenceCookie.some((cookie) => cookie.value === "preserved");
     await manager.browserSession.cookies.set({ url: "https://example.com/", name: "maxx-browser-smoke", value: "preserved", secure: true, sameSite: "lax", expirationDate: Date.now() / 1000 + 3600 });
     await manager.browserSession.flushStorageData();
-    stage = "close and reopen during annotation cleanup";
+    markStage("close and reopen during annotation cleanup");
     const annotationCleanup = manager.setAnnotationMode(tabId, false);
     manager.closeTab(tabId);
     await annotationCleanup;
@@ -926,7 +989,7 @@ async function runBrowserSmoke(): Promise<void> {
     );
     const tabLifecycleRecovered = replacement.tabId === replacementTabId;
     if (!tabLifecycleRecovered) throw new Error("browser did not recover after the final tab closed during annotation cleanup");
-    process.stdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
+    process.stdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, parallelHiddenTabs, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
   } catch (error) {
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
     throw new Error(`${stage}: ${detail}`);

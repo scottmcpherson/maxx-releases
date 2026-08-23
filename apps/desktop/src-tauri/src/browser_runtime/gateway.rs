@@ -448,6 +448,17 @@ enum BrowserActAction {
 }
 
 impl BrowserActAction {
+    fn is_navigation(&self) -> bool {
+        matches!(
+            self,
+            Self::Navigate { .. } | Self::Back | Self::Forward | Self::Reload
+        )
+    }
+
+    fn uses_reference(&self) -> bool {
+        matches!(self, Self::Click { .. } | Self::Fill { .. })
+    }
+
     fn into_operation(self, tab_id: Uuid) -> BrowserOperation {
         match self {
             Self::Click { reference } => BrowserOperation::Click { tab_id, reference },
@@ -623,17 +634,32 @@ async fn execute_core_tool(
                 thread_id: session.scope.thread_id,
                 tab_id,
             });
-            let observed = server
-                .broker
-                .execute(
-                    session,
-                    BrowserOperation::Snapshot {
-                        tab_id,
-                        include_screenshot: optional_bool(&arguments, "includeScreenshot", false)?,
-                        since_observation_id: None,
-                    },
-                )
-                .await?;
+            let include_screenshot = optional_bool(&arguments, "includeScreenshot", false)?;
+            let snapshot = || BrowserOperation::Snapshot {
+                tab_id,
+                include_screenshot,
+                since_observation_id: None,
+            };
+            let (mut observed, recovered_control_transition) =
+                match server.broker.execute(session, snapshot()).await {
+                    Ok(observed) => (observed, false),
+                    Err(error) if error.code == "browser.human-takeover" => {
+                        // Revealing a newly opened tab can deliver the initiating
+                        // pointer event to that webview after creation. The open
+                        // itself is already complete, so take one fresh read-only
+                        // snapshot at the new epoch instead of reporting a failed
+                        // open while leaving a usable tab behind.
+                        (server.broker.execute(session, snapshot()).await?, true)
+                    }
+                    Err(error) => return Err(error),
+                };
+            if recovered_control_transition {
+                observed = add_result_metadata(
+                    observed,
+                    "openControlTransitionRecovered",
+                    Value::Bool(true),
+                );
+            }
             Ok(add_result_metadata(observed, "opened", opened.value))
         }
         "browser_observe" => {
@@ -728,7 +754,7 @@ async fn execute_core_tool(
 
 async fn execute_browser_act(
     server: &BrowserMcpServer,
-    session: &AuthenticatedBrowserSession,
+    session: &mut AuthenticatedBrowserSession,
     arguments: Map<String, Value>,
 ) -> Result<BrowserOperationResult, BrowserRuntimeError> {
     let request: BrowserActRequest =
@@ -750,6 +776,28 @@ async fn execute_browser_act(
             "browser_act accepts at most 8 postconditions",
         ));
     }
+    if !session.scope.assigned_tabs.contains(&request.tab_id)
+        && server
+            .sessions
+            .reclaim_thread_tab(session.session_id, request.tab_id)?
+    {
+        session.scope.assigned_tabs.insert(request.tab_id);
+    }
+    let mut crossed_navigation = false;
+    for (index, action) in request.actions.iter().enumerate() {
+        if crossed_navigation && action.uses_reference() {
+            return Err(BrowserRuntimeError::new(
+                "browser.navigation-boundary",
+                "element references cannot be reused after navigation; finish the batch and observe the new document",
+            )
+            .with_details(json!({
+                "phase": "validation",
+                "failedActionIndex": index,
+                "action": if matches!(action, BrowserActAction::Click { .. }) { "click" } else { "fill" },
+            })));
+        }
+        crossed_navigation |= action.is_navigation();
+    }
     server
         .broker
         .validate_observation(
@@ -765,32 +813,66 @@ async fn execute_browser_act(
         .await?;
 
     let mut results = Vec::new();
-    for action in request.actions {
+    for (index, action) in request.actions.into_iter().enumerate() {
         server
             .broker
             .validate_control_epoch(session, request.tab_id, request.control_epoch)
             .await?;
         let operation = action.into_operation(request.tab_id);
         let tool = operation.tool_name();
-        let result = server.broker.execute(session, operation).await?;
+        let result = match server.broker.execute(session, operation).await {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(enrich_browser_act_error(
+                    server,
+                    session,
+                    request.tab_id,
+                    "action",
+                    index,
+                    tool,
+                    None,
+                    &results,
+                    error,
+                )
+                .await)
+            }
+        };
         results.push(json!({"operation": tool, "value": result.value}));
     }
-    for postcondition in request.postconditions {
+    for (index, postcondition) in request.postconditions.into_iter().enumerate() {
         server
             .broker
             .validate_control_epoch(session, request.tab_id, request.control_epoch)
             .await?;
-        let result = server
+        let condition = postcondition.condition;
+        let result = match server
             .broker
             .execute(
                 session,
                 BrowserOperation::Wait {
                     tab_id: request.tab_id,
-                    condition: postcondition.condition,
+                    condition: condition.clone(),
                     timeout_ms: postcondition.timeout_ms,
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                return Err(enrich_browser_act_error(
+                    server,
+                    session,
+                    request.tab_id,
+                    "postcondition",
+                    index,
+                    "postcondition",
+                    Some(condition),
+                    &results,
+                    error,
+                )
+                .await)
+            }
+        };
         results.push(json!({"operation": "postcondition", "value": result.value}));
     }
     let observed = server
@@ -811,12 +893,53 @@ async fn execute_browser_act(
     ))
 }
 
-async fn resolve_tab(
+async fn enrich_browser_act_error(
     server: &BrowserMcpServer,
     session: &AuthenticatedBrowserSession,
+    tab_id: Uuid,
+    phase: &str,
+    failed_index: usize,
+    operation: &str,
+    condition: Option<String>,
+    results: &[Value],
+    error: BrowserRuntimeError,
+) -> BrowserRuntimeError {
+    let observation = server
+        .broker
+        .execute(
+            session,
+            BrowserOperation::Snapshot {
+                tab_id,
+                include_screenshot: false,
+                since_observation_id: None,
+            },
+        )
+        .await
+        .ok()
+        .and_then(|result| serde_json::to_value(result).ok());
+    error.with_details(json!({
+        "phase": phase,
+        "failedActionIndex": failed_index,
+        "operation": operation,
+        "condition": condition,
+        "actionResults": results,
+        "observation": observation,
+    }))
+}
+
+async fn resolve_tab(
+    server: &BrowserMcpServer,
+    session: &mut AuthenticatedBrowserSession,
     arguments: &Map<String, Value>,
 ) -> Result<Uuid, BrowserRuntimeError> {
     if let Some(tab_id) = optional_uuid(arguments, "tabId")? {
+        if !session.scope.assigned_tabs.contains(&tab_id)
+            && server
+                .sessions
+                .reclaim_thread_tab(session.session_id, tab_id)?
+        {
+            session.scope.assigned_tabs.insert(tab_id);
+        }
         return Ok(tab_id);
     }
     server
@@ -921,10 +1044,14 @@ fn optional_u64(
 }
 
 fn runtime_error_result(error: BrowserRuntimeError) -> CallToolResult {
-    CallToolResult::structured_error(json!({
+    let mut value = json!({
         "code": error.code,
         "message": error.message,
-    }))
+    });
+    if let Some(details) = error.details {
+        value["details"] = details;
+    }
+    CallToolResult::structured_error(value)
 }
 
 fn browser_call_tool_result(
@@ -948,6 +1075,12 @@ fn browser_call_tool_result(
             session.session_id,
             &session.scope.assigned_tabs,
         )?;
+        if bytes.is_empty() {
+            return Err(BrowserRuntimeError::new(
+                "browser.invalid-artifact",
+                "browser image artifact is empty",
+            ));
+        }
         content.push(Content::image(
             STANDARD.encode(bytes),
             artifact.mime_type.clone(),
@@ -1181,8 +1314,10 @@ fn integer_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser_runtime::FakeBrowserEngine;
+    use crate::browser_runtime::{BrowserEngineContext, FakeBrowserEngine};
+    use async_trait::async_trait;
     use maxx_core::contract::ChatProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scope() -> BrowserSessionScope {
         BrowserSessionScope::full_access(
@@ -1191,6 +1326,41 @@ mod tests {
             ChatProvider::Codex,
             Uuid::new_v4(),
         )
+    }
+
+    struct FirstSnapshotInterruptedEngine {
+        snapshot_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BrowserEngine for FirstSnapshotInterruptedEngine {
+        fn name(&self) -> &'static str {
+            "first-snapshot-interrupted"
+        }
+
+        async fn execute(
+            &self,
+            context: BrowserEngineContext,
+            operation: BrowserOperation,
+        ) -> Result<BrowserOperationResult, BrowserRuntimeError> {
+            context.control.ensure_current()?;
+            let snapshot = matches!(operation, BrowserOperation::Snapshot { .. });
+            if snapshot && self.snapshot_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(BrowserRuntimeError::new(
+                    "browser.human-takeover",
+                    "newly revealed tab changed control epoch",
+                ));
+            }
+            Ok(BrowserOperationResult {
+                tab_id: Some(context.tab_id),
+                control_epoch: context.control.expected_epoch(),
+                observation_id: snapshot.then(Uuid::new_v4),
+                value: snapshot
+                    .then(|| json!({"documentGeneration": 0, "visibleText": "ready"}))
+                    .unwrap_or(Value::Null),
+                artifacts: Vec::new(),
+            })
+        }
     }
 
     #[test]
@@ -1296,6 +1466,105 @@ mod tests {
         .await
         .expect_err("old observation must be rejected");
         assert_eq!(stale.code, "browser.stale-observation");
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn open_recovers_one_control_transition_before_its_initial_snapshot() {
+        let root = std::env::temp_dir().join(format!("maxx-gateway-test-{}", Uuid::new_v4()));
+        let sessions = Arc::new(BrowserSessionRegistry::default());
+        let artifacts = Arc::new(BrowserArtifactStore::new(root.clone()).expect("artifacts"));
+        let engine = Arc::new(FirstSnapshotInterruptedEngine {
+            snapshot_calls: AtomicUsize::new(0),
+        });
+        let broker = Arc::new(BrowserBroker::new(engine.clone(), artifacts.clone()));
+        let (ui_reveals, _) = broadcast::channel(4);
+        let server = BrowserMcpServer {
+            sessions: sessions.clone(),
+            broker,
+            artifacts,
+            ui_reveals,
+        };
+        let credential = sessions.issue(scope());
+        let mut session = sessions
+            .authenticate_any(&format!("Bearer {}", credential.bearer_token))
+            .expect("authenticate");
+
+        let opened = execute_core_tool(
+            &server,
+            &mut session,
+            "browser_open",
+            json!({"url": "https://example.com", "includeScreenshot": true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .expect("open should retry its read-only snapshot");
+
+        assert_eq!(engine.snapshot_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            opened.value["openControlTransitionRecovered"],
+            Value::Bool(true)
+        );
+        assert!(opened.observation_id.is_some());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_element_references_after_navigation_with_action_details() {
+        let root = std::env::temp_dir().join(format!("maxx-gateway-test-{}", Uuid::new_v4()));
+        let sessions = Arc::new(BrowserSessionRegistry::default());
+        let artifacts = Arc::new(BrowserArtifactStore::new(root.clone()).expect("artifacts"));
+        let engine = Arc::new(FakeBrowserEngine::default());
+        let broker = Arc::new(BrowserBroker::new(engine, artifacts.clone()));
+        let (ui_reveals, _) = broadcast::channel(4);
+        let server = BrowserMcpServer {
+            sessions: sessions.clone(),
+            broker,
+            artifacts,
+            ui_reveals,
+        };
+        let credential = sessions.issue(scope());
+        let mut session = sessions
+            .authenticate_any(&format!("Bearer {}", credential.bearer_token))
+            .expect("authenticate");
+        let opened = execute_core_tool(
+            &server,
+            &mut session,
+            "browser_open",
+            json!({"url": "https://example.com"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .expect("open");
+        let error = execute_core_tool(
+            &server,
+            &mut session,
+            "browser_act",
+            json!({
+                "tabId": opened.tab_id.unwrap(),
+                "observationId": opened.observation_id.unwrap(),
+                "documentGeneration": 0,
+                "controlEpoch": 0,
+                "actions": [
+                    {"type": "reload"},
+                    {"type": "click", "reference": "e1"}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .await
+        .expect_err("navigation boundary");
+        assert_eq!(error.code, "browser.navigation-boundary");
+        assert_eq!(
+            error.details.as_ref().unwrap()["failedActionIndex"],
+            json!(1)
+        );
         std::fs::remove_dir_all(root).expect("cleanup");
     }
 

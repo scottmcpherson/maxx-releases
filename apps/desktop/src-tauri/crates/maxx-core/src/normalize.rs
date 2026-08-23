@@ -405,6 +405,7 @@ fn normalize_codex(
                     },
                     Some(reference),
                 )]),
+                "reasoning" => Ok(Vec::new()),
                 other => Ok(unknown(object, "codex-app-server", Some(other))),
             }
         }
@@ -536,7 +537,23 @@ fn normalize_codex(
         )]),
         // Aggregate reasoning / goal lifecycle notifications duplicate the
         // canonical item deltas Maxx already renders.
-        "reasoning" | "thread/goal/cleared" => Ok(Vec::new()),
+        "reasoning"
+        | "thread/goal/cleared"
+        | "account/rateLimits/updated"
+        | "item/autoApprovalReview/started"
+        | "item/autoApprovalReview/completed" => Ok(Vec::new()),
+        "guardianWarning" => Ok(vec![payload_draft(
+            RuntimeEventKind::warning(),
+            None,
+            None,
+            RuntimeEventPayload {
+                title: Some("Codex guardian warning".into()),
+                detail: s(params, &["message", "summary", "detail"]),
+                raw_type: Some(method.to_string()),
+                ..Default::default()
+            },
+            Some(reference),
+        )]),
         "thread/status/changed" => {
             let empty = Object::new();
             let status = params
@@ -2508,6 +2525,8 @@ fn normalize_opencode(
             )])
         }
         "server.heartbeat"
+        | "file.edited"
+        | "file.watcher.updated"
         | "permission.replied"
         | "question.replied"
         | "question.rejected"

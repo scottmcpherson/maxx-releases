@@ -12,6 +12,9 @@ def send(value):
 
 EXPECTED_MODEL = os.environ.get("FAKE_OMP_EXPECT_MODEL", "sparky/qwen")
 EXPECTED_THINKING = os.environ.get("FAKE_OMP_EXPECT_THINKING", "off")
+EXPECTED_THINKINGS = os.environ.get(
+    "FAKE_OMP_EXPECT_THINKING_SEQUENCE", EXPECTED_THINKING
+).split(",")
 EXPECTED_AGENT_NAME = os.environ.get("FAKE_OMP_EXPECT_AGENT_NAME")
 EXPECTED_AGENT_INSTRUCTIONS = os.environ.get("FAKE_OMP_EXPECT_AGENT_INSTRUCTIONS")
 EXPECTED_AUTO_APPROVE = os.environ.get("FAKE_OMP_EXPECT_AUTO_APPROVE") == "1"
@@ -70,6 +73,7 @@ if EXPECTED_AGENT_INSTRUCTIONS and (
 
 model = "default/model"
 thinking = "low"
+prompt_index = 0
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -115,7 +119,11 @@ for line in sys.stdin:
         value = params.get("value")
         if config_id == "model" and value == EXPECTED_MODEL:
             model = value
-        elif config_id == "thinking" and value == EXPECTED_THINKING and model == EXPECTED_MODEL:
+        elif (
+            config_id == "thinking"
+            and value == EXPECTED_THINKINGS[min(prompt_index, len(EXPECTED_THINKINGS) - 1)]
+            and model == EXPECTED_MODEL
+        ):
             thinking = value
         else:
             send(
@@ -134,7 +142,8 @@ for line in sys.stdin:
             }
         )
     elif method == "session/prompt":
-        if model != EXPECTED_MODEL or thinking != EXPECTED_THINKING:
+        expected_thinking = EXPECTED_THINKINGS[min(prompt_index, len(EXPECTED_THINKINGS) - 1)]
+        if model != EXPECTED_MODEL or thinking != expected_thinking:
             send(
                 {
                     "jsonrpc": "2.0",
@@ -143,6 +152,7 @@ for line in sys.stdin:
                 }
             )
             continue
+        prompt_index += 1
         send(
             {
                 "jsonrpc": "2.0",

@@ -685,6 +685,7 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
                 required::<ChatProvider>(&params, "provider")?,
                 optional(&params, "profileId")?,
                 optional(&params, "workingDirectory")?,
+                optional(&params, "selectedModel")?,
             )
             .await,
         ),

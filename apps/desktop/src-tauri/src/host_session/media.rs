@@ -70,8 +70,13 @@ pub fn read_media_bytes(directory: &Path, id: Uuid) -> Result<(Vec<u8>, String, 
     let metadata = read_attachment_metadata(directory, id);
     Ok((
         bytes,
-        metadata.as_ref().map(|value| value.mime_type.clone()).unwrap_or(mime_type),
-        metadata.map(|value| value.display_name).unwrap_or_else(|| "Attachment".into()),
+        metadata
+            .as_ref()
+            .map(|value| value.mime_type.clone())
+            .unwrap_or(mime_type),
+        metadata
+            .map(|value| value.display_name)
+            .unwrap_or_else(|| "Attachment".into()),
     ))
 }
 
@@ -221,7 +226,9 @@ mod tests {
         let stored = store_media_bytes(&directory, b"draft", "text/plain", "draft.txt").unwrap();
         remove_media_bytes(&directory, stored.id).unwrap();
         assert!(read_media_bytes(&directory, stored.id).is_err());
-        assert!(!directory.join(format!("{}.metadata.json", stored.id)).exists());
+        assert!(!directory
+            .join(format!("{}.metadata.json", stored.id))
+            .exists());
         fs::remove_dir_all(&directory).unwrap();
     }
 }

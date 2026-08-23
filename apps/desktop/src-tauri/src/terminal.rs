@@ -312,7 +312,9 @@ impl TerminalBroker {
             .ok_or("Finish the first GUI turn before terminal mode can resume this session.")?;
         let support = Self::support(thread.provider);
         if !support.supported {
-            return Err(support.reason.unwrap_or_else(|| "Terminal mode is unavailable for this provider.".into()));
+            return Err(support
+                .reason
+                .unwrap_or_else(|| "Terminal mode is unavailable for this provider.".into()));
         }
         let mut scope = BrowserSessionScope::full_access(
             project_id,

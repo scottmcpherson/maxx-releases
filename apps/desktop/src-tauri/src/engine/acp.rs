@@ -244,6 +244,7 @@ struct SessionState {
     supports_http_mcp: bool,
     current_model: Option<String>,
     current_effort: Option<String>,
+    default_effort: Option<String>,
     hermes_delegations: HashMap<String, HermesDelegationLaunch>,
 }
 
@@ -1069,6 +1070,7 @@ async fn retire_session(session: &Arc<AcpSession>) {
         state.session_id = None;
         state.current_model = None;
         state.current_effort = None;
+        state.default_effort = None;
         state.hermes_delegations.clear();
         state.normalizer = NormalizerState::default();
         state.supports_load_session = false;
@@ -1230,7 +1232,8 @@ async fn begin(
             state.session_id = Some(id.clone());
             state.normalizer.session_id = Some(id.clone());
             state.current_model = current_model;
-            state.current_effort = current_effort;
+            state.current_effort = current_effort.clone();
+            state.default_effort = current_effort;
         }
         yield_draft(&sink, ProviderEventDraft::SessionUpdated(id.clone())).await;
         yield_draft(
@@ -1319,11 +1322,17 @@ async fn begin(
                 .map_err(|error| format!("OMP could not switch to {model}: {error}"))?;
                 let mut state = session.state.lock().await;
                 state.current_model = acp_config_current(&response, "model").or(Some(model));
-                state.current_effort = acp_config_current(&response, "thinking");
+                let default_effort = acp_config_current(&response, "thinking");
+                state.current_effort = default_effort.clone();
+                state.default_effort = default_effort;
             }
         }
-        if let Some(effort) = request.selected_effort() {
-            let current_effort = session.state.lock().await.current_effort.clone();
+        let selected_effort = request.selected_effort();
+        let (current_effort, default_effort) = {
+            let state = session.state.lock().await;
+            (state.current_effort.clone(), state.default_effort.clone())
+        };
+        if let Some(effort) = selected_effort.clone().or(default_effort) {
             if current_effort.as_deref() != Some(effort.as_str()) {
                 let response = rpc_request(
                     session,
@@ -1331,7 +1340,13 @@ async fn begin(
                     json!({"sessionId": session_id, "configId": "thinking", "value": effort}),
                 )
                 .await
-                .map_err(|error| format!("OMP could not set thinking to {effort}: {error}"))?;
+                .map_err(|error| {
+                    if selected_effort.is_some() {
+                        format!("OMP could not set thinking to {effort}: {error}")
+                    } else {
+                        format!("OMP could not restore default thinking {effort}: {error}")
+                    }
+                })?;
                 session.state.lock().await.current_effort =
                     acp_config_current(&response, "thinking").or(Some(effort));
             }
@@ -2133,6 +2148,7 @@ fn spawn_reader(session: Arc<AcpSession>, process: Arc<JsonLineProcess>) {
                     state.session_id = None;
                     state.current_model = None;
                     state.current_effort = None;
+                    state.default_effort = None;
                     state.hermes_delegations.clear();
                     state.normalizer = NormalizerState::default();
                     state.supports_load_session = false;
@@ -2441,6 +2457,7 @@ async fn reset_timed_out_session(session: &Arc<AcpSession>, request_id: &str, me
         state.interactions.clear();
         state.current_model = None;
         state.current_effort = None;
+        state.default_effort = None;
         state.hermes_delegations.clear();
         state.normalizer = NormalizerState::default();
         state.supports_load_session = false;

@@ -143,7 +143,7 @@ function BrowserArtifactImage({ artifact, threadID }: { artifact: RuntimeArtifac
   if (!source) return <Skeleton className="h-45 w-full rounded-xl" aria-label="Loading browser screenshot" />;
   return (
     <figure className="flex w-full flex-col items-start gap-1.5">
-      <img className="block max-h-[28.75rem] max-w-full rounded-xl border border-border bg-muted object-contain" src={source} alt={artifact.title ?? "Browser screenshot"} />
+      <img className="block max-h-[28.75rem] max-w-full rounded-xl border border-border bg-muted object-contain" src={source} alt={artifact.title ?? "Browser screenshot"} onError={() => setError(true)} />
       {artifact.title ? <figcaption className="text-xs text-muted-foreground">{artifact.title}</figcaption> : null}
     </figure>
   );

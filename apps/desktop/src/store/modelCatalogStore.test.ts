@@ -134,6 +134,55 @@ describe("shared provider catalog cache", () => {
     });
   });
 
+  it("merges targeted OMP effort discovery without forgetting prior models", async () => {
+    const profiles = [profile("omp")];
+    const contextKey = providerCatalogContextKey(profiles, "/tmp/project");
+    vi.spyOn(ipc, "listProviderModels")
+      .mockResolvedValueOnce({
+        source: "live",
+        models: [
+          { model: "sparky/deepseek", displayName: "DeepSeek", effortLevels: ["off", "max"] },
+          { model: "openrouter/qwen/qwen3.8-27b", displayName: "Qwen3.8 27B" },
+        ],
+      })
+      .mockResolvedValueOnce({
+        source: "live",
+        models: [
+          { model: "sparky/deepseek", displayName: "DeepSeek" },
+          {
+            model: "openrouter/qwen/qwen3.8-27b",
+            displayName: "Qwen3.8 27B",
+            effortLevels: ["off", "auto", "low", "medium", "xhigh"],
+          },
+        ],
+      });
+
+    await useModelCatalogStore.getState().ensureModels({
+      contextKey,
+      provider: "omp",
+      profiles,
+      workingDirectory: "/tmp/project",
+    });
+    await useModelCatalogStore.getState().ensureModels({
+      contextKey,
+      provider: "omp",
+      profiles,
+      workingDirectory: "/tmp/project",
+      selectedModel: "openrouter/qwen/qwen3.8-27b",
+      force: true,
+    });
+
+    expect(useModelCatalogStore.getState().contexts[contextKey]?.entries.omp?.models)
+      .toEqual([
+        { model: "sparky/deepseek", displayName: "DeepSeek", effortLevels: ["off", "max"] },
+        {
+          model: "openrouter/qwen/qwen3.8-27b",
+          displayName: "Qwen3.8 27B",
+          effortLevels: ["off", "auto", "low", "medium", "xhigh"],
+        },
+      ]);
+  });
+
   it("never persists fabricated fallback data after discovery failure", async () => {
     const profiles = [profile("grok")];
     const contextKey = providerCatalogContextKey(profiles, "/tmp/project");

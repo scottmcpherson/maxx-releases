@@ -7,8 +7,8 @@ import {
 } from "../contract/types";
 import { ipc } from "../ipc";
 
-const CACHE_STORAGE_KEY = "maxx.provider-catalog-cache.v1";
-const CACHE_VERSION = 1;
+const CACHE_STORAGE_KEY = "maxx.provider-catalog-cache.v2";
+const CACHE_VERSION = 2;
 const CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 const MAX_CACHED_CONTEXTS = 8;
 
@@ -33,6 +33,7 @@ interface EnsureCatalogOptions {
   profiles: ProviderProfile[];
   workingDirectory?: string | null;
   hostId?: string | null;
+  selectedModel?: string;
   force?: boolean;
 }
 
@@ -236,6 +237,22 @@ function normalizedCatalog(response: ProviderModelCatalog): ProviderModelCatalog
   return { ...response, models };
 }
 
+function mergeDiscoveredModelCapabilities(
+  existing: ProviderModelOption[],
+  discovered: ProviderModelOption[],
+  selectedModel?: string,
+): ProviderModelOption[] {
+  if (!selectedModel) return discovered;
+  const existingByModel = new Map(existing.map((model) => [model.model, model]));
+  return discovered.map((model) => {
+    if (model.effortLevels?.length) return model;
+    const previous = existingByModel.get(model.model);
+    return previous?.effortLevels?.length
+      ? { ...model, effortLevels: previous.effortLevels }
+      : model;
+  });
+}
+
 export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
   contexts: {},
 
@@ -255,6 +272,7 @@ export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
     profiles,
     workingDirectory,
     hostId,
+    selectedModel,
     force = false,
   }) => {
     get().hydrateContext(contextKey);
@@ -263,7 +281,7 @@ export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
       && ["cached", "live", "unavailable"].includes(currentEntry.status)) {
       return;
     }
-    const requestKey = `${contextKey}:${provider}`;
+    const requestKey = `${contextKey}:${provider}:${selectedModel ?? "catalog"}`;
     const existingRequest = inFlightRequests.get(requestKey);
     if (existingRequest) return existingRequest;
 
@@ -296,11 +314,17 @@ export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
           profile?.id,
           workingDirectory ?? undefined,
           hostId,
+          selectedModel,
         ));
         if (response.source !== "live" || !response.models.length) {
           throw new Error(response.error || "Provider model discovery returned no models.");
         }
         const fetchedAt = Date.now();
+        const models = mergeDiscoveredModelCapabilities(
+          get().contexts[contextKey]?.entries[provider]?.models ?? [],
+          response.models,
+          selectedModel,
+        );
         set((state) => ({
           contexts: {
             ...state.contexts,
@@ -308,7 +332,7 @@ export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
               entries: {
                 ...(state.contexts[contextKey]?.entries ?? {}),
                 [provider]: {
-                  models: response.models,
+                  models,
                   status: "live",
                   fetchedAt,
                 },
@@ -316,7 +340,7 @@ export const useModelCatalogStore = create<ModelCatalogState>((set, get) => ({
             },
           },
         }));
-        persistLiveCatalog(contextKey, provider, response.models, fetchedAt);
+        persistLiveCatalog(contextKey, provider, models, fetchedAt);
       } catch (error) {
         set((state) => {
           const context = state.contexts[contextKey] ?? { entries: {} };

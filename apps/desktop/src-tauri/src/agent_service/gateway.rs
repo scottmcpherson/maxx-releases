@@ -227,7 +227,7 @@ async fn execute(
                         .ok_or("timeoutMs must be a non-negative integer.")
                 })
                 .transpose()?
-                .unwrap_or(30_000);
+                .unwrap_or(300_000);
             ensure_empty(operation, &arguments)?;
             value(service.wait_for_agents(&scope, ids, timeout_ms).await?)
         }
@@ -299,7 +299,7 @@ fn tools() -> Vec<Tool> {
         .annotate(ToolAnnotations::new().read_only(true).open_world(false)),
         Tool::new(
             "wait_for_agents",
-            "Wait up to 30 seconds for one or more owned Agent delegations. A timeout returns their current running state rather than failing; call this tool again until every Agent is terminal.",
+            "Wait up to 10 minutes for one or more owned Agent delegations. The default is 5 minutes. A timeout returns their current running state rather than failing; call this tool again until every Agent is terminal.",
             object_schema(
                 json!({
                     "delegationIDs": {
@@ -309,7 +309,7 @@ fn tools() -> Vec<Tool> {
                         "maxItems": MAX_WAIT_IDS,
                         "uniqueItems": true
                     },
-                    "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 30000}
+                    "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 600000}
                 }),
                 &["delegationIDs"],
             ),
@@ -386,7 +386,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             wait.input_schema["properties"]["timeoutMs"]["maximum"],
-            30000
+            600000
         );
         assert_eq!(
             wait.input_schema["properties"]["delegationIDs"]["maxItems"],

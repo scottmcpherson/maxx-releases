@@ -19,8 +19,8 @@ describe("browserArtifactDataURL", () => {
       id: "artifact",
       mimeType: "image/png",
       title: "Browser screenshot",
-      dataBase64: "cG5n",
-    })).toBe("data:image/png;base64,cG5n");
+      dataBase64: "iVBORw0KGgo=",
+    })).toBe("data:image/png;base64,iVBORw0KGgo=");
   });
 
   it("rejects non-image artifact content", () => {
@@ -29,6 +29,19 @@ describe("browserArtifactDataURL", () => {
       mimeType: "text/html",
       dataBase64: "PGh0bWw+",
     })).toThrow("not an image");
+  });
+
+  it("rejects empty and malformed PNG artifacts", () => {
+    expect(() => browserArtifactDataURL({
+      id: "empty",
+      mimeType: "image/png",
+      dataBase64: "",
+    })).toThrow("empty");
+    expect(() => browserArtifactDataURL({
+      id: "malformed",
+      mimeType: "image/png",
+      dataBase64: "cG5n",
+    })).toThrow("valid PNG");
   });
 });
 

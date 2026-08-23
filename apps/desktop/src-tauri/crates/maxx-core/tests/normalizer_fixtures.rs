@@ -176,6 +176,37 @@ fn completed_count(drafts: &[ProviderEventDraft]) -> usize {
 }
 
 #[test]
+fn codex_operational_noise_does_not_render_unknown_warnings() {
+    let mut state = NormalizerState::default();
+    let lines = [
+        br#"{"method":"account/rateLimits/updated","params":{}}"#.as_slice(),
+        br#"{"method":"item/autoApprovalReview/started","params":{}}"#.as_slice(),
+        br#"{"method":"item/completed","params":{"item":{"id":"reasoning-1","type":"reasoning"}}}"#.as_slice(),
+    ];
+    let drafts = lines
+        .into_iter()
+        .flat_map(|line| normalize(line, ChatProvider::Codex, &mut state).expect("normalize"))
+        .collect::<Vec<_>>();
+    assert!(unknown_raw_types(&drafts).is_empty());
+    assert!(drafts.is_empty());
+}
+
+#[test]
+fn opencode_file_notifications_do_not_render_unknown_warnings() {
+    let mut state = NormalizerState::default();
+    let lines = [
+        br#"{"type":"file.edited","properties":{"path":"test.html"}}"#.as_slice(),
+        br#"{"type":"file.watcher.updated","properties":{"path":"test.html"}}"#.as_slice(),
+    ];
+    let drafts = lines
+        .into_iter()
+        .flat_map(|line| normalize(line, ChatProvider::Opencode, &mut state).expect("normalize"))
+        .collect::<Vec<_>>();
+    assert!(unknown_raw_types(&drafts).is_empty());
+    assert!(drafts.is_empty());
+}
+
+#[test]
 fn live_codex_usage_warning_and_terminal_regression() {
     let mut state = NormalizerState::default();
     let drafts = run_fixture(

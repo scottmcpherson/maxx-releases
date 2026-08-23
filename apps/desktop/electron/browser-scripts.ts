@@ -66,10 +66,9 @@ export const SNAPSHOT_SCRIPT = String.raw`(() => {
     visibleText: text.join("\n").slice(0, 12000), elements };
 })()`;
 
-export function referenceScript(action: "click" | "fill", reference: string, value = ""): string {
+export function fillScript(reference: string, value: string): string {
   const ref = JSON.stringify(reference);
   const serializedValue = JSON.stringify(value);
-  if (action === "click") return `(() => { const el = globalThis.__maxxBrowser?.refToElement.get(${ref}); if (!el?.isConnected) return {ok:false,error:"stale"}; el.scrollIntoView({block:"center",inline:"center"}); el.click(); return {ok:true}; })()`;
   return `(() => { const el = globalThis.__maxxBrowser?.refToElement.get(${ref}); if (!el?.isConnected) return {ok:false,error:"stale"}; el.focus(); const view = el.ownerDocument.defaultView; if (el.isContentEditable) el.textContent=${serializedValue}; else { const proto = el instanceof view.HTMLSelectElement ? view.HTMLSelectElement.prototype : el instanceof view.HTMLTextAreaElement ? view.HTMLTextAreaElement.prototype : view.HTMLInputElement.prototype; const setter=Object.getOwnPropertyDescriptor(proto,"value")?.set; if(setter) setter.call(el,${serializedValue}); else el.value=${serializedValue}; } const Input=view.InputEvent||InputEvent; el.dispatchEvent(new Input("input",{bubbles:true,inputType:"insertText",data:${serializedValue}})); el.dispatchEvent(new view.Event("change",{bubbles:true})); return {ok:true,value:"value" in el?el.value:el.textContent}; })()`;
 }
 

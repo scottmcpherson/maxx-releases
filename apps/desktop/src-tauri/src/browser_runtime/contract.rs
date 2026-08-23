@@ -456,6 +456,8 @@ pub struct BrowserOperationResult {
 pub struct BrowserRuntimeError {
     pub code: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub details: Option<Value>,
 }
 
 impl BrowserRuntimeError {
@@ -463,7 +465,13 @@ impl BrowserRuntimeError {
         Self {
             code: code.into(),
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 
     pub fn unsupported(operation: &BrowserOperation) -> Self {

@@ -9,6 +9,27 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+fn validate_artifact_bytes(bytes: &[u8], mime_type: &str) -> Result<(), BrowserRuntimeError> {
+    if bytes.is_empty() {
+        return Err(BrowserRuntimeError::new(
+            "host.invalid-artifact",
+            "desktop host returned an empty browser artifact",
+        ));
+    }
+    let valid = match mime_type {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        _ => true,
+    };
+    if !valid {
+        return Err(BrowserRuntimeError::new(
+            "host.invalid-artifact",
+            format!("desktop host returned invalid {mime_type} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 pub struct ElectronBrowserEngine {
     host: Arc<dyn HostBridge>,
 }
@@ -76,6 +97,7 @@ impl BrowserEngine for ElectronBrowserEngine {
                 .get("mimeType")
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream");
+            validate_artifact_bytes(&bytes, mime_type)?;
             let extension = match mime_type {
                 "image/png" => "png",
                 "image/jpeg" => "jpg",
@@ -115,5 +137,21 @@ impl BrowserEngine for ElectronBrowserEngine {
             .host
             .request("browser.interrupt", json!({"tabId": tab_id}))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_artifact_bytes;
+
+    #[test]
+    fn image_artifacts_must_be_nonempty_and_have_the_expected_signature() {
+        assert!(validate_artifact_bytes(&[], "image/png").is_err());
+        assert!(validate_artifact_bytes(b"not-png", "image/png").is_err());
+        assert!(validate_artifact_bytes(
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            "image/png"
+        )
+        .is_ok());
     }
 }

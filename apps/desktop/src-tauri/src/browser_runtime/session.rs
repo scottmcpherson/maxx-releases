@@ -227,6 +227,55 @@ impl BrowserSessionRegistry {
         }
     }
 
+    pub fn reclaim_thread_tab(
+        &self,
+        session_id: Uuid,
+        tab_id: BrowserTabId,
+    ) -> Result<bool, BrowserRuntimeError> {
+        let thread_id = {
+            let records = self
+                .records
+                .lock()
+                .expect("browser session registry mutex poisoned");
+            let record = records
+                .values()
+                .find(|record| record.session_id == session_id)
+                .ok_or_else(|| {
+                    BrowserRuntimeError::new(
+                        "browser.unauthorized",
+                        "browser session is no longer active",
+                    )
+                })?;
+            if record.scope.assigned_tabs.contains(&tab_id) {
+                return Ok(true);
+            }
+            record.scope.thread_id
+        };
+        let owned = self
+            .thread_tabs
+            .lock()
+            .expect("browser thread tab mutex poisoned")
+            .get(&thread_id)
+            .is_some_and(|tabs| tabs.contains(&tab_id));
+        if owned {
+            let mut records = self
+                .records
+                .lock()
+                .expect("browser session registry mutex poisoned");
+            let record = records
+                .values_mut()
+                .find(|record| record.session_id == session_id)
+                .ok_or_else(|| {
+                    BrowserRuntimeError::new(
+                        "browser.unauthorized",
+                        "browser session is no longer active",
+                    )
+                })?;
+            record.scope.assigned_tabs.insert(tab_id);
+        }
+        Ok(owned)
+    }
+
     pub fn remove_tab(&self, tab_id: BrowserTabId) {
         for tabs in self
             .thread_tabs
@@ -380,6 +429,29 @@ mod tests {
                 .code,
             "browser.unauthorized"
         );
+    }
+
+    #[test]
+    fn a_new_provider_session_can_reclaim_a_tab_owned_by_its_thread() {
+        let registry = BrowserSessionRegistry::default();
+        let shared_scope = scope();
+        let thread_id = shared_scope.thread_id;
+        let first = registry.issue(shared_scope);
+        let tab_id = Uuid::new_v4();
+        registry
+            .assign_tab(first.session_id, tab_id)
+            .expect("assign tab");
+
+        let mut continuation_scope = scope();
+        continuation_scope.thread_id = thread_id;
+        let continuation = registry.issue(continuation_scope);
+        assert!(registry
+            .reclaim_thread_tab(continuation.session_id, tab_id)
+            .expect("reclaim thread tab"));
+        let authenticated = registry
+            .authenticate_any(&format!("Bearer {}", continuation.bearer_token))
+            .expect("continued session");
+        assert!(authenticated.scope.assigned_tabs.contains(&tab_id));
     }
 
     #[test]

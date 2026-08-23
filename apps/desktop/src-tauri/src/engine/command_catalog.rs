@@ -1146,7 +1146,6 @@ mod tests {
                 assert!(skills > 0, "Codex should advertise skills/list entries");
             }
         }
-
     }
 
     #[tokio::test]

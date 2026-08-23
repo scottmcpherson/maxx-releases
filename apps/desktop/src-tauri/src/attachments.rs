@@ -45,12 +45,9 @@ fn import_attachment(directory: &Path, source_path: &str) -> Result<ChatAttachme
     let destination = directory.join(format!("{id}.{extension}"));
     std::fs::copy(&source, &destination)
         .map_err(|error| format!("Could not copy {display_name}: {error}"))?;
-    if let Err(error) = crate::host_session::write_attachment_metadata(
-        directory,
-        id,
-        mime_type,
-        &display_name,
-    ) {
+    if let Err(error) =
+        crate::host_session::write_attachment_metadata(directory, id, mime_type, &display_name)
+    {
         let _ = std::fs::remove_file(&destination);
         return Err(error);
     }
@@ -99,7 +96,10 @@ pub fn mime_for_extension(extension: &str) -> Option<&'static str> {
 }
 
 pub fn is_provider_image(mime_type: &str) -> bool {
-    matches!(mime_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+    matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
 }
 
 pub fn unsupported_type_error() -> String {
@@ -178,11 +178,14 @@ mod tests {
     #[test]
     fn recognizes_requested_attachment_families() {
         for extension in [
-            "pdf", "docx", "xlsx", "txt", "md", "markdown", "csv", "json", "zip",
-            "svg", "heic", "avif", "aac", "flac", "m4a", "mp3", "ogg", "opus", "wav",
-            "avi", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "webm",
+            "pdf", "docx", "xlsx", "txt", "md", "markdown", "csv", "json", "zip", "svg", "heic",
+            "avif", "aac", "flac", "m4a", "mp3", "ogg", "opus", "wav", "avi", "m4v", "mkv", "mov",
+            "mp4", "mpeg", "mpg", "webm",
         ] {
-            assert!(mime_for_extension(extension).is_some(), "missing {extension}");
+            assert!(
+                mime_for_extension(extension).is_some(),
+                "missing {extension}"
+            );
         }
         assert!(mime_for_extension("exe").is_none());
     }
@@ -196,8 +199,18 @@ mod tests {
         std::fs::write(&png_path, b"png").unwrap();
         std::fs::write(&svg_path, b"svg").unwrap();
         let attachments = vec![
-            ChatAttachment { id: Uuid::new_v4(), path: png_path.to_string_lossy().into_owned(), mime_type: "image/png".into(), display_name: "one.png".into() },
-            ChatAttachment { id: Uuid::new_v4(), path: svg_path.to_string_lossy().into_owned(), mime_type: "image/svg+xml".into(), display_name: "two.svg".into() },
+            ChatAttachment {
+                id: Uuid::new_v4(),
+                path: png_path.to_string_lossy().into_owned(),
+                mime_type: "image/png".into(),
+                display_name: "one.png".into(),
+            },
+            ChatAttachment {
+                id: Uuid::new_v4(),
+                path: svg_path.to_string_lossy().into_owned(),
+                mime_type: "image/svg+xml".into(),
+                display_name: "two.svg".into(),
+            },
         ];
         let encoded = encode_images(&attachments).unwrap();
         assert_eq!(encoded.len(), 1);

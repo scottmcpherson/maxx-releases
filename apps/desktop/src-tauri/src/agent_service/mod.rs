@@ -26,7 +26,7 @@ use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const MAX_WAIT: Duration = Duration::from_secs(30);
+const MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 const MAX_WAIT_IDS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

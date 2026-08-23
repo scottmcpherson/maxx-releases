@@ -50,6 +50,12 @@ impl BrowserArtifactStore {
         extension: &str,
         title: Option<String>,
     ) -> Result<BrowserArtifactRef, BrowserRuntimeError> {
+        if bytes.is_empty() {
+            return Err(BrowserRuntimeError::new(
+                "browser.invalid-artifact",
+                "browser artifacts must contain at least one byte",
+            ));
+        }
         let id = Uuid::new_v4();
         let safe_extension = sanitize_extension(extension)?;
         let filename = format!("{id}.{safe_extension}");

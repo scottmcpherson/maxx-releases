@@ -480,6 +480,9 @@ fn opencode_prompt_body(request: &TurnRequest) -> Result<Value, String> {
             body["model"] = json!({"providerID": provider_id, "modelID": model_id});
         }
     }
+    if let Some(variant) = request.selected_effort() {
+        body["variant"] = Value::String(variant);
+    }
     Ok(body)
 }
 
@@ -1139,6 +1142,21 @@ mod browser_mcp_tests {
             json!([{"type": "text", "text": "user prompt"}])
         );
     }
+
+    #[test]
+    fn selected_effort_is_sent_as_the_opencode_variant() {
+        let mut request = crate::engine::test_request(ChatProvider::Opencode);
+        request.model = "openrouter/qwen/qwen3.8-27b".into();
+        request.effort = Some("xhigh".into());
+
+        let body = opencode_prompt_body(&request).unwrap();
+        assert_eq!(
+            body["model"],
+            json!({"providerID": "openrouter", "modelID": "qwen/qwen3.8-27b"})
+        );
+        assert_eq!(body["variant"], "xhigh");
+    }
+
     #[test]
     fn child_session_creation_routes_to_parent_as_agent_activity() {
         let value = json!({

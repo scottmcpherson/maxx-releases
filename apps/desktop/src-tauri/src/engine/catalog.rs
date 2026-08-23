@@ -64,7 +64,18 @@ pub async fn resolve_models_for_profile(
     profile: &ProviderProfile,
     working_directory: Option<&str>,
 ) -> ProviderModelCatalog {
-    match discover_models(profile, working_directory).await {
+    resolve_models_for_profile_and_model(profile, working_directory, None).await
+}
+
+/// Resolve a provider catalog while asking dynamic providers to report the
+/// capabilities of one selected model. Providers with static catalogs ignore
+/// the hint.
+pub async fn resolve_models_for_profile_and_model(
+    profile: &ProviderProfile,
+    working_directory: Option<&str>,
+    selected_model: Option<&str>,
+) -> ProviderModelCatalog {
+    match discover_models(profile, working_directory, selected_model).await {
         Ok(models) if !models.is_empty() => ProviderModelCatalog {
             models,
             source: ProviderModelCatalogSource::Live,
@@ -116,6 +127,7 @@ fn safe_discovery_error(error: &str) -> String {
 async fn discover_models(
     profile: &ProviderProfile,
     working_directory: Option<&str>,
+    selected_model: Option<&str>,
 ) -> Result<Vec<ProviderModelOption>, String> {
     let configuration = super::launch::launch_configuration(profile)?;
     let executable = configuration.executable;
@@ -134,7 +146,9 @@ async fn discover_models(
         ChatProvider::Pi => discover_pi(&executable, &env, working_directory).await,
         ChatProvider::Codex => discover_codex(&executable, &env).await,
         ChatProvider::Hermes => discover_hermes(&executable, &env, working_directory).await,
-        ChatProvider::Omp => discover_omp(&executable, &env, working_directory).await,
+        ChatProvider::Omp => {
+            discover_omp(&executable, &env, working_directory, selected_model).await
+        }
     }
 }
 
@@ -327,7 +341,7 @@ async fn discover_opencode(
 ) -> Result<Vec<ProviderModelOption>, String> {
     let mut command = Command::new(executable);
     command
-        .arg("models")
+        .args(["models", "--verbose"])
         .envs(env)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -348,7 +362,8 @@ async fn discover_opencode(
 pub fn parse_opencode_models(stdout: &str) -> Result<Vec<ProviderModelOption>, String> {
     let mut seen = std::collections::HashSet::new();
     let mut models = Vec::new();
-    for raw in stdout.lines() {
+    let mut lines = stdout.lines().peekable();
+    while let Some(raw) = lines.next() {
         let line = raw.trim();
         if line.is_empty() || line.ends_with(':') || line.contains(' ') || !line.contains('/') {
             continue;
@@ -356,13 +371,60 @@ pub fn parse_opencode_models(stdout: &str) -> Result<Vec<ProviderModelOption>, S
         if !seen.insert(line.to_ascii_lowercase()) {
             continue;
         }
+        let metadata = if lines
+            .peek()
+            .is_some_and(|next| next.trim_start().starts_with('{'))
+        {
+            let mut json = String::new();
+            loop {
+                let Some(next) = lines.next() else { break None };
+                json.push_str(next);
+                json.push('\n');
+                match serde_json::from_str::<serde_json::Value>(&json) {
+                    Ok(value) => break Some(value),
+                    Err(error) if error.is_eof() => continue,
+                    Err(_) => break None,
+                }
+            }
+        } else {
+            None
+        };
+        let display_name = metadata
+            .as_ref()
+            .and_then(|value| value.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(line)
+            .to_string();
+        let mut effort_levels = metadata
+            .as_ref()
+            .and_then(|value| value.get("variants"))
+            .and_then(serde_json::Value::as_object)
+            .map(|variants| {
+                variants
+                    .keys()
+                    .filter(|variant| !variant.eq_ignore_ascii_case("default"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        effort_levels.sort_by_key(|level| match level.as_str() {
+            "off" => 0,
+            "none" => 1,
+            "minimal" => 2,
+            "low" => 3,
+            "medium" => 4,
+            "high" => 5,
+            "xhigh" => 6,
+            "max" => 7,
+            _ => 8,
+        });
         let is_default = models.is_empty();
         models.push(ProviderModelOption {
             model: line.to_string(),
-            display_name: line.to_string(),
+            display_name,
             description: None,
             is_default,
-            effort_levels: Vec::new(),
+            effort_levels,
         });
     }
     if models.is_empty() {
@@ -855,6 +917,26 @@ async fn discover_acp_session_config(
     provider_name: &str,
     arguments: &[&str],
 ) -> Result<serde_json::Value, String> {
+    discover_acp_session_config_with_selection(
+        executable,
+        env,
+        working_directory,
+        provider_name,
+        arguments,
+        None,
+    )
+    .await
+    .map(|(initial, _)| initial)
+}
+
+async fn discover_acp_session_config_with_selection(
+    executable: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    working_directory: Option<&str>,
+    provider_name: &str,
+    arguments: &[&str],
+    selection: Option<(&str, &str)>,
+) -> Result<(serde_json::Value, Option<serde_json::Value>), String> {
     let mut command = Command::new(executable);
     command
         .args(arguments)
@@ -954,14 +1036,49 @@ async fn discover_acp_session_config(
     .await
     .map_err(|_| format!("{provider_name} session/new timed out"))??;
 
+    let initial = response
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("{provider_name} session/new missing result"))?;
+    let selected = if let Some((config_id, value)) = selection {
+        let session_id = initial
+            .get("sessionId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("{provider_name} session/new missing sessionId"))?;
+        write_json(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": config_id,
+                    "value": value
+                }
+            }),
+        )
+        .await?;
+        let response = timeout(
+            Duration::from_secs(20),
+            read_response_with_id(&mut reader, 3, provider_name),
+        )
+        .await
+        .map_err(|_| format!("{provider_name} config selection timed out"))??;
+        Some(
+            response
+                .get("result")
+                .cloned()
+                .ok_or_else(|| format!("{provider_name} config selection missing result"))?,
+        )
+    } else {
+        None
+    };
+
     drop(stdin);
     let _ = child.kill().await;
     let _ = child.wait().await;
-
-    response
-        .get("result")
-        .cloned()
-        .ok_or_else(|| format!("{provider_name} session/new missing result"))
+    Ok((initial, selected))
 }
 
 /// Hermes has no model-list subcommand, but its ACP session result exposes a
@@ -1073,26 +1190,40 @@ pub fn parse_openclaw_gateway_models(stdout: &str) -> Result<Vec<ProviderModelOp
     Ok(models)
 }
 
-/// OMP reports both its selectable models and the active model's thinking
-/// levels through standard ACP config options.
+/// OMP reports its selectable models and the selected model's thinking levels
+/// through standard ACP config options. Its catalog can contain hundreds of
+/// models, so capability discovery probes only the model the user selected.
 async fn discover_omp(
     executable: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
     working_directory: Option<&str>,
+    selected_model: Option<&str>,
 ) -> Result<Vec<ProviderModelOption>, String> {
-    let result = discover_acp_session_config(
+    let selection = selected_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(|model| ("model", model));
+    let (result, selected) = discover_acp_session_config_with_selection(
         executable,
         env,
         working_directory,
         "OMP",
         &["--no-session", "acp"],
+        selection,
     )
     .await?;
-    parse_omp_session_models(&result)
+    parse_omp_session_models_with_selection(&result, selected.as_ref())
 }
 
 pub fn parse_omp_session_models(
     result: &serde_json::Value,
+) -> Result<Vec<ProviderModelOption>, String> {
+    parse_omp_session_models_with_selection(result, None)
+}
+
+fn parse_omp_session_models_with_selection(
+    result: &serde_json::Value,
+    selected: Option<&serde_json::Value>,
 ) -> Result<Vec<ProviderModelOption>, String> {
     let config_options = result
         .get("configOptions")
@@ -1105,7 +1236,17 @@ pub fn parse_omp_session_models(
     let current_model = model_config
         .get("currentValue")
         .and_then(serde_json::Value::as_str);
-    let active_efforts = config_options
+    let effort_result = selected.unwrap_or(result);
+    let effort_config_options = effort_result
+        .get("configOptions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("OMP config selection reported no configOptions")?;
+    let effort_model = effort_config_options
+        .iter()
+        .find(|config| config.get("id").and_then(serde_json::Value::as_str) == Some("model"))
+        .and_then(|config| config.get("currentValue"))
+        .and_then(serde_json::Value::as_str);
+    let active_efforts = effort_config_options
         .iter()
         .find(|config| config.get("id").and_then(serde_json::Value::as_str) == Some("thinking"))
         .and_then(|config| config.get("options"))
@@ -1137,7 +1278,7 @@ pub fn parse_omp_session_models(
                     .get("description")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
-                effort_levels: (current_model == Some(model.as_str()))
+                effort_levels: (effort_model == Some(model.as_str()))
                     .then(|| active_efforts.clone())
                     .unwrap_or_default(),
                 model,
@@ -1430,6 +1571,57 @@ mod tests {
         assert!(models[1].effort_levels.is_empty());
     }
 
+    #[test]
+    fn parses_omp_thinking_levels_for_a_selected_non_default_model() {
+        let initial = serde_json::json!({
+            "sessionId": "omp-session",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "sparky/deepseek",
+                    "options": [
+                        {"value": "sparky/deepseek", "name": "DeepSeek"},
+                        {"value": "openrouter/qwen/qwen3.8-27b", "name": "Qwen3.8 27B"}
+                    ]
+                },
+                {
+                    "id": "thinking",
+                    "currentValue": "max",
+                    "options": [{"value": "off"}, {"value": "max"}]
+                }
+            ]
+        });
+        let selected = serde_json::json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "openrouter/qwen/qwen3.8-27b",
+                    "options": []
+                },
+                {
+                    "id": "thinking",
+                    "currentValue": "xhigh",
+                    "options": [
+                        {"value": "off"},
+                        {"value": "auto"},
+                        {"value": "low"},
+                        {"value": "medium"},
+                        {"value": "xhigh"}
+                    ]
+                }
+            ]
+        });
+
+        let models = parse_omp_session_models_with_selection(&initial, Some(&selected)).unwrap();
+        assert!(models[0].is_default);
+        assert!(models[0].effort_levels.is_empty());
+        assert!(!models[1].is_default);
+        assert_eq!(
+            models[1].effort_levels,
+            ["off", "auto", "low", "medium", "xhigh"]
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires the user's installed OMP CLI"]
     async fn live_installed_omp_catalog_uses_acp_config_options() {
@@ -1447,6 +1639,26 @@ mod tests {
             .find(|model| model.is_default)
             .expect("OMP should report its active model");
         assert!(!active.effort_levels.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the user's installed OMP CLI and configured Qwen model"]
+    async fn live_installed_omp_catalog_refreshes_the_selected_models_efforts() {
+        let profile = ProviderProfile::default_for(ChatProvider::Omp);
+        let selected_model = "openrouter/qwen/qwen3.8-27b";
+        let catalog = resolve_models_for_profile_and_model(
+            &profile,
+            Some(env!("CARGO_MANIFEST_DIR")),
+            Some(selected_model),
+        )
+        .await;
+        assert_eq!(catalog.source, ProviderModelCatalogSource::Live);
+        let selected = catalog
+            .models
+            .iter()
+            .find(|model| model.model == selected_model)
+            .expect("installed OMP should report Qwen3.8 27B");
+        assert!(!selected.effort_levels.is_empty());
     }
 
     #[test]
@@ -1579,6 +1791,34 @@ composer-2.5 - Composer 2.5
         let models = parse_opencode_models(sample).unwrap();
         assert_eq!(models.len(), 2);
         assert!(models[0].is_default);
+    }
+
+    #[test]
+    fn opencode_parser_reads_verbose_names_and_variants() {
+        let sample = r#"openrouter/qwen/qwen3.8-27b
+{
+  "id": "qwen/qwen3.8-27b",
+  "providerID": "openrouter",
+  "name": "Qwen3.8 27B",
+  "variants": {
+    "xhigh": { "reasoning": { "effort": "xhigh" } },
+    "low": { "reasoning": { "effort": "low" } },
+    "medium": { "reasoning": { "effort": "medium" } }
+  }
+}
+openai/gpt-4o
+{
+  "id": "gpt-4o",
+  "providerID": "openai",
+  "name": "GPT-4o"
+}
+"#;
+        let models = parse_opencode_models(sample).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].display_name, "Qwen3.8 27B");
+        assert_eq!(models[0].effort_levels, ["low", "medium", "xhigh"]);
+        assert_eq!(models[1].display_name, "GPT-4o");
+        assert!(models[1].effort_levels.is_empty());
     }
 
     #[test]

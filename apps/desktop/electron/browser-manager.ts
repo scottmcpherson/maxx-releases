@@ -13,7 +13,7 @@ import {
   annotationInstallScript,
   annotationSelectionsScript,
   dragScript,
-  referenceScript,
+  fillScript,
   SNAPSHOT_SCRIPT,
 } from "./browser-scripts.js";
 import type {
@@ -32,7 +32,9 @@ const MAX_DIAGNOSTICS = 300;
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
 const MAX_CAPTURE_PIXELS = 16_000_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
+const VIEWPORT_READY_TIMEOUT_MS = 5_000;
 const MAX_ANNOTATION_SELECTIONS = 20;
+const DEFAULT_AUTOMATION_VIEWPORT = { x: 0, y: 0, width: 1280, height: 800 };
 const HUMAN_INPUT_BINDING = "__maxxHumanInput";
 const ANNOTATION_BINDING = "__maxxAnnotationPicked";
 
@@ -53,6 +55,8 @@ interface TabRecord {
   annotationSelections: BrowserAnnotationSelection[];
   interruptGeneration: number;
   interruptWaiters: Set<() => void>;
+  reportedConsoleIds: Set<string>;
+  reportedNetworkIds: Set<string>;
 }
 
 interface BrowserManagerOptions {
@@ -141,18 +145,45 @@ function parseAnnotation(payload: string, tab: TabRecord): BrowserAnnotationEven
   }
 }
 
-function keyDefinition(key: string): { key: string; code: string; keyCode: number } {
+function keyDefinition(key: string): { key: string; code: string; keyCode: number; text: string } {
   const normalized = key.toLowerCase();
-  const known: Record<string, [string, string, number]> = {
-    enter: ["Enter", "Enter", 13], return: ["Enter", "Enter", 13], tab: ["Tab", "Tab", 9],
-    escape: ["Escape", "Escape", 27], esc: ["Escape", "Escape", 27], backspace: ["Backspace", "Backspace", 8],
-    delete: ["Delete", "Delete", 46], arrowup: ["ArrowUp", "ArrowUp", 38], up: ["ArrowUp", "ArrowUp", 38],
-    arrowdown: ["ArrowDown", "ArrowDown", 40], down: ["ArrowDown", "ArrowDown", 40],
-    arrowleft: ["ArrowLeft", "ArrowLeft", 37], left: ["ArrowLeft", "ArrowLeft", 37],
-    arrowright: ["ArrowRight", "ArrowRight", 39], right: ["ArrowRight", "ArrowRight", 39],
+  const known: Record<string, [string, string, number, string]> = {
+    enter: ["Enter", "Enter", 13, "\r"], return: ["Enter", "Enter", 13, "\r"], tab: ["Tab", "Tab", 9, ""],
+    space: [" ", "Space", 32, " "], escape: ["Escape", "Escape", 27, ""], esc: ["Escape", "Escape", 27, ""],
+    backspace: ["Backspace", "Backspace", 8, ""], delete: ["Delete", "Delete", 46, ""],
+    arrowup: ["ArrowUp", "ArrowUp", 38, ""], up: ["ArrowUp", "ArrowUp", 38, ""],
+    arrowdown: ["ArrowDown", "ArrowDown", 40, ""], down: ["ArrowDown", "ArrowDown", 40, ""],
+    arrowleft: ["ArrowLeft", "ArrowLeft", 37, ""], left: ["ArrowLeft", "ArrowLeft", 37, ""],
+    arrowright: ["ArrowRight", "ArrowRight", 39, ""], right: ["ArrowRight", "ArrowRight", 39, ""],
   };
-  const resolved = known[normalized] ?? [key, key, key.codePointAt(0) ?? 0];
-  return { key: resolved[0], code: resolved[1], keyCode: resolved[2] };
+  const resolved = known[normalized] ?? [key, key, key.codePointAt(0) ?? 0, [...key].length === 1 ? key : ""];
+  return { key: resolved[0], code: resolved[1], keyCode: resolved[2], text: resolved[3] };
+}
+
+function pngBytes(dataBase64: string): Buffer {
+  const bytes = Buffer.from(dataBase64, "base64");
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.length < signature.length || !signature.every((value, index) => bytes[index] === value)) {
+    throw browserError("browser.capture-empty", "browser capture did not produce a valid PNG image");
+  }
+  if (bytes.length > MAX_CAPTURE_BYTES) throw browserError("browser.capture-too-large", "capture exceeded the 20 MB limit");
+  return bytes;
+}
+
+function diagnosticId(value: JsonValue): string | null {
+  return value && typeof value === "object" && !Array.isArray(value) && typeof value.id === "string" ? value.id : null;
+}
+
+function unreportedDiagnostics(values: JsonValue[], reported: Set<string>, predicate: (value: JsonValue) => boolean = () => true): JsonValue[] {
+  const unseen = values.filter((value) => {
+    const id = diagnosticId(value);
+    return predicate(value) && (!id || !reported.has(id));
+  });
+  for (const value of unseen) {
+    const id = diagnosticId(value);
+    if (id) reported.add(id);
+  }
+  return unseen.slice(-20);
 }
 
 function parseShortcut(shortcut: string): { modifiers: number; key: string } {
@@ -282,18 +313,26 @@ export class BrowserManager {
       }
       case "snapshot":
         return this.#snapshot(context, operation.includeScreenshot ?? false, operation.sinceObservationId ?? null);
-      case "click": return result(await this.#action(context.tabId, referenceScript("click", operation.reference)));
-      case "fill": return result(await this.#action(context.tabId, referenceScript("fill", operation.reference, operation.value)));
+      case "click": return result(await this.#clickReference(context.tabId, operation.reference));
+      case "fill": return result(await this.#action(context.tabId, fillScript(operation.reference, operation.value)));
       case "press": {
         const { modifiers, key } = parseShortcut(operation.key);
         const definition = keyDefinition(key);
-        const params = { modifiers, key: definition.key, code: definition.code, windowsVirtualKeyCode: definition.keyCode };
+        const text = modifiers === 0 ? definition.text : "";
+        const params = {
+          modifiers,
+          key: definition.key,
+          code: definition.code,
+          windowsVirtualKeyCode: definition.keyCode,
+          nativeVirtualKeyCode: definition.keyCode,
+          text,
+          unmodifiedText: text,
+        };
         const tab = this.#tab(context.tabId);
         tab.agentInput = true;
         await this.#evaluate(context.tabId, "globalThis.__maxxAgentInput = true; true");
         try {
-          await this.#cdp(context.tabId, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...params });
-          if (modifiers === 0 && definition.key.length === 1) await this.#cdp(context.tabId, "Input.dispatchKeyEvent", { type: "char", text: definition.key, key: definition.key });
+          await this.#cdp(context.tabId, "Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...params });
           await this.#cdp(context.tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...params });
         } finally {
           await this.#evaluate(context.tabId, "globalThis.__maxxAgentInput = false; true").catch(() => null);
@@ -400,8 +439,10 @@ export class BrowserManager {
 
   closeTab(tabId: string): void {
     const tab = this.#tab(tabId);
-    if (this.#selectedTabId === tabId) {
+    if (this.#window.contentView.children.includes(tab.view)) {
       this.#window.contentView.removeChildView(tab.view);
+    }
+    if (this.#selectedTabId === tabId) {
       this.#selectedTabId = [...this.#tabs.keys()].find((id) => id !== tabId) ?? null;
     }
     this.#tabs.delete(tabId);
@@ -468,10 +509,11 @@ export class BrowserManager {
 
   #createTab(tabId: string): TabRecord {
     if (this.#tabs.has(tabId)) throw browserError("browser.tab-exists", "browser tab already exists");
-    const view = new WebContentsView({ webPreferences: { session: this.browserSession, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true } });
+    const view = new WebContentsView({ webPreferences: { session: this.browserSession, sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false } });
     const contents = view.webContents;
+    view.setBounds(this.#bounds.width > 0 && this.#bounds.height > 0 ? this.#bounds : DEFAULT_AUTOMATION_VIEWPORT);
     view.setBackgroundColor("#ffffff");
-    const record: TabRecord = { view, contents, state: { id: tabId, url: "about:blank", title: "Browser", loading: false, canGoBack: false, canGoForward: false }, generation: 0, console: [], network: [], traceChunks: null, traceBytes: 0, traceOverflow: false, agentInput: false, annotationEnabled: false, annotationSessionToken: null, annotationSelections: [], interruptGeneration: 0, interruptWaiters: new Set() };
+    const record: TabRecord = { view, contents, state: { id: tabId, url: "about:blank", title: "Browser", loading: false, canGoBack: false, canGoForward: false }, generation: 0, console: [], network: [], traceChunks: null, traceBytes: 0, traceOverflow: false, agentInput: false, annotationEnabled: false, annotationSessionToken: null, annotationSelections: [], interruptGeneration: 0, interruptWaiters: new Set(), reportedConsoleIds: new Set(), reportedNetworkIds: new Set() };
     this.#tabs.set(tabId, record);
     this.#wireTab(record);
     return record;
@@ -530,6 +572,11 @@ export class BrowserManager {
       return;
     }
     if (method === "Runtime.consoleAPICalled" || method === "Runtime.exceptionThrown") {
+      if (method === "Runtime.consoleAPICalled") {
+        const consoleType = (params as { type?: unknown }).type;
+        if (consoleType !== "error" && consoleType !== "warning" && consoleType !== "assert") return;
+        if (JSON.stringify(params).includes("Electron Security Warning (Insecure Content-Security-Policy)")) return;
+      }
       pushBounded(tab.console, redact({ id: randomUUID(), kind: method, ...(params as object) }));
       return;
     }
@@ -602,12 +649,20 @@ export class BrowserManager {
   }
 
   #applyVisibility(): void {
+    const browserVisible = this.#visible && this.#bounds.width > 0 && this.#bounds.height > 0;
     for (const [id, tab] of this.#tabs) {
-      const shouldAttach = this.#visible && id === this.#selectedTabId && this.#bounds.width > 0 && this.#bounds.height > 0;
       const attached = this.#window.contentView.children.includes(tab.view);
-      if (shouldAttach && !attached) this.#window.contentView.addChildView(tab.view);
-      if (!shouldAttach && attached) this.#window.contentView.removeChildView(tab.view);
-      if (shouldAttach) tab.view.setBounds(this.#bounds);
+      if (!attached) this.#window.contentView.addChildView(tab.view);
+      tab.view.setBounds(browserVisible ? this.#bounds : DEFAULT_AUTOMATION_VIEWPORT);
+      tab.view.setVisible(browserVisible && id === this.#selectedTabId);
+    }
+    if (browserVisible && this.#selectedTabId) {
+      const selected = this.#tab(this.#selectedTabId).view;
+      const children = this.#window.contentView.children;
+      if (children.at(-1) !== selected) {
+        this.#window.contentView.removeChildView(selected);
+        this.#window.contentView.addChildView(selected);
+      }
     }
   }
 
@@ -636,7 +691,7 @@ export class BrowserManager {
         settled = true;
         clearTimeout(timer);
         contents.removeListener("did-start-navigation", onStart);
-        contents.removeListener("dom-ready", onReady);
+        contents.removeListener("did-finish-load", onReady);
         contents.removeListener("did-fail-load", onFailure);
         tab.interruptWaiters.delete(onInterrupt);
         error ? reject(error) : resolve();
@@ -651,7 +706,7 @@ export class BrowserManager {
       const onInterrupt = (): void => finish(browserError("browser.human-takeover", "human input interrupted browser control"));
       const timer = setTimeout(() => finish(browserError("browser.navigation-timeout", "the page did not commit within 30 seconds")), NAVIGATION_TIMEOUT_MS);
       contents.on("did-start-navigation", onStart);
-      contents.on("dom-ready", onReady);
+      contents.on("did-finish-load", onReady);
       contents.on("did-fail-load", onFailure);
       tab.interruptWaiters.add(onInterrupt);
     });
@@ -665,9 +720,47 @@ export class BrowserManager {
   }
 
   async #evaluate(tabId: string, expression: string): Promise<JsonValue> {
-    const response = await this.#cdp(tabId, "Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true }) as { result?: { value?: JsonValue; description?: string }; exceptionDetails?: { text?: string } };
-    if (response.exceptionDetails) throw browserError("browser.javascript", response.exceptionDetails.text ?? response.result?.description ?? "page expression failed");
+    const response = await this.#cdp(tabId, "Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true }) as { result?: { value?: JsonValue; description?: string }; exceptionDetails?: { text?: string; lineNumber?: number; columnNumber?: number; url?: string; exception?: { description?: string } } };
+    if (response.exceptionDetails) {
+      const details = response.exceptionDetails;
+      const location = details.url ? ` at ${details.url}:${(details.lineNumber ?? 0) + 1}:${(details.columnNumber ?? 0) + 1}` : "";
+      throw browserError("browser.javascript", `${details.exception?.description ?? response.result?.description ?? details.text ?? "page expression failed"}${location}`);
+    }
     return response.result?.value ?? null;
+  }
+
+  async #clickReference(tabId: string, reference: string): Promise<JsonValue> {
+    const point = await this.#evaluate(tabId, `(() => {
+      const el = globalThis.__maxxBrowser?.refToElement.get(${JSON.stringify(reference)});
+      if (!el?.isConnected) return {ok:false,error:"stale"};
+      el.scrollIntoView({block:"center",inline:"center"});
+      const rect = el.getBoundingClientRect();
+      let x = rect.left + rect.width / 2;
+      let y = rect.top + rect.height / 2;
+      let view = el.ownerDocument.defaultView;
+      while (view?.frameElement) {
+        const frameRect = view.frameElement.getBoundingClientRect();
+        x += frameRect.left;
+        y += frameRect.top;
+        view = view.parent;
+      }
+      return {ok:true,x,y};
+    })()`);
+    if (!point || typeof point !== "object" || Array.isArray(point) || point.ok === false || typeof point.x !== "number" || typeof point.y !== "number") {
+      throw browserError("browser.stale-reference", "element reference is stale; request a fresh browser snapshot");
+    }
+    const tab = this.#tab(tabId);
+    tab.agentInput = true;
+    await this.#evaluate(tabId, "globalThis.__maxxAgentInput = true; true");
+    try {
+      await this.#cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+      await this.#cdp(tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x: point.x, y: point.y, button: "left", buttons: 1, clickCount: 1 });
+      await this.#cdp(tabId, "Input.dispatchMouseEvent", { type: "mouseReleased", x: point.x, y: point.y, button: "left", buttons: 0, clickCount: 1 });
+    } finally {
+      await this.#evaluate(tabId, "globalThis.__maxxAgentInput = false; true").catch(() => null);
+      tab.agentInput = false;
+    }
+    return { ok: true };
   }
 
   async #action(tabId: string, expression: string): Promise<JsonValue> {
@@ -685,7 +778,8 @@ export class BrowserManager {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw browserError("browser.snapshot", "snapshot was not an object");
     const observationId = randomUUID();
     const value: Record<string, JsonValue> = { ...raw, observationId, documentGeneration: tab.generation, tabId: context.tabId,
-      consoleErrors: tab.console.slice(-20), failedRequests: tab.network.filter((entry) => entry && typeof entry === "object" && !Array.isArray(entry) && entry.kind === "loadingFailed").slice(-20) };
+      consoleErrors: unreportedDiagnostics(tab.console, tab.reportedConsoleIds),
+      failedRequests: unreportedDiagnostics(tab.network, tab.reportedNetworkIds, (entry) => Boolean(entry && typeof entry === "object" && !Array.isArray(entry) && entry.kind === "loadingFailed")) };
     const full = structuredClone(value);
     if (since && tab.lastSnapshot?.id === since) {
       const previous = tab.lastSnapshot.value;
@@ -705,24 +799,45 @@ export class BrowserManager {
   }
 
   async #capture(tabId: string, fullPage: boolean): Promise<string> {
-    let dataBase64: string;
-    if (fullPage) {
-      const metrics = await this.#cdp(tabId, "Page.getLayoutMetrics") as { cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } };
-      const size = metrics.cssContentSize ?? metrics.contentSize ?? { width: 1280, height: 800 };
-      const width = Math.max(1, Math.ceil(size.width));
-      const height = Math.max(1, Math.ceil(size.height));
-      const scale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)));
-      const response = await this.#cdp(tabId, "Page.captureScreenshot", {
-        format: "png", captureBeyondViewport: true, optimizeForSpeed: true,
-        clip: { x: 0, y: 0, width, height, scale },
-      }) as { data: string };
-      dataBase64 = response.data;
-    } else {
-      const image = await this.#tab(tabId).contents.capturePage();
-      dataBase64 = image.toPNG().toString("base64");
+    await this.#waitForBrowserSurface();
+    const tab = this.#tab(tabId);
+    const wasVisible = tab.view.getVisible();
+    if (!wasVisible) tab.view.setVisible(true);
+    try {
+      let dataBase64: string;
+      if (fullPage) {
+        const metrics = await this.#cdp(tabId, "Page.getLayoutMetrics") as { cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } };
+        const size = metrics.cssContentSize ?? metrics.contentSize ?? { width: 1280, height: 800 };
+        const width = Math.max(1, Math.ceil(size.width));
+        const height = Math.max(1, Math.ceil(size.height));
+        const scale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)));
+        const response = await this.#cdp(tabId, "Page.captureScreenshot", {
+          format: "png", captureBeyondViewport: true, optimizeForSpeed: true,
+          clip: { x: 0, y: 0, width, height, scale },
+        }) as { data: string };
+        dataBase64 = response.data;
+      } else {
+        const response = await this.#cdp(tabId, "Page.captureScreenshot", {
+          format: "png", fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
+        }) as { data: string };
+        dataBase64 = response.data;
+      }
+      pngBytes(dataBase64);
+      return dataBase64;
+    } finally {
+      if (!wasVisible && this.#tabs.get(tabId) === tab && !tab.contents.isDestroyed()) {
+        tab.view.setVisible(false);
+      }
     }
-    if (Buffer.byteLength(dataBase64, "base64") > MAX_CAPTURE_BYTES) throw browserError("browser.capture-too-large", "capture exceeded the 20 MB limit");
-    return dataBase64;
+  }
+
+  async #waitForBrowserSurface(): Promise<void> {
+    const deadline = Date.now() + VIEWPORT_READY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (this.#visible && this.#bounds.width > 0 && this.#bounds.height > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw browserError("browser.viewport-unavailable", "browser surface did not become visible with non-zero bounds within 5000 ms");
   }
 
   #waitForDebuggerEvent(tabId: string, expectedMethod: string, timeoutMs: number): Promise<unknown> {

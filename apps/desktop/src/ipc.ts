@@ -399,11 +399,13 @@ export const ipc = {
     profileId?: string,
     workingDirectory?: string,
     hostId?: string | null,
+    selectedModel?: string,
   ) =>
     invokeOnHost<ProviderModelCatalog>(hostId, "list_provider_models", {
       provider,
       profileId: profileId ?? null,
       workingDirectory: workingDirectory ?? null,
+      selectedModel: selectedModel ?? null,
     }),
   listProviderCommands: (
     provider: ChatProvider,

@@ -299,6 +299,7 @@ pub async fn list_provider_models(
     provider: ChatProvider,
     profile_id: Option<Uuid>,
     working_directory: Option<String>,
+    selected_model: Option<String>,
 ) -> Result<crate::engine::catalog::ProviderModelCatalog, String> {
     let mut profile = {
         let workspace = state.workspace.lock().await;
@@ -329,8 +330,12 @@ pub async fn list_provider_models(
     // other profile-specific launch setting.
     profile.is_enabled = true;
     Ok(
-        crate::engine::catalog::resolve_models_for_profile(&profile, working_directory.as_deref())
-            .await,
+        crate::engine::catalog::resolve_models_for_profile_and_model(
+            &profile,
+            working_directory.as_deref(),
+            selected_model.as_deref(),
+        )
+        .await,
     )
 }
 

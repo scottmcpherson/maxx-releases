@@ -150,6 +150,12 @@ export function browserArtifactDataURL(content: BrowserArtifactContent): string 
   if (!/^image\/[a-z0-9.+-]+$/i.test(content.mimeType)) {
     throw new Error("Browser artifact is not an image");
   }
+  if (!content.dataBase64.trim()) {
+    throw new Error("Browser artifact image is empty");
+  }
+  if (content.mimeType.toLowerCase() === "image/png" && !content.dataBase64.startsWith("iVBORw0KGgo")) {
+    throw new Error("Browser artifact is not a valid PNG image");
+  }
   return `data:${content.mimeType};base64,${content.dataBase64}`;
 }
 
