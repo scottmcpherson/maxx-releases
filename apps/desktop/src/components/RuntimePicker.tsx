@@ -575,7 +575,9 @@ export function RuntimePicker({
         disabled={disabled}
         onClick={togglePicker}
       >
-        {inherited ? <Icons.shuffle data-icon="inline-start" /> : <ProviderIcon provider={provider} size={15} />}
+        {inherited
+          ? <Icons.shuffle data-icon="inline-start" />
+          : <ProviderIcon provider={provider} size={14} style={{ width: 14, height: 14 }} />}
         <span className="min-w-0 flex-1 truncate text-left">{triggerDisplayText}</span>
         <Icons.chevronDown data-icon="inline-end" />
       </Button>

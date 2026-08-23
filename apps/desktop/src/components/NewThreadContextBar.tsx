@@ -147,7 +147,7 @@ export function NewThreadContextBar({
         <div
           className={cn(
             "group relative flex items-center rounded-lg",
-            selected && "hover:bg-muted focus-within:bg-muted",
+            selected && "hover:bg-muted",
           )}
         >
           <Popover open={openMenu === "project"} onOpenChange={(open) => setOpenMenu(open ? "project" : null)}>

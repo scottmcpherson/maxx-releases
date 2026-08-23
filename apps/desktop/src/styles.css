@@ -247,6 +247,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   --sidebar-text-hover: #e8e8e8;
   --sidebar-label: var(--text-secondary);
   --sidebar-meta: var(--text-meta);
+  --sidebar-row-hover-bg: color-mix(in srgb, var(--foreground) 5.5%, var(--bg-sidebar));
 }
 .sidebar-titlebar {
   position: relative;
@@ -500,7 +501,8 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   color: var(--sidebar-text); text-align: left;
 }
 .thread-row:hover,
-.thread-row.selected { background: var(--bg-hover); color: var(--sidebar-text-hover); }
+.thread-row:has(:focus-visible),
+.thread-row.selected { background: var(--sidebar-row-hover-bg); color: var(--sidebar-text-hover); }
 .thread-row.selected { color: var(--text); }
 .thread-row-select {
   min-width: 0; height: 100%; flex: 1; padding: 0 0 0 11px;
@@ -532,8 +534,11 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .thread-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-time { flex: 0 0 auto; margin-right: 4px; font-size: 11px; color: var(--sidebar-meta); }
 .thread-actions {
-  position: absolute; right: 3px;
+  position: absolute; top: 0; right: 0; bottom: 0;
   display: flex; align-items: center;
+  padding: 0 3px 0 4px;
+  border-radius: 0 6px 6px 0;
+  background: var(--sidebar-row-hover-bg);
   opacity: 0; pointer-events: none;
   transition: opacity .1s;
 }
@@ -541,7 +546,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .thread-row:hover .thread-actions,
 .thread-row:has(:focus-visible) .thread-actions { opacity: 1; pointer-events: auto; }
 .thread-row:hover .thread-row-select,
-.thread-row:has(:focus-visible) .thread-row-select { padding-right: 44px; }
+.thread-row:has(:focus-visible) .thread-row-select { padding-right: 55px !important; }
 .thread-actions .thread-delete:hover { color: var(--red); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .sidebar-footer {
