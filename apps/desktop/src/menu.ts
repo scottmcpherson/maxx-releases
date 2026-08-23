@@ -37,30 +37,53 @@ export function isMenuActionID(value: unknown): value is MenuActionID {
 }
 
 /** Context actions are rendered by Electron's native Menu.popup. */
-export const NATIVE_CONTEXT_MENU_KINDS = ["thread", "project"] as const;
+export const NATIVE_CONTEXT_MENU_KINDS = ["thread", "project", "agent"] as const;
 export type NativeContextMenuKind = (typeof NATIVE_CONTEXT_MENU_KINDS)[number];
 
-export const NATIVE_CONTEXT_MENU_ACTIONS = ["pin", "rename", "delete", "remove_project"] as const;
+export const NATIVE_CONTEXT_MENU_ACTIONS = [
+  "pin",
+  "rename",
+  "delete",
+  "remove_project",
+  "edit",
+  "duplicate",
+] as const;
 export type NativeContextMenuAction = (typeof NATIVE_CONTEXT_MENU_ACTIONS)[number];
 
-export interface NativeContextMenuRequest {
-  kind: NativeContextMenuKind;
-  x: number;
-  y: number;
-  hostID?: string;
-  projectID: string;
-  threadID?: string;
-  pinned?: boolean;
-}
+type NativeContextMenuPosition = { x: number; y: number };
 
-export interface NativeContextMenuPayload {
-  kind: NativeContextMenuKind;
-  action: NativeContextMenuAction;
-  hostID?: string;
-  projectID: string;
-  threadID?: string;
-  pinned?: boolean;
-}
+export type NativeContextMenuRequest = NativeContextMenuPosition & (
+  | {
+      kind: "thread";
+      hostID: string;
+      projectID: string;
+      threadID: string;
+      pinned: boolean;
+    }
+  | { kind: "project"; hostID: string; projectID: string }
+  | { kind: "agent"; agentID: string }
+);
+
+export type NativeContextMenuPayload =
+  | {
+      kind: "thread";
+      action: "pin" | "rename" | "delete";
+      hostID: string;
+      projectID: string;
+      threadID: string;
+      pinned: boolean;
+    }
+  | {
+      kind: "project";
+      action: "remove_project";
+      hostID: string;
+      projectID: string;
+    }
+  | {
+      kind: "agent";
+      action: "edit" | "duplicate" | "delete";
+      agentID: string;
+    };
 
 export function isNativeContextMenuKind(value: unknown): value is NativeContextMenuKind {
   return (NATIVE_CONTEXT_MENU_KINDS as readonly string[]).includes(value as string);

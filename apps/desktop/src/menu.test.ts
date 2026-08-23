@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_KEYBOARD_SHORTCUTS, matchesKeyboardShortcut } from "./keyboardShortcuts";
 import {
   MENU_ACTION_IDS,
+  NATIVE_CONTEXT_MENU_ACTIONS,
+  NATIVE_CONTEXT_MENU_KINDS,
   isMenuActionID,
+  isNativeContextMenuAction,
+  isNativeContextMenuKind,
   isNativeMenuShortcut,
   menuAcceleratorFor,
 } from "./menu";
@@ -30,6 +34,29 @@ describe("menu action ids", () => {
     expect(isMenuActionID("check_updates")).toBe(false);
     expect(isMenuActionID("tray_quit")).toBe(false);
     expect(isMenuActionID(undefined)).toBe(false);
+  });
+});
+
+describe("native context menu contract", () => {
+  it("accepts every supported target and action", () => {
+    for (const kind of NATIVE_CONTEXT_MENU_KINDS) {
+      expect(isNativeContextMenuKind(kind)).toBe(true);
+    }
+    for (const action of NATIVE_CONTEXT_MENU_ACTIONS) {
+      expect(isNativeContextMenuAction(action)).toBe(true);
+    }
+  });
+
+  it("includes the agent card menu actions", () => {
+    expect(isNativeContextMenuKind("agent")).toBe(true);
+    for (const action of ["edit", "duplicate", "delete"]) {
+      expect(isNativeContextMenuAction(action)).toBe(true);
+    }
+  });
+
+  it("rejects unknown values", () => {
+    expect(isNativeContextMenuKind("profile")).toBe(false);
+    expect(isNativeContextMenuAction("archive")).toBe(false);
   });
 });
 

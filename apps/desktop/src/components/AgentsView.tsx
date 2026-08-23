@@ -1,4 +1,12 @@
-import { Dispatch, SetStateAction, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Dispatch,
+  MouseEvent as ReactMouseEvent,
+  SetStateAction,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AgentDefinition, providerDisplayName } from "../contract/types";
 import { ipc } from "../ipc";
 import { useAppStore } from "../store/appStore";
@@ -96,6 +104,43 @@ export function AgentsView() {
     else setSelectedID(null);
   }, [isNew, selectedID]);
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void ipc.onContextMenuAction((payload) => {
+      if (payload.kind !== "agent") return;
+      const agent = agentsRef.current.find((candidate) => candidate.id === payload.agentID);
+      if (!agent) return;
+      if (payload.action === "edit") {
+        setIsNew(false);
+        setSelectedID(agent.id);
+        return;
+      }
+      if (payload.action === "duplicate") {
+        const now = appleNow();
+        const copy: AgentDefinition = {
+          ...agent,
+          id: crypto.randomUUID(),
+          name: `${agent.name} copy`,
+          createdAt: now,
+          updatedAt: now,
+        };
+        void saveAgents([...agentsRef.current, copy]);
+        return;
+      }
+      if (payload.action === "delete") {
+        void saveAgents(agentsRef.current.filter((candidate) => candidate.id !== agent.id));
+      }
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [saveAgents]);
+
   const backToGrid = () => {
     setIsNew(false);
     setSelectedID(null);
@@ -119,6 +164,17 @@ export function AgentsView() {
     setIsNew(true);
     setSelectedID(fresh.id);
     setDraft(fresh);
+  };
+
+  const openAgentMenu = (event: ReactMouseEvent<HTMLButtonElement>, agentID: string) => {
+    event.stopPropagation();
+    const triggerBounds = event.currentTarget.getBoundingClientRect();
+    void ipc.openContextMenu({
+      kind: "agent",
+      x: triggerBounds.right,
+      y: triggerBounds.bottom,
+      agentID,
+    });
   };
 
   // Fields that constitute a real edit (timestamps excluded).
@@ -209,50 +265,62 @@ export function AgentsView() {
             {agents.map((agent) => {
               const threads = threadCounts.get(agent.id) ?? 0;
               return (
-                <Button
-                  key={agent.id}
-                  type="button"
-                  variant="card"
-                  className="h-56 min-w-0 flex-col items-stretch justify-start gap-4 overflow-hidden whitespace-normal p-5 text-left"
-                  onClick={() => {
-                    setIsNew(false);
-                    setSelectedID(agent.id);
-                  }}
-                >
-                  <span className="flex min-w-0 items-center gap-3">
-                    <AgentAvatar
-                      name={agent.name}
-                      colorHex={agent.colorHex}
-                      emoji={agent.emoji}
-                      imagePath={agent.imagePath}
-                      size={48}
-                    />
-                    <span className="min-w-0 flex-1 truncate text-base font-medium">
-                      {agent.name}
-                    </span>
-                  </span>
-                  <span className="line-clamp-3 min-w-0 break-words text-sm leading-relaxed text-muted-foreground">
-                    {agent.instructions.trim() || "No instructions added."}
-                  </span>
-                  <span className="mt-auto flex w-full min-w-0 items-center gap-3 text-xs text-muted-foreground">
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <ProviderIcon provider={agent.provider} size={12} />
-                      <span className="truncate">
-                        {providerDisplayName(agent.provider)}
-                        {agent.model && agent.model.toLowerCase() !== "default"
-                          ? ` · ${agent.model}`
-                          : ""}
+                <div key={agent.id} className="relative h-56 min-w-0">
+                  <Button
+                    type="button"
+                    variant="card"
+                    className="h-full w-full min-w-0 flex-col items-stretch justify-start gap-4 overflow-hidden whitespace-normal p-5 text-left"
+                    onClick={() => {
+                      setIsNew(false);
+                      setSelectedID(agent.id);
+                    }}
+                  >
+                    <span className="flex min-w-0 items-center gap-3 pr-8">
+                      <AgentAvatar
+                        name={agent.name}
+                        colorHex={agent.colorHex}
+                        emoji={agent.emoji}
+                        imagePath={agent.imagePath}
+                        size={48}
+                      />
+                      <span className="min-w-0 flex-1 truncate text-base font-medium">
+                        {agent.name}
                       </span>
                     </span>
-                    <span className="shrink-0">
-                      {threads === 0
-                        ? "Not used yet"
-                        : threads === 1
-                          ? "1 thread"
-                          : `${threads} threads`}
+                    <span className="line-clamp-3 min-w-0 break-words text-sm leading-relaxed text-muted-foreground">
+                      {agent.instructions.trim() || "No instructions added."}
                     </span>
-                  </span>
-                </Button>
+                    <span className="mt-auto flex w-full min-w-0 items-center gap-3 text-xs text-muted-foreground">
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <ProviderIcon provider={agent.provider} size={12} />
+                        <span className="truncate">
+                          {providerDisplayName(agent.provider)}
+                          {agent.model && agent.model.toLowerCase() !== "default"
+                            ? ` · ${agent.model}`
+                            : ""}
+                        </span>
+                      </span>
+                      <span className="shrink-0">
+                        {threads === 0
+                          ? "Not used yet"
+                          : threads === 1
+                            ? "1 thread"
+                            : `${threads} threads`}
+                      </span>
+                    </span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="absolute top-3 right-3 text-muted-foreground hover:text-foreground"
+                    aria-label={`Actions for ${agent.name}`}
+                    title={`Actions for ${agent.name}`}
+                    onClick={(event) => openAgentMenu(event, agent.id)}
+                  >
+                    <Icons.moreVertical />
+                  </Button>
+                </div>
               );
             })}
             <Button

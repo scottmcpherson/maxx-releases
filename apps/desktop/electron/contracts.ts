@@ -1,26 +1,48 @@
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
-export type NativeContextMenuKind = "thread" | "project";
-export type NativeContextMenuAction = "pin" | "rename" | "delete" | "remove_project";
+export type NativeContextMenuKind = "thread" | "project" | "agent";
+export type NativeContextMenuAction =
+  | "pin"
+  | "rename"
+  | "delete"
+  | "remove_project"
+  | "edit"
+  | "duplicate";
 
-export interface NativeContextMenuRequest {
-  kind: NativeContextMenuKind;
-  x: number;
-  y: number;
-  hostID?: string;
-  projectID: string;
-  threadID?: string;
-  pinned?: boolean;
-}
+type NativeContextMenuPosition = { x: number; y: number };
 
-export interface NativeContextMenuPayload {
-  kind: NativeContextMenuKind;
-  action: NativeContextMenuAction;
-  hostID?: string;
-  projectID: string;
-  threadID?: string;
-  pinned?: boolean;
-}
+export type NativeContextMenuRequest = NativeContextMenuPosition & (
+  | {
+      kind: "thread";
+      hostID: string;
+      projectID: string;
+      threadID: string;
+      pinned: boolean;
+    }
+  | { kind: "project"; hostID: string; projectID: string }
+  | { kind: "agent"; agentID: string }
+);
+
+export type NativeContextMenuPayload =
+  | {
+      kind: "thread";
+      action: "pin" | "rename" | "delete";
+      hostID: string;
+      projectID: string;
+      threadID: string;
+      pinned: boolean;
+    }
+  | {
+      kind: "project";
+      action: "remove_project";
+      hostID: string;
+      projectID: string;
+    }
+  | {
+      kind: "agent";
+      action: "edit" | "duplicate" | "delete";
+      agentID: string;
+    };
 
 export interface BrowserTabState {
   id: string;

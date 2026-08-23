@@ -232,28 +232,51 @@ function popupNativeContextMenu(request: NativeContextMenuRequest): void {
     const payload: Record<string, JsonValue> = {
       kind: request.kind,
       action,
-      projectID: request.projectID,
     };
-    if (request.hostID) payload.hostID = request.hostID;
-    if (request.threadID) payload.threadID = request.threadID;
-    if (request.pinned !== undefined) payload.pinned = request.pinned;
+    if (request.kind === "agent") {
+      payload.agentID = request.agentID;
+    } else {
+      payload.hostID = request.hostID;
+      payload.projectID = request.projectID;
+      if (request.kind === "thread") {
+        payload.threadID = request.threadID;
+        payload.pinned = request.pinned;
+      }
+    }
     emitRenderer("context-menu://action", payload);
   };
   const template: Electron.MenuItemConstructorOptions[] = request.kind === "thread"
     ? [
-      { label: request.pinned ? "Unpin chat" : "Pin chat", click: () => send("pin") },
-      { label: "Rename chat", click: () => send("rename") },
-      { type: "separator" },
-      { label: "Delete chat", click: () => send("delete") },
-    ]
-    : [
-      { label: "Remove project", click: () => send("remove_project") },
-    ];
+        { label: request.pinned ? "Unpin chat" : "Pin chat", click: () => send("pin") },
+        { label: "Rename chat", click: () => send("rename") },
+        { type: "separator" },
+        { label: "Delete chat", click: () => send("delete") },
+      ]
+    : request.kind === "project"
+      ? [{ label: "Remove project", click: () => send("remove_project") }]
+      : [
+          { label: "Edit", icon: nativeMenuIcon("pencil"), click: () => send("edit") },
+          { label: "Duplicate", icon: nativeMenuIcon("duplicate"), click: () => send("duplicate") },
+          { type: "separator" },
+          { label: "Delete", icon: nativeMenuIcon("trash"), click: () => send("delete") },
+        ];
   const menu = Menu.buildFromTemplate(template);
   const bounds = mainWindow.getContentBounds();
   const x = Number.isFinite(request.x) ? Math.max(0, Math.min(Math.round(request.x), bounds.width)) : 0;
   const y = Number.isFinite(request.y) ? Math.max(0, Math.min(Math.round(request.y), bounds.height)) : 0;
   menu.popup({ window: mainWindow, x, y });
+}
+
+/** Small monochrome template images so native menus can follow the system theme. */
+function nativeMenuIcon(kind: "pencil" | "duplicate" | "trash") {
+  const data = {
+    pencil: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAoElEQVR4AdXBsVHCYAAG0AfY0DECG+gKbEH5ZQMcwQlydnYJpVMwgjKBjGBJ9+vdz11sTNLynrsSfGDjj5V5gg5X7PGOq19L04IOF+ywwcnN0rigwzO+ccIWr25W/hd0aPCGNfZo0JsQFEQVFMQMQUFUQUHMEBREFRTETF9oVUFBjHgweMIWZ7Q4oEFvxMKgxUF1wQt6ExYGwSOO+HQ3fgA/6CUhiWN1OAAAAABJRU5ErkJggg==",
+    duplicate: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAjElEQVR4Ac3BQQ2CUAAA0Cf+EB6JgAmgiRWIQAMrSAOvnqhABCLYQN1w++r/bGwe9D0/txEdUVnW4+RDIWpRyqtwkBG869FJDRYEeUe0UjezEXsPQV6FCb1UjcZTsGxCJ9Wh8VT4UuFdjQ6llYJoRIPGbLJCEO1Fg5WCZRUGqdKLrbwNdvKuOOPiL9wB9xkT9Z7uZO0AAAAASUVORK5CYII=",
+    trash: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAvElEQVR4Ac3BsVHCUAAA0JdAYflLyoyQ0k5HcANCZwkTMAIyARnB1g0o09r9bBA6S3MX7wL54c5O3/PnMvMO2Lr1hp2JhVHAIwq84gFnRAQEfKJAhy+9zOiEyu/U2OhlRgEvOGGHxq0SB2zwjk4vN+pQGzRosEbEGtGgRufH0rzSoEKLCsGMXCoiSAVEE7lUdF80kZv3JPVsxkKqxApHrHBEMDjjw5Vc6oICW7So0CLgYmIp1WCPvVTj3/kGGFUmMI7SktIAAAAASUVORK5CYII=",
+  } as const;
+  const icon = nativeImage.createFromDataURL(`data:image/png;base64,${data[kind]}`);
+  if (process.platform === "darwin") icon.setTemplateImage(true);
+  return icon;
 }
 
 function trayIconPath(): string {
@@ -1167,26 +1190,42 @@ function registerIPC(): void {
         return browser?.fillSavedPassword(String(params.tabId)) ?? false;
       case "context_menu_popup": {
         const kind = params.kind;
-        if (kind !== "thread" && kind !== "project") throw new Error("Unknown context menu kind");
-        const projectID = params.projectID;
-        if (typeof projectID !== "string" || !projectID) throw new Error("Context menu project id is required");
+        if (kind !== "thread" && kind !== "project" && kind !== "agent") {
+          throw new Error("Unknown context menu kind");
+        }
+        const position = {
+          x: typeof params.x === "number" ? params.x : 0,
+          y: typeof params.y === "number" ? params.y : 0,
+        };
+        if (kind === "agent") {
+          const agentID = params.agentID;
+          if (typeof agentID !== "string" || !agentID) {
+            throw new Error("Context menu agent id is required");
+          }
+          popupNativeContextMenu({ kind, agentID, ...position });
+          return null;
+        }
         const hostID = params.hostID;
-        if (hostID !== undefined && typeof hostID !== "string") throw new Error("Context menu host id must be a string");
+        if (typeof hostID !== "string" || !hostID) {
+          throw new Error("Context menu host id is required");
+        }
+        const projectID = params.projectID;
+        if (typeof projectID !== "string" || !projectID) {
+          throw new Error("Context menu project id is required");
+        }
+        if (kind === "project") {
+          popupNativeContextMenu({ kind, hostID, projectID, ...position });
+          return null;
+        }
         const threadID = params.threadID;
-        if (kind === "thread" && (typeof threadID !== "string" || !threadID)) {
+        if (typeof threadID !== "string" || !threadID) {
           throw new Error("Context menu thread id is required");
         }
         const pinned = params.pinned;
-        if (pinned !== undefined && typeof pinned !== "boolean") throw new Error("Context menu pinned state must be boolean");
-        popupNativeContextMenu({
-          kind,
-          x: typeof params.x === "number" ? params.x : 0,
-          y: typeof params.y === "number" ? params.y : 0,
-          hostID,
-          projectID,
-          threadID: typeof threadID === "string" ? threadID : undefined,
-          pinned,
-        });
+        if (typeof pinned !== "boolean") {
+          throw new Error("Context menu pinned state must be boolean");
+        }
+        popupNativeContextMenu({ kind, hostID, projectID, threadID, pinned, ...position });
         return null;
       }
       case "dialog_open_project": {

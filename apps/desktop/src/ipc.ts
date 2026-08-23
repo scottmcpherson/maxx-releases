@@ -569,15 +569,32 @@ export const ipc = {
       if (!payload || typeof payload !== "object") return;
       const value = payload as Record<string, unknown>;
       if (!isNativeContextMenuKind(value.kind) || !isNativeContextMenuAction(value.action)) return;
+      if (value.kind === "agent") {
+        if (value.action !== "edit" && value.action !== "duplicate" && value.action !== "delete") return;
+        if (typeof value.agentID !== "string" || !value.agentID) return;
+        handler({ kind: value.kind, action: value.action, agentID: value.agentID });
+        return;
+      }
+      if (typeof value.hostID !== "string" || !value.hostID) return;
       if (typeof value.projectID !== "string" || !value.projectID) return;
-      if (value.hostID !== undefined && typeof value.hostID !== "string") return;
-      if (value.threadID !== undefined && typeof value.threadID !== "string") return;
-      if (value.pinned !== undefined && typeof value.pinned !== "boolean") return;
+      if (value.kind === "project") {
+        if (value.action !== "remove_project") return;
+        handler({
+          kind: value.kind,
+          action: value.action,
+          hostID: value.hostID,
+          projectID: value.projectID,
+        });
+        return;
+      }
+      if (value.action !== "pin" && value.action !== "rename" && value.action !== "delete") return;
+      if (typeof value.threadID !== "string" || !value.threadID) return;
+      if (typeof value.pinned !== "boolean") return;
       handler({
         kind: value.kind,
         action: value.action,
-        projectID: value.projectID,
         hostID: value.hostID,
+        projectID: value.projectID,
         threadID: value.threadID,
         pinned: value.pinned,
       });
