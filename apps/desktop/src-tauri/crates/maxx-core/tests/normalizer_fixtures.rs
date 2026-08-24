@@ -801,6 +801,111 @@ fn opencode_suppresses_empty_session_diffs_and_excludes_session_metadata() {
 }
 
 #[test]
+fn opencode_tool_results_promote_browser_artifacts() {
+    let mut state = NormalizerState::default();
+    let drafts = normalize(
+        br#"{"type":"message.part.updated","properties":{"part":{"id":"tool-browser","sessionID":"session","type":"tool","tool":"maxx_browser_browser_screenshot","state":{"status":"completed","input":{"tabId":"tab"},"output":{"artifacts":[{"id":"907fb762-189f-46c6-aac9-c5f522e66241","uri":"maxx-browser://artifact/907fb762-189f-46c6-aac9-c5f522e66241","mimeType":"image/png","byteLength":154594,"title":"Browser screenshot"}]}}}}}"#,
+        ChatProvider::Opencode,
+        &mut state,
+    )
+    .unwrap();
+    let [ProviderEventDraft::Payload { payload, .. }] = drafts.as_slice() else {
+        panic!("expected one tool payload");
+    };
+    let artifacts = payload.artifacts.as_ref().expect("browser artifacts");
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].mime_type, "image/png");
+    assert_eq!(artifacts[0].byte_length, 154_594);
+}
+
+#[test]
+fn pi_tool_results_promote_browser_artifacts_through_shared_runtime_contract() {
+    let artifact_id = Uuid::new_v4();
+    let result = serde_json::json!({
+        "artifacts": [{
+            "id": artifact_id,
+            "uri": format!("maxx-browser://artifact/{artifact_id}"),
+            "mimeType": "image/png",
+            "byteLength": 64_047,
+            "title": "Browser screenshot"
+        }],
+        "tabId": Uuid::new_v4(),
+        "value": {"title": "Browser screenshot"}
+    })
+    .to_string();
+    let message = serde_json::json!({
+        "type": "tool_execution_end",
+        "toolCallId": "browser-screenshot-1",
+        "toolName": "browser_screenshot",
+        "args": {"tabId": Uuid::new_v4()},
+        "result": result,
+        "isError": false
+    });
+    let mut state = NormalizerState::default();
+    let drafts = normalize(
+        &serde_json::to_vec(&message).expect("message"),
+        ChatProvider::Pi,
+        &mut state,
+    )
+    .expect("normalized");
+    let [ProviderEventDraft::Payload { payload, .. }] = drafts.as_slice() else {
+        panic!("expected one tool payload");
+    };
+    let artifacts = payload.artifacts.as_ref().expect("browser artifacts");
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].id, artifact_id);
+    assert_eq!(artifacts[0].byte_length, 64_047);
+}
+
+#[test]
+fn claude_tool_results_promote_browser_artifacts_through_shared_runtime_contract() {
+    let artifact_id = Uuid::new_v4();
+    let result = serde_json::json!({
+        "artifacts": [{
+            "id": artifact_id,
+            "uri": format!("maxx-browser://artifact/{artifact_id}"),
+            "mimeType": "image/png",
+            "byteLength": 72_144,
+            "title": "Browser screenshot"
+        }]
+    })
+    .to_string();
+    let mut state = NormalizerState::default();
+    normalize(
+        br#"{"type":"stream_event","session_id":"claude-session","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"browser-tool-1","name":"browser_screenshot","input":{"tabId":"tab"}}}}"#,
+        ChatProvider::Claude,
+        &mut state,
+    )
+    .expect("normalized tool start");
+    let message = serde_json::json!({
+        "type": "user",
+        "session_id": "claude-session",
+        "message": {"role": "user", "content": [{
+            "type": "tool_result",
+            "tool_use_id": "browser-tool-1",
+            "content": result
+        }]}
+    });
+    let drafts = normalize(
+        &serde_json::to_vec(&message).expect("message"),
+        ChatProvider::Claude,
+        &mut state,
+    )
+    .expect("normalized tool result");
+    let [ProviderEventDraft::Payload { payload, .. }] = drafts.as_slice() else {
+        panic!("expected one tool payload");
+    };
+    assert_eq!(
+        payload.tool.as_ref().map(|tool| tool.name.as_str()),
+        Some("browser_screenshot")
+    );
+    let artifacts = payload.artifacts.as_ref().expect("browser artifacts");
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].id, artifact_id);
+    assert_eq!(artifacts[0].byte_length, 72_144);
+}
+
+#[test]
 fn codex_suppresses_benign_lifecycle_noise_but_preserves_failures() {
     let mut state = NormalizerState::default();
     let benign_lines = [

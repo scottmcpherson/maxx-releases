@@ -15,7 +15,9 @@ export default defineConfig({
   server: {
     port: Number(process.env.MAXX_RENDERER_PORT || 1420),
     strictPort: true,
-    watch: { ignored: ["**/src-tauri/**"] },
+    // Packaging and native builds write large trees inside the desktop root.
+    // They are not renderer inputs and must not invalidate a live dev page.
+    watch: { ignored: ["**/src-tauri/**", "**/release/**", "**/dist/**", "**/dist-electron/**", "**/build/**"] },
   },
   build: { target: "es2022" },
 });

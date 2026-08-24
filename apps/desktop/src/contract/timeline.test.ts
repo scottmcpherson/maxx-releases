@@ -71,6 +71,31 @@ describe("buildTimeline", () => {
     expect(card.event.payload.state).toBe("completed");
   });
 
+  it("renders a persisted screenshot artifact only once across tool results", () => {
+    const screenshot = {
+      id: "907fb762-189f-46c6-aac9-c5f522e66241",
+      uri: "maxx-browser://artifact/907fb762-189f-46c6-aac9-c5f522e66241",
+      mimeType: "image/png",
+      byteLength: 154_594,
+      title: "Browser screenshot",
+    };
+    const items = buildTimeline([
+      event({
+        kind: EventKind.tool,
+        itemID: "read-agent",
+        payload: { title: "read_agent", state: "completed", artifacts: [screenshot] },
+      }),
+      event({
+        kind: EventKind.tool,
+        itemID: "send-to-agent",
+        payload: { title: "send_to_agent", state: "completed", artifacts: [screenshot] },
+      }),
+    ]);
+    const cards = items.filter((item) => item.type === "card");
+    expect(cards[0].event.payload.artifacts).toEqual([screenshot]);
+    expect(cards[1].event.payload.artifacts).toBeUndefined();
+  });
+
   it("keeps a native subagent pill at its launch position while its status updates", () => {
     const items = buildTimeline([
       event({ payload: { text: "I will delegate this." } }),

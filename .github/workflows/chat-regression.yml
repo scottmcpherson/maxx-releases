@@ -1,0 +1,43 @@
+name: Chat regression
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/desktop/electron/**"
+      - "apps/desktop/src/components/**"
+      - "apps/desktop/src/contract/**"
+      - "apps/desktop/src/store/**"
+      - "apps/desktop/src-tauri/**"
+      - "apps/desktop/index.html"
+      - "apps/desktop/package.json"
+      - "apps/desktop/script/verify_chat_regression.mjs"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/chat-regression.yml"
+
+jobs:
+  tournament-chat:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.20.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install media fixture dependency
+        run: brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+
+      - name: Run tournament-derived chat gate
+        run: pnpm test:chat

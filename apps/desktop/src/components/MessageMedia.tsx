@@ -7,11 +7,25 @@ import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Skeleton } from "./ui/skeleton";
 import { cn } from "../lib/utils";
 import { attachmentKind } from "../attachmentFormats";
+import { browserArtifactDataURL, browserArtifactID } from "../browser";
 
 interface RenderSource {
   url: string;
   kind: MessageMediaKind;
   displayName: string;
+}
+
+const MEDIA_FAILURE_RETRY_MS = 30_000;
+const mediaFailures = new Map<string, { message: string; retryAt: number }>();
+
+function mediaFailureKey(projectID: string, threadID: string, hostID: string | undefined, destination: string): string {
+  return `${hostID ?? "local"}\u0000${projectID}\u0000${threadID}\u0000${destination}`;
+}
+
+function mediaFailureMessage(reason: unknown): string {
+  if (typeof reason === "string") return reason;
+  if (reason instanceof Error && reason.message) return reason.message;
+  return "Could not load media";
 }
 
 export function MessageMedia({
@@ -40,7 +54,22 @@ export function MessageMedia({
     let cancelled = false;
     setSource(null);
     setError(null);
-    const load = destination.startsWith("attachment:")
+    const failureKey = mediaFailureKey(projectID, threadID, hostID, destination);
+    const previousFailure = mediaFailures.get(failureKey);
+    if (previousFailure && previousFailure.retryAt > Date.now()) {
+      setError(previousFailure.message);
+      return;
+    }
+    mediaFailures.delete(failureKey);
+    const browserArtifact = browserArtifactID(destination);
+    const load = browserArtifact
+      ? ipc.browserUiArtifact(threadID, browserArtifact)
+        .then((content) => ({
+          url: browserArtifactDataURL(content),
+          kind: "image" as const,
+          displayName: content.title ?? altText ?? "Browser screenshot",
+        }))
+      : destination.startsWith("attachment:")
       ? ipc.readMedia(destination.slice("attachment:".length), hostID)
         .then((media) => {
           const resolvedKind = attachmentKind(media.mimeType);
@@ -66,10 +95,13 @@ export function MessageMedia({
           }));
     void load
       .then((resolved) => {
+        mediaFailures.delete(failureKey);
         if (!cancelled) setSource(resolved);
       })
       .catch((reason: unknown) => {
-        if (!cancelled) setError(typeof reason === "string" ? reason : "Could not load media");
+        const message = mediaFailureMessage(reason);
+        mediaFailures.set(failureKey, { message, retryAt: Date.now() + MEDIA_FAILURE_RETRY_MS });
+        if (!cancelled) setError(message);
       });
     return () => {
       cancelled = true;

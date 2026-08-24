@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import {
+  BaseWindow,
   BrowserWindow,
   session,
   type Session,
@@ -31,8 +32,8 @@ import type { ChromeImporter } from "./chrome-importer.js";
 const MAX_DIAGNOSTICS = 300;
 const MAX_CAPTURE_BYTES = 20 * 1024 * 1024;
 const MAX_CAPTURE_PIXELS = 16_000_000;
+const CAPTURE_TIMEOUT_MS = 15_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
-const VIEWPORT_READY_TIMEOUT_MS = 5_000;
 const MAX_ANNOTATION_SELECTIONS = 20;
 const DEFAULT_AUTOMATION_VIEWPORT = { x: 0, y: 0, width: 1280, height: 800 };
 const HUMAN_INPUT_BINDING = "__maxxHumanInput";
@@ -219,9 +220,12 @@ export class BrowserManager {
   readonly #emitHostEvent: BrowserManagerOptions["emitHostEvent"];
   readonly #chromeImporter: ChromeImporter;
   readonly #tabs = new Map<string, TabRecord>();
+  readonly #capturingTabs = new Set<string>();
+  readonly #captureWindows = new Map<string, BaseWindow>();
   readonly #downloads = new Map<string, JsonValue>();
   #selectedTabId: string | null = null;
   #bounds: BrowserViewBounds = { x: 0, y: 0, width: 0, height: 0 };
+  #captureViewport = { width: DEFAULT_AUTOMATION_VIEWPORT.width, height: DEFAULT_AUTOMATION_VIEWPORT.height };
   #visible = false;
 
   constructor(options: BrowserManagerOptions) {
@@ -256,6 +260,9 @@ export class BrowserManager {
       x: finite(bounds.x), y: finite(bounds.y),
       width: finite(bounds.width), height: finite(bounds.height),
     };
+    if (this.#bounds.width > 0 && this.#bounds.height > 0) {
+      this.#captureViewport = { width: this.#bounds.width, height: this.#bounds.height };
+    }
     this.#applyVisibility();
   }
 
@@ -439,6 +446,8 @@ export class BrowserManager {
 
   closeTab(tabId: string): void {
     const tab = this.#tab(tabId);
+    this.#capturingTabs.delete(tabId);
+    this.#releaseCaptureWindow(tabId, tab);
     if (this.#window.contentView.children.includes(tab.view)) {
       this.#window.contentView.removeChildView(tab.view);
     }
@@ -503,6 +512,7 @@ export class BrowserManager {
   }
 
   shutdown(): void {
+    for (const [tabId, tab] of this.#tabs) this.#releaseCaptureWindow(tabId, tab);
     for (const tab of this.#tabs.values()) if (!tab.contents.isDestroyed()) tab.contents.close();
     this.#tabs.clear();
   }
@@ -651,10 +661,26 @@ export class BrowserManager {
   #applyVisibility(): void {
     const browserVisible = this.#visible && this.#bounds.width > 0 && this.#bounds.height > 0;
     for (const [id, tab] of this.#tabs) {
+      const selected = browserVisible && id === this.#selectedTabId;
+      const capturing = this.#capturingTabs.has(id) && !selected;
+      if (capturing) {
+        if (this.#window.contentView.children.includes(tab.view)) {
+          this.#window.contentView.removeChildView(tab.view);
+        }
+        const captureWindow = this.#ensureCaptureWindow(id);
+        if (!captureWindow.contentView.children.includes(tab.view)) {
+          captureWindow.contentView.addChildView(tab.view);
+        }
+        tab.view.setBounds({ x: 0, y: 0, ...this.#captureViewport });
+        tab.view.setVisible(true);
+        captureWindow.showInactive();
+        continue;
+      }
+      this.#releaseCaptureWindow(id, tab);
       const attached = this.#window.contentView.children.includes(tab.view);
       if (!attached) this.#window.contentView.addChildView(tab.view);
-      tab.view.setBounds(browserVisible ? this.#bounds : DEFAULT_AUTOMATION_VIEWPORT);
-      tab.view.setVisible(browserVisible && id === this.#selectedTabId);
+      tab.view.setBounds(selected ? this.#bounds : DEFAULT_AUTOMATION_VIEWPORT);
+      tab.view.setVisible(selected);
     }
     if (browserVisible && this.#selectedTabId) {
       const selected = this.#tab(this.#selectedTabId).view;
@@ -663,6 +689,44 @@ export class BrowserManager {
         this.#window.contentView.removeChildView(selected);
         this.#window.contentView.addChildView(selected);
       }
+    }
+  }
+
+  #ensureCaptureWindow(tabId: string): BaseWindow {
+    const existing = this.#captureWindows.get(tabId);
+    if (existing && !existing.isDestroyed()) return existing;
+    const ownerBounds = this.#window.getBounds();
+    const captureWindow = new BaseWindow({
+      show: false,
+      x: ownerBounds.x + ownerBounds.width + 10_000,
+      y: ownerBounds.y,
+      width: this.#captureViewport.width,
+      height: this.#captureViewport.height,
+      frame: false,
+      focusable: false,
+      hasShadow: false,
+      opacity: 0,
+      resizable: false,
+      skipTaskbar: true,
+      enableLargerThanScreen: true,
+    });
+    captureWindow.setIgnoreMouseEvents(true);
+    this.#captureWindows.set(tabId, captureWindow);
+    captureWindow.once("closed", () => {
+      if (this.#captureWindows.get(tabId) === captureWindow) this.#captureWindows.delete(tabId);
+    });
+    return captureWindow;
+  }
+
+  #releaseCaptureWindow(tabId: string, tab: TabRecord): void {
+    const captureWindow = this.#captureWindows.get(tabId);
+    if (!captureWindow) return;
+    this.#captureWindows.delete(tabId);
+    if (!captureWindow.isDestroyed()) {
+      if (captureWindow.contentView.children.includes(tab.view)) {
+        captureWindow.contentView.removeChildView(tab.view);
+      }
+      captureWindow.destroy();
     }
   }
 
@@ -799,45 +863,48 @@ export class BrowserManager {
   }
 
   async #capture(tabId: string, fullPage: boolean): Promise<string> {
-    await this.#waitForBrowserSurface();
     const tab = this.#tab(tabId);
-    const wasVisible = tab.view.getVisible();
-    if (!wasVisible) tab.view.setVisible(true);
-    try {
-      let dataBase64: string;
-      if (fullPage) {
-        const metrics = await this.#cdp(tabId, "Page.getLayoutMetrics") as { cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } };
-        const size = metrics.cssContentSize ?? metrics.contentSize ?? { width: 1280, height: 800 };
-        const width = Math.max(1, Math.ceil(size.width));
-        const height = Math.max(1, Math.ceil(size.height));
-        const scale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)));
-        const response = await this.#cdp(tabId, "Page.captureScreenshot", {
-          format: "png", captureBeyondViewport: true, optimizeForSpeed: true,
-          clip: { x: 0, y: 0, width, height, scale },
-        }) as { data: string };
-        dataBase64 = response.data;
-      } else {
-        const response = await this.#cdp(tabId, "Page.captureScreenshot", {
-          format: "png", fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
-        }) as { data: string };
-        dataBase64 = response.data;
-      }
-      pngBytes(dataBase64);
-      return dataBase64;
-    } finally {
-      if (!wasVisible && this.#tabs.get(tabId) === tab && !tab.contents.isDestroyed()) {
-        tab.view.setVisible(false);
+    if (!tab.view.getVisible()) {
+      this.#capturingTabs.add(tabId);
+      this.#applyVisibility();
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return await Promise.race([
+          this.#captureWithCdp(tabId, fullPage),
+          new Promise<never>((_resolve, reject) => setTimeout(
+            () => reject(browserError("browser.screenshot-timeout", `hidden-page screenshot did not finish within ${CAPTURE_TIMEOUT_MS} ms`)),
+            CAPTURE_TIMEOUT_MS,
+          )),
+        ]);
+      } finally {
+        this.#capturingTabs.delete(tabId);
+        if (this.#tabs.get(tabId) === tab && !tab.contents.isDestroyed()) this.#applyVisibility();
       }
     }
+    return this.#captureWithCdp(tabId, fullPage);
   }
 
-  async #waitForBrowserSurface(): Promise<void> {
-    const deadline = Date.now() + VIEWPORT_READY_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      if (this.#visible && this.#bounds.width > 0 && this.#bounds.height > 0) return;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+  async #captureWithCdp(tabId: string, fullPage: boolean): Promise<string> {
+    let dataBase64: string;
+    if (fullPage) {
+      const metrics = await this.#cdp(tabId, "Page.getLayoutMetrics") as { cssContentSize?: { width: number; height: number }; contentSize?: { width: number; height: number } };
+      const size = metrics.cssContentSize ?? metrics.contentSize ?? DEFAULT_AUTOMATION_VIEWPORT;
+      const width = Math.max(1, Math.ceil(size.width));
+      const height = Math.max(1, Math.ceil(size.height));
+      const scale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)));
+      const response = await this.#cdp(tabId, "Page.captureScreenshot", {
+        format: "png", captureBeyondViewport: true, optimizeForSpeed: true,
+        clip: { x: 0, y: 0, width, height, scale },
+      }) as { data: string };
+      dataBase64 = response.data;
+    } else {
+      const response = await this.#cdp(tabId, "Page.captureScreenshot", {
+        format: "png", fromSurface: true, captureBeyondViewport: false, optimizeForSpeed: true,
+      }) as { data: string };
+      dataBase64 = response.data;
     }
-    throw browserError("browser.viewport-unavailable", "browser surface did not become visible with non-zero bounds within 5000 ms");
+    pngBytes(dataBase64);
+    return dataBase64;
   }
 
   #waitForDebuggerEvent(tabId: string, expectedMethod: string, timeoutMs: number): Promise<unknown> {

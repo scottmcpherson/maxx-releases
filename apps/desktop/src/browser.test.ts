@@ -4,6 +4,7 @@ import {
   MAX_BROWSER_WIDTH,
   MIN_BROWSER_WIDTH,
   browserArtifactDataURL,
+  browserArtifactID,
   clampBrowserWidth,
   loadBrowserWidth,
   maximumBrowserWidth,
@@ -12,6 +13,15 @@ import {
   reorderBrowserTabs,
   shouldShowBrowserContent,
 } from "./browser";
+
+describe("browserArtifactID", () => {
+  it("accepts only durable browser artifact URLs", () => {
+    expect(browserArtifactID("maxx-browser://artifact/c35b1844-c541-461c-a846-a09aea4a15e8"))
+      .toBe("c35b1844-c541-461c-a846-a09aea4a15e8");
+    expect(browserArtifactID("https://example.com/image.png")).toBeNull();
+    expect(browserArtifactID("maxx-browser://artifact/not-a-uuid")).toBeNull();
+  });
+});
 
 describe("browserArtifactDataURL", () => {
   it("turns trusted screenshot bytes into an image source", () => {

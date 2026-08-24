@@ -293,6 +293,7 @@ export interface AgentDelegation {
   status: RuntimeAgentStatus | "needs_attention";
   output?: string;
   detail?: string;
+  artifacts?: RuntimeArtifact[];
   provider?: ChatProvider;
   providerInstanceID?: string;
   model?: string;

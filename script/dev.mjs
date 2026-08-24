@@ -24,6 +24,8 @@ let shutdownPromise = null;
 let changeTimer = null;
 let pendingChange = null;
 let applyingChange = false;
+const staleDevelopmentRendererExitCode = 75;
+let recoveringStaleRenderer = false;
 
 mkdirSync(stateDirectory, { recursive: true });
 
@@ -117,15 +119,43 @@ function startService(name, command, args, restartDelay = 1_000, cwd = root) {
   services.set(name, child);
   writeState();
   child.once("error", (error) => process.stderr.write(`[dev] ${name} failed to start: ${error.message}\n`));
-  child.once("close", () => {
+  child.once("close", (code) => {
     if (services.get(name) === child) services.delete(name);
     writeState();
-    if (!expectedExits.has(child)) scheduleServiceRestart(name, serviceStarters[name], restartDelay);
+    if (expectedExits.has(child)) return;
+    if (name === "electron" && code === staleDevelopmentRendererExitCode) {
+      void recoverStaleRenderer();
+      return;
+    }
+    scheduleServiceRestart(name, serviceStarters[name], restartDelay);
   });
 }
 
+function startRenderer(force = false) {
+  const args = ["--port", String(instance.rendererPort), "--strictPort"];
+  if (force) args.push("--force");
+  startService("renderer", viteBinary, args, 1_000, desktopRoot);
+}
+
+async function recoverStaleRenderer() {
+  if (shuttingDown || recoveringStaleRenderer) return;
+  recoveringStaleRenderer = true;
+  process.stderr.write("[dev] Rebuilding the stale renderer dependency cache before restarting Electron\n");
+  try {
+    await stopService("renderer");
+    startRenderer(true);
+    await waitForHTTP(instance.rendererURL, 30_000);
+    serviceStarters.electron();
+  } catch (error) {
+    process.stderr.write(`[dev] Renderer recovery failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    scheduleServiceRestart("electron", serviceStarters.electron, 1_000);
+  } finally {
+    recoveringStaleRenderer = false;
+  }
+}
+
 const serviceStarters = {
-  renderer: () => startService("renderer", viteBinary, ["--port", String(instance.rendererPort), "--strictPort"], 1_000, desktopRoot),
+  renderer: () => startRenderer(false),
   metro: () => startService("metro", "node", ["script/mobile.mjs", "start"]),
   electron: () => startService("electron", electronBinary, [".", "--dev"], 750, desktopRoot),
 };

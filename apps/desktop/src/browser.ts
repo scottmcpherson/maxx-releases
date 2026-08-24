@@ -146,6 +146,10 @@ export interface BrowserArtifactContent {
   dataBase64: string;
 }
 
+export function browserArtifactID(destination: string): string | null {
+  return /^maxx-browser:\/\/artifact\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(destination)?.[1] ?? null;
+}
+
 export function browserArtifactDataURL(content: BrowserArtifactContent): string {
   if (!/^image\/[a-z0-9.+-]+$/i.test(content.mimeType)) {
     throw new Error("Browser artifact is not an image");

@@ -21,12 +21,14 @@ import {
 } from "electron";
 import { BrowserManager } from "./browser-manager.js";
 import { buildInstanceSettings } from "./build-instance.js";
+import { runChatRegressionSmoke } from "./chat-regression-smoke.js";
 import { ChromeImporter } from "./chrome-importer.js";
 import { ComputerUseHost, computerUseBinaryPath } from "./computer-use-host.js";
 import type {
   BrowserAnnotationSelection,
   BrowserEngineContext,
   BrowserOperation,
+  BrowserOperationResult,
   BrowserViewBounds,
   JsonValue,
   NativeContextMenuAction,
@@ -51,12 +53,28 @@ const developmentRendererURL = configuredDevelopmentRendererURL();
 const appSmoke = process.argv.includes("--app-smoke");
 const browserSmoke = process.argv.includes("--browser-smoke");
 const hermesBrowserSmoke = process.argv.includes("--hermes-browser-smoke");
+const chatRegressionSmoke = process.argv.includes("--chat-regression-smoke");
+const chatRegressionEnforcePerformance = process.argv.includes("--chat-regression-enforce-performance");
+const chatRegressionEnforceCompatibility = process.argv.includes("--chat-regression-enforce-compatibility");
+const chatRegressionProjectID = process.argv.find((argument) => argument.startsWith("--chat-regression-project-id="))
+  ?.slice("--chat-regression-project-id=".length) ?? "";
+const chatRegressionParentThreadID = process.argv.find((argument) => argument.startsWith("--chat-regression-parent-thread-id="))
+  ?.slice("--chat-regression-parent-thread-id=".length) ?? "";
+const chatRegressionShortThreadLabel = process.argv.find((argument) => argument.startsWith("--chat-regression-short-thread-label="))
+  ?.slice("--chat-regression-short-thread-label=".length) ?? "";
+const chatRegressionAttachmentPaths = (() => {
+  const encoded = process.argv.find((argument) => argument.startsWith("--chat-regression-attachments="))
+    ?.slice("--chat-regression-attachments=".length);
+  if (!encoded) return [];
+  const value: unknown = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : [];
+})();
 // Manual, isolated app session used by Computer Use to exercise the real
 // terminal UI without touching the user's normal Maxx workspace.
 const terminalUiSmoke = process.argv.includes("--terminal-ui-smoke");
 const terminalUiProject = process.argv.find((argument) => argument.startsWith("--terminal-ui-project="))
   ?.slice("--terminal-ui-project=".length) || process.cwd();
-const smokeMode = appSmoke || browserSmoke || hermesBrowserSmoke || terminalUiSmoke;
+const smokeMode = appSmoke || browserSmoke || hermesBrowserSmoke || chatRegressionSmoke || terminalUiSmoke;
 const smokeUserData = process.argv.find((argument) => argument.startsWith("--browser-smoke-user-data="))?.slice("--browser-smoke-user-data=".length);
 const BEST_BUY_BENCHMARK = "https://www.bestbuy.com/site/searchpage.jsp?browsedCategory=pcmcat335400050008&id=pcat17071&qp=brand_facet%3DBrand%7EBambu+Lab%5Estorepickupstores_facet%3DStore+Availability+-+In+Store+Pickup%7E885&st=categoryid%24pcmcat335400050008";
 const HERMES_SMOKE_MODEL = "custom:vllm-spark:unsloth/Qwen3.6-35B-A3B-NVFP4";
@@ -103,7 +121,10 @@ let updater: MaxxUpdater | null = null;
 let computerUseHost: ComputerUseHost | null = null;
 let quitting = false;
 let quitCleanupStarted = false;
+let staleDevelopmentRendererRecoveryRequested = false;
+const STALE_DEVELOPMENT_RENDERER_EXIT_CODE = 75;
 const authorizedMedia = new Set<string>();
+const reportedChatRegressionWarnings = new Set<string>();
 // Keep this list aligned with the renderer and Rust validators.
 const supportedAttachmentExtensions = [
   "pdf", "docx", "xlsx", "txt", "md", "markdown", "csv", "json", "zip",
@@ -151,7 +172,14 @@ function isInside(candidate: string, root: string): boolean {
 
 function emitRenderer(event: string, payload: JsonValue): void {
   const window = mainWindow;
-  if (window && !window.isDestroyed()) window.webContents.send(`maxx:event:${event}`, payload);
+  if (!window || window.isDestroyed()) return;
+  const contents = window.webContents;
+  if (contents.isDestroyed() || contents.mainFrame.isDestroyed()) return;
+  try {
+    contents.send(`maxx:event:${event}`, payload);
+  } catch (error) {
+    if (!contents.isDestroyed() && !contents.mainFrame.isDestroyed()) throw error;
+  }
 }
 
 async function initializeUpdater(): Promise<void> {
@@ -304,6 +332,7 @@ function installTray(): void {
 async function createWindow(): Promise<void> {
   const preload = path.join(sourceDirectory, "preload.cjs");
   mainWindow = new BrowserWindow({
+    show: !chatRegressionSmoke,
     width: 1280,
     height: 840,
     minWidth: 900,
@@ -318,9 +347,42 @@ async function createWindow(): Promise<void> {
     event.preventDefault();
     mainWindow?.setTitle(applicationDisplayName);
   });
-  if (appSmoke) {
-    mainWindow.webContents.on("console-message", (_event, level, message) => {
-      if (level >= 2) process.stderr.write(`MAXX_APP_SMOKE_RENDERER ${message}\n`);
+  if (appSmoke || chatRegressionSmoke) {
+    mainWindow.webContents.on("console-message", (details) => {
+      if (details.level === "warning" || details.level === "error") {
+        const message = chatRegressionSmoke && details.message.includes("Content Security Policy directive")
+          ? "media-src blocked a sent attachment data URL"
+          : chatRegressionSmoke && details.message.length > 600
+            ? `${details.message.slice(0, 600)}…`
+            : details.message;
+        if (chatRegressionSmoke && reportedChatRegressionWarnings.has(message)) return;
+        if (chatRegressionSmoke) reportedChatRegressionWarnings.add(message);
+        process.stderr.write(`${chatRegressionSmoke ? "MAXX_CHAT_REGRESSION_RENDERER" : "MAXX_APP_SMOKE_RENDERER"} ${message}\n`);
+      }
+    });
+  }
+  if (development) {
+    mainWindow.webContents.on("console-message", (details) => {
+      if (
+        (details.level !== "warning" && details.level !== "error") ||
+        staleDevelopmentRendererRecoveryRequested ||
+        !(
+          details.message.includes("Failed to fetch dynamically imported module") ||
+          details.message.includes("Importing a module script failed") ||
+          details.message.includes("Outdated Optimize Dep")
+        )
+      ) return;
+      staleDevelopmentRendererRecoveryRequested = true;
+      process.stderr.write(`MAXX_STALE_DEVELOPMENT_RENDERER ${JSON.stringify({ message: details.message })}\n`);
+      quitting = true;
+      browser?.shutdown();
+      runtime?.shutdown();
+      const runtimeExit = runtime?.waitForExit() ?? Promise.resolve(true);
+      const computerUseExit = computerUseHost?.stop() ?? Promise.resolve();
+      void Promise.allSettled([runtimeExit, computerUseExit]).finally(() => {
+        runtime?.terminate();
+        app.exit(STALE_DEVELOPMENT_RENDERER_EXIT_CODE);
+      });
     });
   }
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -330,6 +392,16 @@ async function createWindow(): Promise<void> {
   mainWindow.webContents.on("will-navigate", (event, url) => {
     const allowed = development ? isDevelopmentRendererURL(url) : url.startsWith("file:");
     if (!allowed) event.preventDefault();
+  });
+  mainWindow.webContents.on("render-process-gone", (_event, details) => {
+    if (quitting || details.reason === "clean-exit") return;
+    process.stderr.write(`MAXX_RENDERER_RECOVERY ${JSON.stringify({ reason: details.reason, exitCode: details.exitCode })}\n`);
+    browser?.setVisible(false);
+    const window = mainWindow;
+    setTimeout(() => {
+      if (!window || window !== mainWindow || window.isDestroyed() || window.webContents.isDestroyed()) return;
+      window.webContents.reload();
+    }, 250);
   });
   mainWindow.on("close", (event) => {
     if (quitting) return;
@@ -427,7 +499,9 @@ async function runAppSmoke(): Promise<void> {
   registerMediaProtocol();
   registerIPC();
   installMenu();
-  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => {
+    callback(permission === "clipboard-sanitized-write" && contents === mainWindow?.webContents);
+  });
   await createWindow();
   const deadline = Date.now() + 15_000;
   let state: { bridge: boolean; newChat: boolean; projects: boolean } = { bridge: false, newChat: false, projects: false };
@@ -847,6 +921,27 @@ async function runBrowserSmoke(): Promise<void> {
   const tabId = randomUUID();
   const context: BrowserEngineContext = { sessionId: randomUUID(), actionId: randomUUID(), tabId, controlEpoch: 0, fileRoots: [projectDirectory] };
   const run = (operation: BrowserOperation) => manager.execute({ ...context, actionId: randomUUID() }, operation);
+  const inspectScreenshot = (result: BrowserOperationResult): { width: number; height: number; varied: boolean } => {
+    const encoded = result.artifacts[0]?.dataBase64;
+    if (!encoded) return { width: 0, height: 0, varied: false };
+    const image = nativeImage.createFromBuffer(Buffer.from(encoded, "base64"));
+    if (image.isEmpty()) return { width: 0, height: 0, varied: false };
+    const { width, height } = image.getSize();
+    const bitmap = image.toBitmap();
+    let varied = false;
+    for (let index = 4; index < bitmap.length; index += 4) {
+      if (
+        bitmap[index] !== bitmap[0] ||
+        bitmap[index + 1] !== bitmap[1] ||
+        bitmap[index + 2] !== bitmap[2] ||
+        bitmap[index + 3] !== bitmap[3]
+      ) {
+        varied = true;
+        break;
+      }
+    }
+    return { width, height, varied };
+  };
   const observed: Array<{ url: string; title: string; textLength: number }> = [];
   const observe = async (url: string): Promise<Record<string, JsonValue>> => {
     await run({ operation: "navigate", tabId, url });
@@ -987,6 +1082,50 @@ async function runBrowserSmoke(): Promise<void> {
     }
     manager.closeTab(secondTabId);
     const parallelHiddenTabs = { hiddenFirstScreenshotBytes, visibleSecondScreenshotBytes, hiddenInteraction: hiddenStatus.value };
+    markStage("parallel screenshots with Browser UI hidden");
+    manager.setVisible(false);
+    manager.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    const hiddenSurfaceTabIds = [randomUUID(), randomUUID(), randomUUID()];
+    const hiddenSurfaceRuns = hiddenSurfaceTabIds.map((hiddenTabId) => {
+      const hiddenContext: BrowserEngineContext = {
+        ...context,
+        sessionId: randomUUID(),
+        tabId: hiddenTabId,
+        actionId: randomUUID(),
+      };
+      return (operation: BrowserOperation) => manager.execute(
+        { ...hiddenContext, actionId: randomUUID() },
+        operation,
+      );
+    });
+    await Promise.all(hiddenSurfaceRuns.map((runHidden, index) => runHidden({
+      operation: "open_tab",
+      url: `${fixtureURL}?agent=${index + 1}`,
+    })));
+    await Promise.all(hiddenSurfaceRuns.map((runHidden, index) => runHidden({
+      operation: "wait",
+      tabId: hiddenSurfaceTabIds[index],
+      condition: "document.readyState !== 'loading'",
+      timeoutMs: 15_000,
+    })));
+    const hiddenSurfaceSnapshots = await Promise.all(hiddenSurfaceRuns.map((runHidden, index) => runHidden({
+      operation: "snapshot",
+      tabId: hiddenSurfaceTabIds[index],
+      includeScreenshot: true,
+    })));
+    const hiddenSurfaceScreenshotBytes = hiddenSurfaceSnapshots.map((snapshot) => snapshot.artifacts[0]?.byteLength ?? 0);
+    const hiddenSurfaceVisuals = hiddenSurfaceSnapshots.map(inspectScreenshot);
+    if (
+      hiddenSurfaceScreenshotBytes.some((byteLength) => byteLength <= 0) ||
+      hiddenSurfaceVisuals.some((visual) => visual.width < 100 || visual.height < 100 || !visual.varied) ||
+      hiddenSurfaceSnapshots.some((snapshot) => !String((snapshot.value as Record<string, JsonValue>).visibleText ?? "").includes("Maxx Browser Test"))
+    ) {
+      throw new Error(`Hidden Browser UI screenshots failed: ${JSON.stringify({ hiddenSurfaceScreenshotBytes, hiddenSurfaceVisuals })}`);
+    }
+    for (const hiddenTabId of hiddenSurfaceTabIds) manager.closeTab(hiddenTabId);
+    manager.setBounds({ x: 0, y: 0, width: 1200, height: 800 });
+    manager.setVisible(true);
+    const hiddenBrowserSurface = { screenshotBytes: hiddenSurfaceScreenshotBytes, visuals: hiddenSurfaceVisuals };
     markStage("Google");
     await observe("https://www.google.com/");
     markStage("Facebook");
@@ -1013,7 +1152,7 @@ async function runBrowserSmoke(): Promise<void> {
     );
     const tabLifecycleRecovered = replacement.tabId === replacementTabId;
     if (!tabLifecycleRecovered) throw new Error("browser did not recover after the final tab closed during annotation cleanup");
-    process.stdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, parallelHiddenTabs, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
+    process.stdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, parallelHiddenTabs, hiddenBrowserSurface, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
   } catch (error) {
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
     throw new Error(`${stage}: ${detail}`);
@@ -1234,6 +1373,13 @@ function registerIPC(): void {
         return result.canceled ? null : result.filePaths[0] ?? null;
       }
       case "dialog_open_attachments": {
+        if (chatRegressionSmoke && chatRegressionAttachmentPaths.length > 0) {
+          for (const filePath of chatRegressionAttachmentPaths) {
+            if (!isSupportedAttachmentPath(filePath)) throw new Error(`Invalid chat regression attachment: ${filePath}`);
+            authorizedMedia.add(path.resolve(filePath));
+          }
+          return chatRegressionAttachmentPaths;
+        }
         const result = await dialog.showOpenDialog(mainWindow!, {
           title: "Choose attachments",
           properties: ["openFile", "multiSelections"],
@@ -1314,6 +1460,7 @@ function registerIPC(): void {
         };
       default: {
         if (!RUNTIME_METHODS.has(method)) throw new Error(`IPC method is not allowed: ${method}`);
+        if (chatRegressionSmoke && quitting) return null;
         if (!runtime) throw new Error("Maxx runtime is not ready");
         const value = await runtime.request(method, (params as unknown) as JsonValue);
         if (method === "resolve_media_source" && value && typeof value === "object" && !Array.isArray(value) && typeof value.path === "string") {
@@ -1335,6 +1482,50 @@ else {
     mainWindow.focus();
   });
   app.whenReady().then(async () => {
+    if (chatRegressionSmoke) {
+      let exitCode = 0;
+      try {
+        if (!chatRegressionProjectID || !chatRegressionParentThreadID || !chatRegressionShortThreadLabel) {
+          throw new Error("Chat regression smoke requires project, parent thread, and short-thread arguments");
+        }
+        registerMediaProtocol();
+        registerIPC();
+        installMenu();
+        await createWindow();
+        const report = await runChatRegressionSmoke({
+          window: mainWindow!,
+          projectID: chatRegressionProjectID,
+          parentThreadID: chatRegressionParentThreadID,
+          shortThreadLabel: chatRegressionShortThreadLabel,
+          attachmentCount: chatRegressionAttachmentPaths.length,
+          enforcePerformance: chatRegressionEnforcePerformance,
+          enforceCompatibility: chatRegressionEnforceCompatibility,
+          emitRenderer,
+        });
+        process.stdout.write(`MAXX_CHAT_REGRESSION ${JSON.stringify(report)}\n`);
+      } catch (error) {
+        process.stderr.write(`MAXX_CHAT_REGRESSION_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+        exitCode = 1;
+      }
+      quitting = true;
+      browser?.shutdown();
+      browser = null;
+      mainWindow?.destroy();
+      mainWindow = null;
+      // Let renderer effect cleanup finish its final best-effort IPC calls
+      // before the isolated sidecar rejects them during shutdown.
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      const stoppingRuntime = runtime;
+      stoppingRuntime?.shutdown();
+      stoppingRuntime?.terminate();
+      if (stoppingRuntime && !await stoppingRuntime.waitForExit()) {
+        process.stderr.write("MAXX_CHAT_REGRESSION_FAILED runtime did not exit after verification\n");
+        exitCode = 1;
+      }
+      runtime = null;
+      app.exit(exitCode);
+      return;
+    }
     if (appSmoke) {
       let exitCode = 0;
       try {
@@ -1383,10 +1574,13 @@ else {
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
       const mediaTypes = "mediaTypes" in details ? details.mediaTypes : undefined;
       callback(
-        permission === "media"
-          && contents === mainWindow?.webContents
-          && mediaTypes?.length === 1
-          && mediaTypes[0] === "audio",
+        permission === "clipboard-sanitized-write"
+          || (
+            permission === "media"
+              && contents === mainWindow?.webContents
+              && mediaTypes?.length === 1
+              && mediaTypes[0] === "audio"
+          ),
       );
     });
     if (process.platform === "darwin" && !app.isPackaged) app.dock?.setIcon(nativeImage.createFromPath(path.join(desktopDirectory, "src-tauri", "icons", "128x128.png")));

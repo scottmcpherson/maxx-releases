@@ -1,6 +1,5 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { createPortal } from "react-dom";
-import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
 import { buildTimeline } from "../contract/timeline";
@@ -752,8 +751,10 @@ export function ThreadView({
 }
 
 /**
- * Owns StickToBottom for one thread mount. Hides the viewport until the library
- * has applied its initial bottom snap so long threads never paint at scrollTop=0.
+ * Owns guarded native scrolling for one thread mount. The viewport stays
+ * hidden until its initial bottom snap so long threads never paint at the top.
+ * ResizeObserver mutates scroll position only; it never feeds layout changes
+ * back into React state.
  */
 export function ThreadTimeline({
   projectID,
@@ -795,12 +796,29 @@ export function ThreadTimeline({
   onTextSelection?: (selection: NonNullable<ReturnType<typeof createChatTextSelection>>, rect: DOMRect) => void;
 }) {
   const [ready, setReady] = useState(false);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true);
   const showProviderDiagnostics = useAppStore((state) => state.showProviderDiagnostics);
   const revealAgentActivity = useAppStore((state) => state.revealAgentActivity);
-  // Keep resize instant while the thread is settling (markdown/code layout
-  // still resizing). Smooth stickiness only after that avoids a bounce.
-  const [resizeMode, setResizeMode] = useState<"instant" | "smooth">("instant");
-  const markReady = useMemo(() => () => setReady(true), []);
+
+  const updateAtBottom = useCallback((next: boolean) => {
+    if (isAtBottomRef.current === next) return;
+    isAtBottomRef.current = next;
+    setIsAtBottom(next);
+  }, []);
+  const scrollToBottom = useCallback(() => {
+    const viewport = scrollRef.current;
+    if (!viewport) return;
+    viewport.scrollTop = viewport.scrollHeight;
+    updateAtBottom(true);
+  }, [updateAtBottom]);
+  const handleTimelineScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
+    const viewport = event.currentTarget;
+    const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+    updateAtBottom(distance <= 70);
+  }, [updateAtBottom]);
 
   // Agents referenced by mention rendering inside user bubbles.
   const mentionAgents = useMemo(
@@ -813,17 +831,25 @@ export function ThreadTimeline({
     [rows, showProviderDiagnostics, terminalTurnIDs, turnAgents],
   );
 
+  useLayoutEffect(() => {
+    scrollToBottom();
+    setReady(true);
+  }, [scrollToBottom, threadID]);
+
   useEffect(() => {
-    if (!ready) return;
-    const timer = window.setTimeout(() => setResizeMode("smooth"), 350);
-    return () => window.clearTimeout(timer);
-  }, [ready]);
+    const viewport = scrollRef.current;
+    const content = contentRef.current;
+    if (!viewport || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (isAtBottomRef.current) viewport.scrollTop = viewport.scrollHeight;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [threadID]);
 
   return (
-    <StickToBottom
+    <div
       className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden", !ready && "invisible")}
-      initial="instant"
-      resize={resizeMode}
       role="log"
       onPointerUp={(event) => {
         if (!onTextSelection) return;
@@ -836,8 +862,13 @@ export function ThreadTimeline({
         onTextSelection(chatSelection, range.getBoundingClientRect());
       }}
     >
-      <RevealTimeline whenReady={markReady} />
-      <StickToBottom.Content className="mx-auto flex h-max min-h-full w-[calc(100%-2rem)] max-w-3xl flex-col gap-3 overflow-x-hidden pb-6 pt-2">
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-auto"
+        style={{ scrollbarGutter: "stable both-edges" }}
+        onScroll={handleTimelineScroll}
+      >
+        <div ref={contentRef} className="mx-auto flex h-max min-h-full w-[calc(100%-2rem)] max-w-3xl flex-col gap-3 overflow-x-hidden pb-6 pt-2">
         {rows.map((row) => {
           if (row.kind === "user") {
             const anchored = sideThreadsByMessage?.get(row.messageID) ?? [];
@@ -977,9 +1008,10 @@ export function ThreadTimeline({
           );
         })}
         {rows.length === 0 && <p className="m-auto text-center text-sm text-muted-foreground">Send a message to begin.</p>}
-      </StickToBottom.Content>
-      <ScrollToBottomButton />
-    </StickToBottom>
+        </div>
+      </div>
+      <ScrollToBottomButton isAtBottom={isAtBottom} onScrollToBottom={scrollToBottom} />
+    </div>
   );
 }
 
@@ -1095,40 +1127,16 @@ function SideThreadChip({
   );
 }
 
-/** Waits for the first instant stick-to-bottom, then reveals the viewport. */
-function RevealTimeline({ whenReady }: { whenReady: () => void }) {
-  const { scrollToBottom, scrollRef } = useStickToBottomContext();
-  const revealedRef = useRef(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    const reveal = () => {
-      if (cancelled || revealedRef.current) return;
-      revealedRef.current = true;
-      whenReady();
-    };
-
-    // use-stick-to-bottom's "instant" still schedules via rAF, so content can
-    // paint once at the top. Hide until that snap (or a short fallback) finishes.
-    const result = scrollToBottom({ animation: "instant", ignoreEscapes: true });
-    void Promise.resolve(result).then((stuck) => {
-      if (stuck || scrollRef.current) reveal();
-    });
-    const fallback = window.setTimeout(reveal, 80);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(fallback);
-    };
-  }, [scrollToBottom, scrollRef, whenReady]);
-
-  return null;
-}
-
-function ScrollToBottomButton() {
-  const { isAtBottom, scrollToBottom } = useStickToBottomContext();
+function ScrollToBottomButton({
+  isAtBottom,
+  onScrollToBottom,
+}: {
+  isAtBottom: boolean;
+  onScrollToBottom: () => void;
+}) {
   if (isAtBottom) return null;
   return (
-    <IconButton label="Scroll to bottom" tooltip="Scroll to bottom" className="absolute bottom-3 start-1/2 -translate-x-1/2 rounded-full border border-border bg-card shadow-lg" onClick={() => void scrollToBottom()}>
+    <IconButton label="Scroll to bottom" tooltip="Scroll to bottom" className="absolute bottom-3 start-1/2 -translate-x-1/2 rounded-full border border-border bg-card shadow-lg" onClick={onScrollToBottom}>
       <Icons.arrowDown />
     </IconButton>
   );

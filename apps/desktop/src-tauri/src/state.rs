@@ -82,6 +82,29 @@ pub struct TurnExecutionOutcome {
     pub terminal_state: Option<ProviderTurnTerminalState>,
     pub assistant_text: String,
     pub needs_attention: Option<String>,
+    pub failure_detail: Option<String>,
+    pub artifacts: Vec<RuntimeArtifact>,
+}
+
+pub(crate) fn runtime_error_detail(error: &RuntimeStructuredError) -> String {
+    let mut detail = format!("Provider error `{}`: {}", error.code, error.message);
+    if let Some(extra) = error
+        .detail
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        detail.push_str("\n");
+        detail.push_str(extra.trim());
+    }
+    if let Some(action) = error
+        .suggested_action
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        detail.push_str("\nSuggested action: ");
+        detail.push_str(action.trim());
+    }
+    detail
 }
 
 pub fn workspace_path() -> PathBuf {
@@ -229,6 +252,8 @@ impl AppState {
         let mut assistant_source_event: Option<Uuid> = None;
         let mut terminal_state: Option<ProviderTurnTerminalState> = None;
         let mut needs_attention: Option<String> = None;
+        let mut failure_detail: Option<String> = None;
+        let mut artifacts = Vec::<RuntimeArtifact>::new();
 
         loop {
             let next = if needs_attention.is_some() {
@@ -262,6 +287,14 @@ impl AppState {
             }
             if event.kind.is(RuntimeEventKind::TURN_TERMINAL) {
                 terminal_state = event.payload.terminal_state;
+            }
+            if let Some(error) = event.payload.error.as_ref() {
+                failure_detail = Some(runtime_error_detail(error));
+            }
+            for artifact in event.payload.artifacts.iter().flatten() {
+                if !artifacts.iter().any(|existing| existing.id == artifact.id) {
+                    artifacts.push(artifact.clone());
+                }
             }
             if let Some(request_id) = event.request_id {
                 self.runtime.register_route(request_id, provider).await;
@@ -383,6 +416,8 @@ impl AppState {
             terminal_state,
             assistant_text,
             needs_attention,
+            failure_detail,
+            artifacts,
         }
     }
 }

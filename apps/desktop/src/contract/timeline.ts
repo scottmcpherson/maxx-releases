@@ -9,6 +9,7 @@ import {
   ProviderRuntimeEvent,
   ProviderTurnTerminalState,
   RuntimeEventPayload,
+  RuntimeItemState,
 } from "./types";
 import type { AgentRun } from "./agentActivity";
 
@@ -198,7 +199,7 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
       }
     }
   }
-  return items.map((item) => {
+  const finalized = items.map((item) => {
     if (item.type !== "card") return item;
     const terminalState = terminalStateByTurn.get(item.turnID);
     if (!terminalState) return item;
@@ -208,7 +209,7 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
       return item;
     }
 
-    const closedState = terminalState === "completed"
+    const closedState: RuntimeItemState = terminalState === "completed"
       ? "completed"
       : terminalState === "failed"
         ? "failed"
@@ -222,6 +223,26 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
           ...item.event.payload,
           state: closedState,
           tool: tool ? { ...tool, state: closedState } : undefined,
+        },
+      },
+    };
+  });
+  const seenArtifacts = new Set<string>();
+  return finalized.map((item) => {
+    if (item.type !== "card" || !item.event.payload.artifacts?.length) return item;
+    const artifacts = item.event.payload.artifacts.filter((artifact) => {
+      if (seenArtifacts.has(artifact.id)) return false;
+      seenArtifacts.add(artifact.id);
+      return true;
+    });
+    if (artifacts.length === item.event.payload.artifacts.length) return item;
+    return {
+      ...item,
+      event: {
+        ...item.event,
+        payload: {
+          ...item.event.payload,
+          artifacts: artifacts.length > 0 ? artifacts : undefined,
         },
       },
     };

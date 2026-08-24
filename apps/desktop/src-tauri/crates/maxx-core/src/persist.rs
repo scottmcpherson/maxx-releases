@@ -166,6 +166,8 @@ pub struct AgentDelegation {
     pub output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub artifacts: Vec<crate::contract::RuntimeArtifact>,
     pub provider: ChatProvider,
     #[serde(rename = "providerInstanceID")]
     pub provider_instance_id: Uuid,

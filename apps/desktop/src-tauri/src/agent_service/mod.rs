@@ -10,7 +10,7 @@ use crate::commands::{agent_name_map, prepare_agent_turn};
 use crate::engine::TurnRequest;
 use crate::events::{emit, EventSink};
 use crate::host_tools::HostToolAccess;
-use crate::state::{AppState, TurnExecutionOutcome};
+use crate::state::{runtime_error_detail, AppState, TurnExecutionOutcome};
 use maxx_core::contract::{AppleDate, ChatProvider, ProviderTurnTerminalState, RuntimeEventKind};
 use maxx_core::persist::{
     AgentDefinition, AgentDelegation, AgentDelegationStatus, ChatSurface, ChatThread,
@@ -61,8 +61,15 @@ pub struct AgentAvailabilityView {
 #[derive(Debug, Clone, Serialize)]
 pub struct WaitForAgentsView {
     pub agents: Vec<AgentDelegationView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<maxx_core::contract::RuntimeArtifact>,
     #[serde(rename = "timedOut")]
     pub timed_out: bool,
+}
+
+pub(super) struct AgentArtifactImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Coordinator-visible delegation state. The durable record contains the
@@ -81,6 +88,8 @@ pub struct AgentDelegationView {
     pub output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<maxx_core::contract::RuntimeArtifact>,
     pub provider: ChatProvider,
     #[serde(rename = "providerInstanceID")]
     pub provider_instance_id: Uuid,
@@ -114,6 +123,10 @@ impl From<&AgentDelegation> for AgentDelegationView {
             status: delegation.status,
             output: delegation.output.clone(),
             detail: delegation.detail.clone(),
+            // Artifact delivery is operation-specific. Generic lifecycle
+            // acknowledgements (especially send_to_agent) must not replay
+            // screenshots from earlier attempts into the parent timeline.
+            artifacts: Vec::new(),
             provider: delegation.provider,
             provider_instance_id: delegation.provider_instance_id,
             model: delegation.model.clone(),
@@ -322,6 +335,7 @@ impl AgentDelegationService {
                 status: AgentDelegationStatus::Running,
                 output: None,
                 detail: None,
+                artifacts: Vec::new(),
                 provider: agent.provider,
                 provider_instance_id,
                 model: agent.model.clone(),
@@ -363,7 +377,7 @@ impl AgentDelegationService {
     ) -> Result<AgentDelegationView, String> {
         let app = self.app()?;
         let workspace = app.workspace.lock().await;
-        owned_delegation(&workspace, scope, delegation_id).map(AgentDelegationView::from)
+        owned_delegation(&workspace, scope, delegation_id).map(view_with_latest_artifact)
     }
 
     pub async fn wait_for_agents(
@@ -378,26 +392,17 @@ impl AgentDelegationService {
         loop {
             let agents = self.read_many(scope, &delegation_ids).await?;
             if agents.iter().all(|agent| agent.status.is_terminal()) {
-                return Ok(WaitForAgentsView {
-                    agents: agents.iter().map(AgentDelegationView::from).collect(),
-                    timed_out: false,
-                });
+                return Ok(wait_view(&agents, false));
             }
             if Instant::now() >= deadline {
-                return Ok(WaitForAgentsView {
-                    agents: agents.iter().map(AgentDelegationView::from).collect(),
-                    timed_out: true,
-                });
+                return Ok(wait_view(&agents, true));
             }
             if tokio::time::timeout_at(deadline, updates.changed())
                 .await
                 .is_err()
             {
                 let agents = self.read_many(scope, &delegation_ids).await?;
-                return Ok(WaitForAgentsView {
-                    agents: agents.iter().map(AgentDelegationView::from).collect(),
-                    timed_out: true,
-                });
+                return Ok(wait_view(&agents, true));
             }
         }
     }
@@ -473,6 +478,9 @@ impl AgentDelegationService {
             delegation.status = AgentDelegationStatus::Running;
             delegation.output = None;
             delegation.detail = Some("Follow-up attempt started.".into());
+            // output and artifacts describe the current attempt. Historical
+            // screenshots remain durable on the child thread's runtime events.
+            delegation.artifacts.clear();
             delegation.terminal_state = None;
             delegation.needs_attention = None;
             delegation.attempt = delegation.attempt.saturating_add(1);
@@ -635,6 +643,41 @@ impl AgentDelegationService {
             .collect()
     }
 
+    async fn artifact_images(
+        &self,
+        scope: &AgentScope,
+        ids: &[Uuid],
+    ) -> Result<Vec<AgentArtifactImage>, String> {
+        let app = self.app()?;
+        let artifacts = {
+            let workspace = app.workspace.lock().await;
+            let mut seen = HashSet::new();
+            let mut artifacts = Vec::new();
+            for id in ids {
+                let delegation = owned_delegation(&workspace, scope, *id)?;
+                if let Some(artifact) =
+                    latest_image_artifact(delegation).filter(|artifact| seen.insert(artifact.id))
+                {
+                    artifacts.push(artifact);
+                }
+            }
+            artifacts
+        };
+        Ok(artifacts
+            .into_iter()
+            .filter_map(|artifact| {
+                app.browser
+                    .artifacts
+                    .read_persisted_image(artifact.id, &artifact.mime_type, artifact.byte_length)
+                    .ok()
+                    .map(|bytes| AgentArtifactImage {
+                        mime_type: artifact.mime_type,
+                        bytes,
+                    })
+            })
+            .collect())
+    }
+
     async fn reconcile_after_restart(&self) {
         let Ok(app) = self.app() else { return };
         let mut changed = Vec::new();
@@ -688,6 +731,41 @@ impl AgentDelegationService {
             .get()
             .and_then(Weak::upgrade)
             .ok_or("Agent service is not attached to Maxx.".into())
+    }
+}
+
+fn latest_image_artifact(
+    delegation: &AgentDelegation,
+) -> Option<maxx_core::contract::RuntimeArtifact> {
+    delegation
+        .artifacts
+        .iter()
+        .rev()
+        .find(|artifact| artifact.mime_type.starts_with("image/"))
+        .cloned()
+}
+
+fn view_with_latest_artifact(delegation: &AgentDelegation) -> AgentDelegationView {
+    let mut view = AgentDelegationView::from(delegation);
+    view.artifacts = latest_image_artifact(delegation).into_iter().collect();
+    view
+}
+
+fn wait_view(agents: &[AgentDelegation], timed_out: bool) -> WaitForAgentsView {
+    let artifacts = if timed_out {
+        Vec::new()
+    } else {
+        let mut seen = HashSet::new();
+        agents
+            .iter()
+            .filter_map(latest_image_artifact)
+            .filter(|artifact| seen.insert(artifact.id))
+            .collect()
+    };
+    WaitForAgentsView {
+        agents: agents.iter().map(AgentDelegationView::from).collect(),
+        artifacts,
+        timed_out,
     }
 }
 
@@ -864,6 +942,15 @@ fn apply_outcome(delegation: &mut AgentDelegation, outcome: TurnExecutionOutcome
     let was_cancelled = delegation.status == AgentDelegationStatus::Cancelled;
     delegation.output = (!outcome.assistant_text.is_empty()).then_some(outcome.assistant_text);
     delegation.terminal_state = outcome.terminal_state;
+    for artifact in outcome.artifacts {
+        if !delegation
+            .artifacts
+            .iter()
+            .any(|existing| existing.id == artifact.id)
+        {
+            delegation.artifacts.push(artifact);
+        }
+    }
     delegation.updated_at = AppleDate::now();
     if was_cancelled {
         delegation.status = AgentDelegationStatus::Cancelled;
@@ -888,7 +975,9 @@ fn apply_outcome(delegation: &mut AgentDelegation, outcome: TurnExecutionOutcome
         }
     };
     delegation.detail = match outcome.terminal_state {
-        Some(ProviderTurnTerminalState::Failed) | None => Some("Agent turn failed.".into()),
+        Some(ProviderTurnTerminalState::Failed) | None => outcome
+            .failure_detail
+            .or_else(|| Some("Agent turn failed without a provider error detail.".into())),
         Some(ProviderTurnTerminalState::Interrupted) => Some("Agent turn was interrupted.".into()),
         _ => None,
     };
@@ -902,18 +991,61 @@ fn reconcile_delegation(delegation: &mut AgentDelegation, child: Option<&ChatThr
         delegation.updated_at = AppleDate::now();
         return;
     };
+    let latest_turn_id = child
+        .last_turn_id
+        .or_else(|| child.runtime_events.last().map(|event| event.turn_id));
     let terminal = child
         .runtime_events
         .iter()
         .rev()
-        .find(|event| event.kind.is(RuntimeEventKind::TURN_TERMINAL))
+        .find(|event| {
+            latest_turn_id.is_some_and(|turn_id| event.turn_id == turn_id)
+                && event.kind.is(RuntimeEventKind::TURN_TERMINAL)
+        })
         .and_then(|event| event.payload.terminal_state);
+    let latest_event_ids = child
+        .runtime_events
+        .iter()
+        .filter(|event| latest_turn_id.is_some_and(|turn_id| event.turn_id == turn_id))
+        .map(|event| event.id)
+        .collect::<HashSet<_>>();
     delegation.output = child
         .messages
         .iter()
         .rev()
-        .find(|message| message.role == maxx_core::persist::ChatRole::Assistant)
+        .find(|message| {
+            message.role == maxx_core::persist::ChatRole::Assistant
+                && message
+                    .source_event_id
+                    .is_some_and(|event_id| latest_event_ids.contains(&event_id))
+        })
+        .or_else(|| {
+            if child.last_turn_id.is_none() {
+                child
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == maxx_core::persist::ChatRole::Assistant)
+            } else {
+                None
+            }
+        })
         .map(|message| message.content.clone());
+    delegation.artifacts.clear();
+    for artifact in child
+        .runtime_events
+        .iter()
+        .filter(|event| latest_turn_id.is_some_and(|turn_id| event.turn_id == turn_id))
+        .flat_map(|event| event.payload.artifacts.iter().flatten())
+    {
+        if !delegation
+            .artifacts
+            .iter()
+            .any(|existing| existing.id == artifact.id)
+        {
+            delegation.artifacts.push(artifact.clone());
+        }
+    }
     delegation.terminal_state = terminal;
     delegation.updated_at = AppleDate::now();
     if child.interaction_requests.iter().any(|request| {
@@ -941,7 +1073,19 @@ fn reconcile_delegation(delegation: &mut AgentDelegation, child: Option<&ChatThr
         }
         Some(ProviderTurnTerminalState::Failed) => {
             delegation.status = AgentDelegationStatus::Failed;
-            delegation.detail = Some("Agent turn failed before Maxx exited.".into());
+            delegation.detail = child
+                .runtime_events
+                .iter()
+                .rev()
+                .filter(|event| latest_turn_id.is_some_and(|turn_id| event.turn_id == turn_id))
+                .find_map(|event| event.payload.error.as_ref())
+                .map(runtime_error_detail)
+                .or_else(|| {
+                    Some(
+                        "Agent turn failed before Maxx exited without a provider error detail."
+                            .into(),
+                    )
+                });
             delegation.needs_attention = None;
         }
         Some(ProviderTurnTerminalState::Interrupted) | None => {
@@ -956,7 +1100,7 @@ fn reconcile_delegation(delegation: &mut AgentDelegation, child: Option<&ChatThr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maxx_core::contract::{ProviderRuntimeEvent, RuntimeEventPayload};
+    use maxx_core::contract::{ProviderRuntimeEvent, RuntimeArtifact, RuntimeEventPayload};
     use maxx_core::persist::{ChatMessage, ChatRole};
 
     #[test]
@@ -1022,6 +1166,7 @@ mod tests {
             status: AgentDelegationStatus::Running,
             output: None,
             detail: None,
+            artifacts: Vec::new(),
             provider: agent.provider,
             provider_instance_id: agent.provider.default_instance_id(),
             model: agent.model,
@@ -1059,6 +1204,8 @@ mod tests {
                 terminal_state: Some(ProviderTurnTerminalState::Cancelled),
                 assistant_text: String::new(),
                 needs_attention: Some("provider requested input".into()),
+                failure_detail: None,
+                artifacts: Vec::new(),
             },
         );
         assert_eq!(delegation.status, AgentDelegationStatus::NeedsAttention);
@@ -1075,9 +1222,130 @@ mod tests {
                 terminal_state: Some(ProviderTurnTerminalState::Completed),
                 assistant_text: "late output".into(),
                 needs_attention: None,
+                failure_detail: None,
+                artifacts: Vec::new(),
             },
         );
         assert_eq!(delegation.status, AgentDelegationStatus::Cancelled);
+
+        let screenshot = RuntimeArtifact {
+            id: Uuid::new_v4(),
+            uri: "maxx-browser://artifact/test".into(),
+            mime_type: "image/png".into(),
+            byte_length: 128,
+            title: Some("Agent screenshot".into()),
+        };
+        delegation.status = AgentDelegationStatus::Running;
+        apply_outcome(
+            &mut delegation,
+            TurnExecutionOutcome {
+                terminal_state: Some(ProviderTurnTerminalState::Failed),
+                assistant_text: "I captured the app before the provider failed.".into(),
+                needs_attention: None,
+                failure_detail: Some(
+                    "Provider error `provider.unavailable`: Endpoint is unavailable.".into(),
+                ),
+                artifacts: vec![screenshot.clone()],
+            },
+        );
+        assert_eq!(delegation.status, AgentDelegationStatus::Failed);
+        assert_eq!(
+            delegation.detail.as_deref(),
+            Some("Provider error `provider.unavailable`: Endpoint is unavailable.")
+        );
+        assert_eq!(delegation.artifacts, vec![screenshot]);
+        let public = serde_json::to_value(AgentDelegationView::from(&delegation)).unwrap();
+        assert!(public.get("artifacts").is_none());
+
+        let newest_screenshot = RuntimeArtifact {
+            id: Uuid::new_v4(),
+            uri: "maxx-browser://artifact/newest".into(),
+            mime_type: "image/png".into(),
+            byte_length: 256,
+            title: Some("Newest screenshot".into()),
+        };
+        delegation.artifacts.push(newest_screenshot.clone());
+        assert_eq!(latest_image_artifact(&delegation), Some(newest_screenshot));
+        let read_view = serde_json::to_value(view_with_latest_artifact(&delegation)).unwrap();
+        assert_eq!(read_view["artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(read_view["artifacts"][0]["title"], "Newest screenshot");
+        let completed_wait = serde_json::to_value(wait_view(&[delegation.clone()], false)).unwrap();
+        assert_eq!(completed_wait["artifacts"].as_array().unwrap().len(), 1);
+        assert!(completed_wait["agents"][0].get("artifacts").is_none());
+        let timed_out_wait = serde_json::to_value(wait_view(&[delegation.clone()], true)).unwrap();
+        assert!(timed_out_wait.get("artifacts").is_none());
+    }
+
+    #[test]
+    fn restart_reconciliation_keeps_only_the_latest_turn_artifacts() {
+        let old_turn = Uuid::new_v4();
+        let current_turn = Uuid::new_v4();
+        let old_screenshot = RuntimeArtifact {
+            id: Uuid::new_v4(),
+            uri: "maxx-browser://artifact/old".into(),
+            mime_type: "image/png".into(),
+            byte_length: 100,
+            title: Some("Old screenshot".into()),
+        };
+        let current_screenshot = RuntimeArtifact {
+            id: Uuid::new_v4(),
+            uri: "maxx-browser://artifact/current".into(),
+            mime_type: "image/png".into(),
+            byte_length: 200,
+            title: Some("Current screenshot".into()),
+        };
+        let mut child = ChatThread::new("Child".into(), ChatProvider::Codex, "default".into());
+        child.last_turn_id = Some(current_turn);
+        for (sequence, turn_id, artifact) in [
+            (1, old_turn, old_screenshot.clone()),
+            (2, current_turn, current_screenshot.clone()),
+        ] {
+            child.runtime_events.push(ProviderRuntimeEvent {
+                schema_version: 1,
+                id: Uuid::new_v4(),
+                provider_instance_id: ChatProvider::Codex.default_instance_id(),
+                thread_id: child.id,
+                turn_id,
+                item_id: None,
+                request_id: None,
+                sequence,
+                occurred_at: AppleDate::now(),
+                kind: RuntimeEventKind::tool(),
+                payload: RuntimeEventPayload {
+                    artifacts: Some(vec![artifact]),
+                    ..Default::default()
+                },
+                native_reference: None,
+            });
+        }
+        let now = AppleDate::now();
+        let mut delegation = AgentDelegation {
+            id: Uuid::new_v4(),
+            agent_id: Uuid::new_v4(),
+            child_thread_id: child.id,
+            task: "Continue".into(),
+            status: AgentDelegationStatus::Running,
+            output: None,
+            detail: None,
+            artifacts: vec![old_screenshot],
+            provider: ChatProvider::Codex,
+            provider_instance_id: ChatProvider::Codex.default_instance_id(),
+            model: "default".into(),
+            effort: None,
+            speed: None,
+            agent_name: "Agent".into(),
+            agent_instructions: String::new(),
+            terminal_state: None,
+            needs_attention: None,
+            attempt: 2,
+            parent_turn_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        reconcile_delegation(&mut delegation, Some(&child));
+
+        assert_eq!(delegation.artifacts, vec![current_screenshot]);
     }
 
     #[test]

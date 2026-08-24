@@ -163,7 +163,7 @@ pub fn normalize(
     if object.contains_key("fixture") {
         return Ok(Vec::new());
     }
-    match provider {
+    let mut drafts = match provider {
         ChatProvider::Codex => normalize_codex(object, state),
         ChatProvider::Claude => normalize_claude(object, state),
         ChatProvider::Grok
@@ -173,6 +173,27 @@ pub fn normalize(
         | ChatProvider::Omp => normalize_acp(object, provider, state),
         ChatProvider::Opencode => normalize_opencode(object, state),
         ChatProvider::Pi => normalize_pi(object, state),
+    }?;
+    promote_tool_output_artifacts(&mut drafts);
+    Ok(drafts)
+}
+
+/// Every harness ultimately projects completed tool calls into the same
+/// runtime payload. Recover durable browser artifact references from that
+/// canonical output here so a provider adapter cannot accidentally make a
+/// successful screenshot invisible to the timeline.
+fn promote_tool_output_artifacts(drafts: &mut [ProviderEventDraft]) {
+    for draft in drafts {
+        let ProviderEventDraft::Payload { kind, payload, .. } = draft else {
+            continue;
+        };
+        if !kind.is(RuntimeEventKind::TOOL) || payload.artifacts.is_some() {
+            continue;
+        }
+        let Some(output) = payload.tool.as_ref().and_then(|tool| tool.output.as_ref()) else {
+            continue;
+        };
+        payload.artifacts = tool_result_artifacts(Some(&Value::String(output.clone())));
     }
 }
 
@@ -879,7 +900,6 @@ fn normalize_claude(
                             .tool_names
                             .remove(index)
                             .unwrap_or_else(|| "Tool".into());
-                        state.tool_names.remove(&native_item_id);
                         events.push(payload_draft(
                             RuntimeEventKind::tool(),
                             Some(native_item_id),
@@ -912,6 +932,53 @@ fn normalize_claude(
                         Some(reference),
                     ));
                 }
+            }
+        }
+        "user" => {
+            let Some(blocks) = object
+                .get("message")
+                .and_then(Value::as_object)
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+            else {
+                return Ok(events);
+            };
+            for block in blocks.iter().filter_map(Value::as_object) {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(tool_use_id) = s(block, &["tool_use_id"]) else {
+                    continue;
+                };
+                let name = state
+                    .tool_names
+                    .remove(&tool_use_id)
+                    .unwrap_or_else(|| "Tool".into());
+                let content = block.get("content");
+                let output = content_text(content);
+                let item_state = if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    RuntimeItemState::Failed
+                } else {
+                    RuntimeItemState::Completed
+                };
+                events.push(payload_draft(
+                    RuntimeEventKind::tool(),
+                    Some(tool_use_id),
+                    None,
+                    RuntimeEventPayload {
+                        title: Some(name.clone()),
+                        state: Some(item_state),
+                        tool: Some(RuntimeToolCall {
+                            name,
+                            input: None,
+                            output,
+                            state: item_state,
+                        }),
+                        artifacts: tool_result_artifacts(content),
+                        ..Default::default()
+                    },
+                    Some(reference.clone()),
+                ));
             }
         }
         "assistant" => {
@@ -2288,6 +2355,7 @@ fn normalize_opencode(
                     .unwrap_or(&empty);
                 let name = s(part, &["tool"]).unwrap_or_else(|| "Tool".into());
                 let state_value = runtime_state(s(tool_state, &["status"]).as_deref());
+                let output = tool_state.get("output");
                 return Ok(vec![payload_draft(
                     RuntimeEventKind::tool(),
                     part_id,
@@ -2298,9 +2366,10 @@ fn normalize_opencode(
                         tool: Some(RuntimeToolCall {
                             name,
                             input: json_string(tool_state.get("input")),
-                            output: json_string(tool_state.get("output")),
+                            output: json_string(output),
                             state: state_value,
                         }),
+                        artifacts: tool_result_artifacts(output),
                         ..Default::default()
                     },
                     Some(reference),
