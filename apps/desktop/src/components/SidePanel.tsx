@@ -18,7 +18,8 @@ import {
   reorderSidePanelTabs,
   type SidePanelTab,
 } from "../sidePanelTabs";
-import { useAppStore } from "../store/appStore";
+import { threadPresentationKey, useAppStore } from "../store/appStore";
+import { buildThreadPresentation } from "../store/threadPresentation";
 import { appendChatTextSelection } from "../sideChat";
 import { beginWindowDrag } from "../windowDrag";
 import { hasSubagentActivity } from "../contract/agentActivity";
@@ -112,7 +113,10 @@ export function SidePanel({
   const workspace = useAppStore((state) => state.workspace);
   const remoteSessions = useAppStore((state) => state.remoteSessions);
   const selectedHostID = useAppStore((state) => state.selectedHostID);
+  const selectedPresentation = useAppStore((state) =>
+    state.threadPresentations[threadPresentationKey(selectedHostID, threadID)]);
   const selectedProjectID = useAppStore((state) => state.selectedProjectID);
+  const hydrateThread = useAppStore((state) => state.hydrateThread);
   const projectWorkspace = useMemo(() => {
     if (!selectedHostID || selectedHostID === "local") return workspace;
     return remoteSessions.find((session) => session.host.id === selectedHostID)?.workspace ?? workspace;
@@ -125,10 +129,21 @@ export function SidePanel({
     () => project?.threads.filter((candidate) => candidate.parentThreadID === threadID && !candidate.agentID) ?? [],
     [project, threadID],
   );
-  const thread = useMemo(
+  const threadSnapshot = useMemo(
     () => project?.threads.find((candidate) => candidate.id === threadID),
     [project, threadID],
   );
+  const fallbackPresentation = useMemo(
+    () => threadSnapshot ? buildThreadPresentation(threadSnapshot) : undefined,
+    [threadSnapshot],
+  );
+  const presentation = selectedPresentation ?? fallbackPresentation;
+  const thread = useMemo(() => threadSnapshot && presentation ? {
+    ...threadSnapshot,
+    runtimeEvents: presentation.events,
+    interactionRequests: presentation.interactionRequests,
+    providerSessionID: presentation.providerSessionID,
+  } : threadSnapshot, [presentation, threadSnapshot]);
   const managedChildThreads = useMemo(() => {
     const childIDs = new Set(thread?.delegations?.map((delegation) => delegation.childThreadID) ?? []);
     return project?.threads.filter((candidate) => childIDs.has(candidate.id)) ?? [];
@@ -157,6 +172,13 @@ export function SidePanel({
   const [importingChrome, setImportingChrome] = useState(false);
   const [importDismissed, setImportDismissed] = useState(false);
   const [selectedAgentRunID, setSelectedAgentRunID] = useState<string | null>(null);
+  const selectAgentRun = useCallback((displayID: string | null) => {
+    setSelectedAgentRunID(displayID);
+    if (!displayID?.startsWith("maxx:") || !project) return;
+    const delegationID = displayID.slice("maxx:".length);
+    const childThreadID = thread?.delegations?.find((delegation) => delegation.id === delegationID)?.childThreadID;
+    if (childThreadID) void hydrateThread(project.id, childThreadID, selectedHostID);
+  }, [hydrateThread, project, selectedHostID, thread?.delegations]);
   const selectedRef = useRef<string | null>(null);
   const pendingNavigationRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -204,10 +226,10 @@ export function SidePanel({
 
   useEffect(() => {
     if (pendingAgentActivityReveal?.threadID !== threadID) return;
-    setSelectedAgentRunID(pendingAgentActivityReveal.runID ?? null);
+    selectAgentRun(pendingAgentActivityReveal.runID ?? null);
     selectAgentsTab();
     consumeAgentActivityReveal(threadID);
-  }, [consumeAgentActivityReveal, pendingAgentActivityReveal, selectAgentsTab, threadID]);
+  }, [consumeAgentActivityReveal, pendingAgentActivityReveal, selectAgentRun, selectAgentsTab, threadID]);
 
   useEffect(() => {
     if ((!terminalMode && selectedTabID) || !annotationMode) return;
@@ -928,12 +950,12 @@ export function SidePanel({
       {selectedPanelTab?.type === "agents" && thread && (
         <AgentActivityView
           provider={thread.provider}
-          events={thread.runtimeEvents}
+          events={presentation?.events ?? thread.runtimeEvents}
           delegations={thread.delegations}
           agents={projectWorkspace?.agents}
           childThreads={managedChildThreads}
           selectedRunID={selectedAgentRunID}
-          onSelectedRunIDChange={setSelectedAgentRunID}
+          onSelectedRunIDChange={selectAgentRun}
         />
       )}
     </aside>

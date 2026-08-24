@@ -1,8 +1,8 @@
 import { useMemo, useRef, useState } from "react";
-import { buildTimeline } from "../contract/timeline";
 import { AgentDefinition, ChatProject, ChatThread } from "../contract/types";
 import { mentionedAgents } from "../mentions";
-import { useAppStore } from "../store/appStore";
+import { threadPresentationKey, useAppStore } from "../store/appStore";
+import { buildThreadPresentation } from "../store/threadPresentation";
 import { beginWindowDrag } from "../windowDrag";
 import { AgentAvatar } from "./AgentAvatar";
 import { Icons } from "./Icons";
@@ -39,14 +39,25 @@ export function SideThreadPanel({
   const removeQueuedMessage = useAppStore((state) => state.removeQueuedMessage);
   const cancelActiveTurn = useAppStore((state) => state.cancelActiveTurn);
   const resolveRequest = useAppStore((state) => state.resolveRequest);
+  const selectedHostID = useAppStore((state) => state.selectedHostID);
+  const selectedPresentation = useAppStore((state) =>
+    state.threadPresentations[threadPresentationKey(selectedHostID, thread.id)]);
 
   const agents = useMemo(() => workspace?.agents ?? [], [workspace]);
-  const timeline = useMemo(() => buildTimeline(thread.runtimeEvents), [thread]);
+  const fallbackPresentation = useMemo(() => buildThreadPresentation(thread), [thread]);
+  const presentation = selectedPresentation ?? fallbackPresentation;
+  const presentedThread = useMemo(() => ({
+    ...thread,
+    runtimeEvents: presentation.events,
+    interactionRequests: presentation.interactionRequests,
+    providerSessionID: presentation.providerSessionID,
+  }), [presentation, thread]);
+  const timeline = presentation.timeline;
   const terminalTurnIDs = useMemo(
-    () => new Set(timeline.filter((item) => item.type === "terminal").map((item) => item.turnID)),
-    [timeline],
+    () => new Set(presentation.terminalTurnIDs),
+    [presentation],
   );
-  const rows = useMemo(() => buildRows(thread, timeline), [thread, timeline]);
+  const rows = useMemo(() => buildRows(presentedThread, timeline), [presentedThread, timeline]);
   const isRunning = !!activeTurns[thread.id];
   const queuedMessages = queuedMessagesByThread[thread.id] ?? [];
   const queueActionPending = !!sendingMessageByThread[thread.id];
@@ -56,8 +67,8 @@ export function SideThreadPanel({
   // source event, the live/latest turn via the thread's current agent.
   const turnAgents = useMemo(() => {
     const map = new Map<string, AgentDefinition>();
-    const turnByEventID = new Map(thread.runtimeEvents.map((event) => [event.id, event.turnID]));
-    for (const message of thread.messages) {
+    const turnByEventID = new Map(presentedThread.runtimeEvents.map((event) => [event.id, event.turnID]));
+    for (const message of presentedThread.messages) {
       if (message.role !== "assistant" || !message.agentID || !message.sourceEventID) continue;
       const turnID = turnByEventID.get(message.sourceEventID);
       const agent = agentsByID.get(message.agentID);
@@ -65,11 +76,11 @@ export function SideThreadPanel({
     }
     const activeTurnID = activeTurns[thread.id];
     if (activeTurnID && currentAgent) map.set(activeTurnID, currentAgent);
-    if (thread.lastTurnID && currentAgent && !map.has(thread.lastTurnID)) {
-      map.set(thread.lastTurnID, currentAgent);
+    if (presentedThread.lastTurnID && currentAgent && !map.has(presentedThread.lastTurnID)) {
+      map.set(presentedThread.lastTurnID, currentAgent);
     }
     return map;
-  }, [activeTurns, agentsByID, currentAgent, thread]);
+  }, [activeTurns, agentsByID, currentAgent, presentedThread]);
 
   const participants = useMemo(() => {
     const seen = new Map<string, AgentDefinition>();
@@ -81,14 +92,14 @@ export function SideThreadPanel({
   // Turn start times for byline timestamps.
   const turnTimes = useMemo(() => {
     const map = new Map<string, number>();
-    for (const event of thread.runtimeEvents) {
+    for (const event of presentedThread.runtimeEvents) {
       const existing = map.get(event.turnID);
       if (existing === undefined || event.occurredAt < existing) {
         map.set(event.turnID, event.occurredAt);
       }
     }
     return map;
-  }, [thread]);
+  }, [presentedThread]);
 
   const [draft, setDraft] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -106,7 +117,7 @@ export function SideThreadPanel({
 
   const resolvedStatus = (requestID: string | undefined): string | null => {
     if (!requestID) return null;
-    const record = thread.interactionRequests.find((request) => request.id === requestID);
+    const record = presentedThread.interactionRequests.find((request) => request.id === requestID);
     return record && record.status !== "pending" ? record.status : null;
   };
 

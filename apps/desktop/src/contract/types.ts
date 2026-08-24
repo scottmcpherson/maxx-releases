@@ -255,6 +255,21 @@ export interface ChatMessage {
   agentID?: string;
 }
 
+/** Canonical durable state admitted by one prompt without reloading the workspace. */
+export interface PromptAdmission {
+  turnID: string;
+  messages: ChatMessage[];
+  updatedAt: number;
+}
+
+export interface ThreadReconciliation {
+  messages: ChatMessage[];
+  updatedAt: number;
+  lastTurnID?: string | null;
+  providerSessionID?: string | null;
+  interactionRequests: RuntimeInteractionRecord[];
+}
+
 export interface ChatTextSelection {
   id: string;
   text: string;

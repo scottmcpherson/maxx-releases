@@ -5,9 +5,7 @@ on:
   pull_request:
     paths:
       - "apps/desktop/electron/**"
-      - "apps/desktop/src/components/**"
-      - "apps/desktop/src/contract/**"
-      - "apps/desktop/src/store/**"
+      - "apps/desktop/src/**"
       - "apps/desktop/src-tauri/**"
       - "apps/desktop/index.html"
       - "apps/desktop/package.json"
@@ -40,4 +38,7 @@ jobs:
         run: brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
 
       - name: Run tournament-derived chat gate
-        run: pnpm test:chat
+        run: pnpm test:chat:strict
+
+      - name: Verify bounded renderer recovery
+        run: pnpm --dir apps/desktop test:renderer-recovery

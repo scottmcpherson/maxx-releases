@@ -7,7 +7,10 @@ import { installBrowserPreviewBridge } from "./previewBridge";
 import "streamdown/styles.css";
 import "./streamdown.css";
 import "./styles.css";
+import { installRendererPerformanceTelemetry, recordRendererMeasure } from "./rendererTelemetry";
 
+const rendererBootstrapStartedAt = performance.now();
+installRendererPerformanceTelemetry();
 installBrowserPreviewBridge();
 
 /** Show custom scrollbars only while an element is actively scrolling. */
@@ -40,3 +43,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     </TooltipProvider>
   </React.StrictMode>,
 );
+
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  recordRendererMeasure("maxx.renderer.bootstrap", rendererBootstrapStartedAt);
+}));

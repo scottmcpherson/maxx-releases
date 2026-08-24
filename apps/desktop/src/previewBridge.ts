@@ -382,6 +382,31 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "workspace_snapshot":
       result = params.hostId === remoteHost.id ? remoteWorkspace : localWorkspace;
       break;
+    case "workspace_catalog": {
+      const workspace = params.hostId === remoteHost.id ? remoteWorkspace : localWorkspace;
+      result = {
+        ...workspace,
+        projects: workspace.projects.map((project) => ({
+          ...project,
+          threads: project.threads.map((thread) => ({
+            ...thread,
+            messages: [],
+            runtimeEvents: [],
+            terminalArchives: [],
+            contextSeed: undefined,
+          })),
+        })),
+      };
+      break;
+    }
+    case "thread_snapshot": {
+      const workspace = params.hostId === remoteHost.id ? remoteWorkspace : localWorkspace;
+      result = workspace.projects
+        .find((project) => project.id === params.projectId)
+        ?.threads.find((thread) => thread.id === params.threadId);
+      if (!result) throw new Error("Unknown thread");
+      break;
+    }
     case "active_turns":
       result = [];
       break;
@@ -576,6 +601,15 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "dialog_open_attachments":
       result = [];
       break;
+    case "thread_reconciliation":
+      result = {
+        messages: [],
+        updatedAt: Date.now() / 1_000 - 978_307_200,
+        lastTurnID: null,
+        providerSessionID: null,
+        interactionRequests: [],
+      };
+      break;
     case "browser_chrome_import_status":
     case "browser_import_chrome":
       result = { available: false, profiles: [], importedProfileId: null, error: "Browser controls require the desktop app" };
@@ -593,11 +627,30 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
       break;
     case "browser_ui_open_tab":
     case "import_agent_image":
-    case "send_prompt":
     case "send_agent_prompt":
     case "start_side_thread":
       result = crypto.randomUUID();
       break;
+    case "send_prompt": {
+      const now = Date.now() / 1_000 - 978_307_200;
+      result = {
+        turnID: crypto.randomUUID(),
+        messages: [{
+          id: crypto.randomUUID(),
+          role: "user",
+          content: String(params.prompt ?? ""),
+          createdAt: now,
+          ...(Array.isArray(params.annotations) && params.annotations.length > 0
+            ? { annotations: params.annotations }
+            : {}),
+          ...(Array.isArray(params.textSelections) && params.textSelections.length > 0
+            ? { textSelections: params.textSelections }
+            : {}),
+        }],
+        updatedAt: now,
+      };
+      break;
+    }
     case "create_folder":
       result = { path: `${params.parent}/${params.name}` };
       break;

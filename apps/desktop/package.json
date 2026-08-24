@@ -26,6 +26,7 @@
     "test:chat:compatibility": "node script/verify_chat_regression.mjs --enforce-compatibility",
     "test:chat:performance": "node script/verify_chat_regression.mjs --enforce-performance",
     "test:chat:strict": "pnpm build && cargo build --manifest-path src-tauri/Cargo.toml && pnpm test:chat:fixture && node script/verify_chat_regression.mjs --enforce-compatibility --enforce-performance",
+    "test:renderer-recovery": "node script/verify_renderer_recovery.mjs",
     "benchmark:terminal": "node --expose-gc script/benchmark_terminal.mjs",
     "electron:compile": "tsc -p electron/tsconfig.json",
     "preview": "vite preview",
@@ -85,6 +86,7 @@
   "dependencies": {
     "@base-ui/react": "^1.7.0",
     "@streamdown/code": "^1.1.1",
+    "@tanstack/react-virtual": "^3.14.10",
     "@trycua/cua-driver": "0.21.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-webgl": "0.19.0",

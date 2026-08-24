@@ -12,6 +12,7 @@ import {
 } from "../contract/types";
 import { ipc } from "../ipc";
 import { browserArtifactDataURL } from "../browser";
+import { objectURLFromBase64, scheduleMediaLoad, type RevocableMediaURL } from "../mediaLifecycle";
 import { cn } from "../lib/utils";
 import { formatActivityName } from "../lib/activityName";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
@@ -23,6 +24,16 @@ import { Skeleton } from "./ui/skeleton";
 import { Spinner } from "./ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group";
 import { TimelineDisclosure } from "./TimelineDisclosure";
+import { useViewportMedia } from "./useViewportMedia";
+import { rendererSafeModeEnabled } from "../rendererRecovery";
+import {
+  mediaDimensionKey,
+  mediaFrameStyle,
+  pngDimensionsFromBase64,
+  readMediaDimensions,
+  rememberMediaDimensions,
+  type MediaDimensions,
+} from "../mediaDimensions";
 
 const ROW_KINDS = new Set<string>([
   EventKind.command,
@@ -126,27 +137,90 @@ function ActivityRow({ event, threadID }: { event: ProviderRuntimeEvent; threadI
 }
 
 function BrowserArtifactImage({ artifact, threadID }: { artifact: RuntimeArtifact; threadID: string }) {
-  const [source, setSource] = useState<string | null>(null);
+  const dimensionKey = mediaDimensionKey("browser-artifact", threadID, artifact.id);
+  const [viewportRef, active] = useViewportMedia();
+  const [source, setSource] = useState<RevocableMediaURL | null>(null);
   const [error, setError] = useState(false);
+  const [renderReady, setRenderReady] = useState(false);
+  const [mediaDimensions, setMediaDimensions] = useState<MediaDimensions | null>(
+    () => readMediaDimensions(dimensionKey),
+  );
 
   useEffect(() => {
+    if (!active) return;
     let cancelled = false;
+    let resource: RevocableMediaURL | null = null;
     setSource(null);
     setError(false);
-    void ipc.browserUiArtifact(threadID, artifact.id)
-      .then((content) => { if (!cancelled) setSource(browserArtifactDataURL(content)); })
-      .catch(() => { if (!cancelled) setError(true); });
-    return () => { cancelled = true; };
-  }, [artifact.id, threadID]);
+    setRenderReady(false);
+    setMediaDimensions(readMediaDimensions(dimensionKey));
+    const scheduled = scheduleMediaLoad(async () => {
+      const content = await ipc.browserUiArtifact(threadID, artifact.id);
+      browserArtifactDataURL(content);
+      return {
+        resource: objectURLFromBase64(content.mimeType, content.dataBase64),
+        dimensions: content.mimeType.toLowerCase() === "image/png"
+          ? pngDimensionsFromBase64(content.dataBase64)
+          : null,
+      };
+    }, (discarded) => discarded.resource.release());
+    void scheduled.promise
+      .then((loaded) => {
+        resource = loaded.resource;
+        if (cancelled) loaded.resource.release();
+        else {
+          if (loaded.dimensions) {
+            rememberMediaDimensions(dimensionKey, loaded.dimensions);
+            setMediaDimensions(loaded.dimensions);
+          }
+          setSource(loaded.resource);
+        }
+      })
+      .catch((reason: unknown) => {
+        if (!cancelled && !(reason instanceof DOMException && reason.name === "AbortError")) setError(true);
+      });
+    return () => {
+      cancelled = true;
+      scheduled.cancel();
+      resource?.release();
+    };
+  }, [active, artifact.id, dimensionKey, threadID]);
 
-  if (error) return <Alert variant="destructive" role="status"><AlertDescription>Screenshot unavailable</AlertDescription></Alert>;
-  if (!source) return <Skeleton className="h-45 w-full rounded-xl" aria-label="Loading browser screenshot" />;
-  return (
-    <figure className="flex w-full flex-col items-start gap-1.5">
-      <img className="block max-h-[28.75rem] max-w-full rounded-xl border border-border bg-muted object-contain" src={source} alt={artifact.title ?? "Browser screenshot"} onError={() => setError(true)} />
+  let content;
+  if (error) content = <Alert variant="destructive" role="status"><AlertDescription>Screenshot unavailable</AlertDescription></Alert>;
+  else if (rendererSafeModeEnabled) content = <Alert role="status"><AlertDescription>Screenshot paused in safe mode</AlertDescription></Alert>;
+  else if (!source) content = (
+    <Skeleton
+      className="max-w-full rounded-xl"
+      style={mediaFrameStyle(mediaDimensions, 460)}
+      aria-label="Loading browser screenshot"
+    />
+  );
+  else content = (
+    <figure className="flex max-w-full flex-col items-start gap-1.5" style={mediaFrameStyle(mediaDimensions, 460)}>
+      <div className="w-full overflow-hidden rounded-xl border border-border bg-muted" style={{ aspectRatio: mediaFrameStyle(mediaDimensions, 460).aspectRatio }}>
+        <img
+          loading="lazy"
+          decoding="async"
+          className="block size-full object-contain"
+          src={source.url}
+          alt={artifact.title ?? "Browser screenshot"}
+          onLoad={(event) => {
+            const dimensions = {
+              width: event.currentTarget.naturalWidth,
+              height: event.currentTarget.naturalHeight,
+            };
+            rememberMediaDimensions(dimensionKey, dimensions);
+            setMediaDimensions(dimensions);
+            setRenderReady(true);
+          }}
+          onError={() => setError(true)}
+        />
+      </div>
       {artifact.title ? <figcaption className="text-xs text-muted-foreground">{artifact.title}</figcaption> : null}
     </figure>
   );
+  return <div ref={viewportRef} data-media-state={error ? "error" : source && renderReady ? "loaded" : active ? "loading" : "deferred"}>{content}</div>;
 }
 
 function firstLine(text: string | undefined): string | undefined {

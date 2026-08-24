@@ -54,9 +54,11 @@ import {
   ProviderCommandCatalog,
   ProviderModelCatalog,
   ProviderProfile,
+  PromptAdmission,
   RuntimeEventEnvelope,
   RuntimeInteractionDecision,
   ThreadTitleUpdatedEnvelope,
+  ThreadReconciliation,
   TitleGenerationRuntime,
   TerminalRead,
   TerminalStatus,
@@ -141,6 +143,12 @@ export interface ResolvedMediaSource {
 export const ipc = {
   workspaceSnapshot: (hostId?: string | null) =>
     invokeOnHost<WorkspaceDocument>(hostId, "workspace_snapshot"),
+  workspaceCatalog: (hostId?: string | null) =>
+    invokeOnHost<WorkspaceDocument>(hostId, "workspace_catalog"),
+  threadSnapshot: (projectId: string, threadId: string, hostId?: string | null) =>
+    invokeOnHost<ChatThread>(hostId, "thread_snapshot", { projectId, threadId }),
+  threadReconciliation: (projectId: string, threadId: string, hostId?: string | null) =>
+    invokeOnHost<ThreadReconciliation>(hostId, "thread_reconciliation", { projectId, threadId }),
   /** Maxx-owned scheduler APIs. These calls deliberately do not route through a provider host. */
   listAutomations: () => invoke<Automation[]>("list_automations"),
   createAutomation: (request: AutomationCreateRequest) =>
@@ -342,7 +350,7 @@ export const ipc = {
     annotations: BrowserAnnotation[] = [],
     textSelections: ChatTextSelection[] = [],
   ) =>
-    invokeOnHost<string>(hostId, "send_prompt", {
+    invokeOnHost<PromptAdmission>(hostId, "send_prompt", {
       projectId,
       threadId,
       prompt,

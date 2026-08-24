@@ -188,8 +188,16 @@ export function buildTimeline(events: ProviderRuntimeEvent[]): TimelineItem[] {
         });
         break;
       }
+      case EventKind.usage: {
+        // Usage is presentation metadata, not a transcript row. Retain only
+        // the latest value for each turn instead of allocating one invisible
+        // card for every provider update.
+        const key = `usage:${event.turnID}`;
+        upsert(key, { type: "card", key, turnID: event.turnID, kind: event.kind, event });
+        break;
+      }
       default: {
-        // command / file.change / diff / tool / plan / usage / warning / error
+        // command / file.change / diff / tool / plan / warning / error
         // and unknown future kinds render as activity cards; updates with the
         // same itemID collapse into one card.
         const identity = event.itemID ?? `${event.kind}:${event.id}`;

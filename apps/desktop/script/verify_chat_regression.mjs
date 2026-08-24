@@ -21,6 +21,12 @@ const fixtureDirectory = path.join(desktopDirectory, "src", "test", "fixtures", 
 const manifest = JSON.parse(readFileSync(path.join(fixtureDirectory, "manifest.json"), "utf8"));
 const enforcePerformance = process.argv.includes("--enforce-performance");
 const enforceCompatibility = process.argv.includes("--enforce-compatibility");
+const requestedStressCycles = Number(
+  process.argv.find((argument) => argument.startsWith("--stress-cycles="))?.slice("--stress-cycles=".length) ?? "3",
+);
+const stressCycles = Number.isSafeInteger(requestedStressCycles)
+  ? Math.max(1, Math.min(10, requestedStressCycles))
+  : 3;
 const keepUserData = process.argv.includes("--keep-user-data");
 const userData = mkdtempSync(path.join(os.tmpdir(), "maxx-chat-regression-"));
 const projectDirectory = path.join(userData, "project");
@@ -161,6 +167,7 @@ try {
     `--chat-regression-parent-thread-id=${prepared.parent.id}`,
     `--chat-regression-short-thread-label=${prepared.shortThread.title}`,
     `--chat-regression-attachments=${encodedAttachments}`,
+    `--chat-regression-stress-cycles=${stressCycles}`,
   ];
   if (enforcePerformance) args.push("--chat-regression-enforce-performance");
   if (enforceCompatibility) args.push("--chat-regression-enforce-compatibility");

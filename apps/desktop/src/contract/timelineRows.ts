@@ -61,7 +61,11 @@ export function buildRows(
   const unmatchedDelegations = new Set((thread.delegations ?? []).map((delegation) => delegation.id));
   timeline.forEach((item, index) => {
     const at = (eventTimes.get(item.turnID) ?? 0) + index / 1_000_000;
-    rows.push({ key: item.key, at, kind: "item", item });
+    const managedControl = item.type === "card" && isManagedAgentControl(item);
+    const invisibleUsage = item.type === "card" && item.kind === EventKind.usage;
+    if (!managedControl && !invisibleUsage) {
+      rows.push({ key: item.key, at, kind: "item", item });
+    }
     if (item.type !== "card" || item.kind !== EventKind.tool || item.event.payload.tool?.name !== "start_agent") {
       return;
     }
@@ -110,6 +114,7 @@ export function rendersRow(
     case "card":
       return (
         item.kind !== EventKind.sessionState
+        && item.kind !== EventKind.usage
         && (showProviderDiagnostics || !isManagedAgentControl(item))
         && (showProviderDiagnostics || !isProviderDiagnostic(item.event))
       );
@@ -123,7 +128,7 @@ export function rendersRow(
  * raw protocol traffic in the normal transcript duplicates the launch row and
  * can produce dozens of meaningless wait rows during a long-running task.
  */
-function isManagedAgentControl(item: Extract<TimelineItem, { type: "card" }>): boolean {
+export function isManagedAgentControl(item: Extract<TimelineItem, { type: "card" }>): boolean {
   if (item.kind !== EventKind.tool) return false;
   const name = item.event.payload.tool?.name;
   return name === "start_agent" || name === "wait_for_agents";

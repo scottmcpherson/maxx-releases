@@ -6,7 +6,6 @@ use crate::contract::*;
 use crate::error::CoreError;
 use crate::order;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -360,6 +359,37 @@ impl ChatThread {
         self.provider_instance_id
             .unwrap_or_else(|| self.provider.default_instance_id())
     }
+
+    /// Clone the lightweight fields needed to render thread catalogs without
+    /// transferring transcript content or provider audit history. The durable
+    /// source remains untouched and can be requested separately by thread ID.
+    pub fn catalog_entry(&self) -> Self {
+        Self {
+            id: self.id,
+            title: self.title.clone(),
+            provider: self.provider,
+            provider_instance_id: self.provider_instance_id,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            speed: self.speed.clone(),
+            surface: self.surface.clone(),
+            working_directory: self.working_directory.clone(),
+            provider_session_id: self.provider_session_id.clone(),
+            provider_resume_cursor: self.provider_resume_cursor.clone(),
+            last_turn_id: self.last_turn_id,
+            messages: Vec::new(),
+            runtime_events: Vec::new(),
+            interaction_requests: self.interaction_requests.clone(),
+            terminal_archives: Vec::new(),
+            delegations: self.delegations.clone(),
+            parent_thread_id: self.parent_thread_id,
+            anchor_message_id: self.anchor_message_id,
+            agent_id: self.agent_id,
+            context_seed: None,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -620,6 +650,38 @@ impl Default for WorkspaceDocument {
     }
 }
 
+impl WorkspaceDocument {
+    /// Return workspace settings and thread metadata while excluding the
+    /// unbounded transcript fields. This is intentionally the same serialized
+    /// shape as a workspace so existing catalog consumers cannot accidentally
+    /// gain a second source of metadata truth.
+    pub fn catalog_snapshot(&self) -> Self {
+        Self {
+            schema_version: self.schema_version,
+            projects: self
+                .projects
+                .iter()
+                .map(|project| ChatProject {
+                    id: project.id,
+                    folder_path: project.folder_path.clone(),
+                    threads: project
+                        .threads
+                        .iter()
+                        .map(ChatThread::catalog_entry)
+                        .collect(),
+                })
+                .collect(),
+            provider_profiles: self.provider_profiles.clone(),
+            agents: self.agents.clone(),
+            title_generation_runtime: self.title_generation_runtime.clone(),
+            computer_use: self.computer_use.clone(),
+            concurrency_policy: self.concurrency_policy.clone(),
+            retention_policy: self.retention_policy.clone(),
+            voice: self.voice.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceFormat {
     Missing,
@@ -632,6 +694,7 @@ pub struct LoadResult {
     pub source_format: SourceFormat,
 }
 
+#[derive(Clone)]
 pub struct WorkspacePersistence {
     pub path: PathBuf,
 }
@@ -653,22 +716,16 @@ impl WorkspacePersistence {
         let data = std::fs::read(&self.path)
             .map_err(|e| CoreError::Persistence(format!("read {}: {e}", self.path.display())))?;
 
-        if let Ok(mut document) = serde_json::from_slice::<WorkspaceDocument>(&data) {
-            // A legacy top-level project array also deserializes as a document
-            // of all-default fields only when the JSON is an object; guard on
-            // the raw shape to distinguish the two formats faithfully.
-            if serde_json::from_slice::<Value>(&data)
-                .map(|v| v.is_object())
-                .unwrap_or(false)
-            {
-                let source_version = document.schema_version;
-                document.schema_version = CURRENT_WORKSPACE_SCHEMA_VERSION;
-                normalize(&mut document);
-                return Ok(LoadResult {
-                    document,
-                    source_format: SourceFormat::VersionedDocument(source_version),
-                });
-            }
+        if data.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+            let mut document = serde_json::from_slice::<WorkspaceDocument>(&data)
+                .map_err(|e| CoreError::Persistence(format!("decode workspace: {e}")))?;
+            let source_version = document.schema_version;
+            document.schema_version = CURRENT_WORKSPACE_SCHEMA_VERSION;
+            normalize(&mut document);
+            return Ok(LoadResult {
+                document,
+                source_format: SourceFormat::VersionedDocument(source_version),
+            });
         }
 
         let legacy_projects: Vec<ChatProject> = serde_json::from_slice(&data)
@@ -685,11 +742,15 @@ impl WorkspacePersistence {
     }
 
     pub fn save(&self, document: &WorkspaceDocument) -> Result<(), CoreError> {
+        self.save_owned(document.clone())
+    }
+
+    /// Persist an owned snapshot without cloning the complete workspace again.
+    pub fn save_owned(&self, mut document: WorkspaceDocument) -> Result<(), CoreError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| CoreError::Persistence(format!("create {}: {e}", parent.display())))?;
         }
-        let mut document = document.clone();
         document.schema_version = CURRENT_WORKSPACE_SCHEMA_VERSION;
         normalize(&mut document);
         for project in &mut document.projects {
@@ -697,11 +758,18 @@ impl WorkspacePersistence {
                 thread.runtime_events = document.retention_policy.compact(&thread.runtime_events);
             }
         }
-        let json = serde_json::to_string_pretty(&document)
-            .map_err(|e| CoreError::Persistence(format!("encode workspace: {e}")))?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)
-            .map_err(|e| CoreError::Persistence(format!("write {}: {e}", tmp.display())))?;
+        let file = std::fs::File::create(&tmp)
+            .map_err(|e| CoreError::Persistence(format!("create {}: {e}", tmp.display())))?;
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &document)
+            .map_err(|e| CoreError::Persistence(format!("encode workspace: {e}")))?;
+        std::io::Write::flush(&mut writer)
+            .map_err(|e| CoreError::Persistence(format!("flush {}: {e}", tmp.display())))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| CoreError::Persistence(format!("sync {}: {e}", tmp.display())))?;
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| CoreError::Persistence(format!("rename {}: {e}", self.path.display())))?;
         Ok(())
@@ -891,5 +959,46 @@ mod provider_profile_tests {
     fn empty_hidden_models_are_explicit_in_json_contract() {
         let json = serde_json::to_value(ProviderProfile::default_for(ChatProvider::Codex)).unwrap();
         assert_eq!(json.get("hiddenModels").unwrap(), &serde_json::json!([]));
+    }
+
+    #[test]
+    fn catalog_snapshot_preserves_metadata_without_transcript_content() {
+        let mut thread = ChatThread::new("Large chat".into(), ChatProvider::Codex, "default".into());
+        thread.messages.push(ChatMessage {
+            id: Uuid::new_v4(),
+            role: ChatRole::User,
+            content: "do not transfer this transcript".repeat(1_000),
+            attachments: Vec::new(),
+            annotations: Vec::new(),
+            text_selections: Vec::new(),
+            created_at: AppleDate::default(),
+            source_event_id: None,
+            agent_id: None,
+        });
+        thread.terminal_archives.push(TerminalArchive {
+            id: Uuid::new_v4(),
+            content: "terminal history".repeat(1_000),
+            started_at: AppleDate::default(),
+            ended_at: AppleDate::default(),
+        });
+        thread.context_seed = Some("parent context".repeat(1_000));
+        let thread_id = thread.id;
+        let mut document = WorkspaceDocument::default();
+        document.projects.push(ChatProject {
+            id: Uuid::new_v4(),
+            folder_path: "/tmp/catalog".into(),
+            threads: vec![thread],
+        });
+
+        let source = serde_json::to_vec(&document).unwrap();
+        let catalog = document.catalog_snapshot();
+        let entry = &catalog.projects[0].threads[0];
+        assert_eq!(entry.id, thread_id);
+        assert_eq!(entry.title, "Large chat");
+        assert!(entry.messages.is_empty());
+        assert!(entry.runtime_events.is_empty());
+        assert!(entry.terminal_archives.is_empty());
+        assert!(entry.context_seed.is_none());
+        assert!(serde_json::to_vec(&catalog).unwrap().len() * 10 < source.len());
     }
 }

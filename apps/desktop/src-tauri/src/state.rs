@@ -10,7 +10,9 @@ use maxx_core::persist::*;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -18,8 +20,9 @@ use crate::browser_runtime::BrowserRuntime;
 use crate::terminal::TerminalBroker;
 
 pub struct AppState {
-    pub workspace: Mutex<WorkspaceDocument>,
+    pub workspace: Arc<Mutex<WorkspaceDocument>>,
     pub persistence: WorkspacePersistence,
+    persistence_writer: WorkspacePersistenceWriter,
     pub runtime: Runtime,
     pub browser: Arc<BrowserRuntime>,
     pub terminals: TerminalBroker,
@@ -29,6 +32,52 @@ pub struct AppState {
     /// provider event loop one ordering boundary without journaling any voice
     /// control data.
     pub(crate) voice_interruptions: Mutex<HashMap<Uuid, VoiceInterruption>>,
+}
+
+const WORKSPACE_SAVE_DEBOUNCE: Duration = Duration::from_millis(12);
+
+#[derive(Default)]
+struct WorkspacePersistenceWriter {
+    gate: Mutex<()>,
+    requested_revision: AtomicU64,
+    completed_revision: AtomicU64,
+    successful_writes: AtomicU64,
+}
+
+impl WorkspacePersistenceWriter {
+    async fn save(
+        &self,
+        workspace: Arc<Mutex<WorkspaceDocument>>,
+        persistence: WorkspacePersistence,
+    ) -> Result<(), String> {
+        let target_revision = self.requested_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = self.gate.lock().await;
+        if self.completed_revision.load(Ordering::SeqCst) >= target_revision {
+            return Ok(());
+        }
+
+        // Give mutations arriving in the same interaction/frame one chance to
+        // join this durable snapshot. Every caller still awaits a write that
+        // includes at least the revision it requested.
+        tokio::time::sleep(WORKSPACE_SAVE_DEBOUNCE).await;
+        let snapshot_revision = self.requested_revision.load(Ordering::SeqCst);
+        tokio::task::spawn_blocking(move || {
+            let document = workspace.blocking_lock().clone();
+            persistence.save_owned(document)
+        })
+        .await
+        .map_err(|error| format!("workspace writer task failed: {error}"))?
+        .map_err(|error| error.to_string())?;
+        self.completed_revision
+            .store(snapshot_revision, Ordering::SeqCst);
+        self.successful_writes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn successful_writes(&self) -> u64 {
+        self.successful_writes.load(Ordering::SeqCst)
+    }
 }
 
 const MAX_VOICE_INTERRUPTION_RECORDS: usize = 64;
@@ -140,8 +189,9 @@ impl AppState {
         events: Arc<dyn EventSink>,
     ) -> Self {
         Self {
-            workspace: Mutex::new(document),
+            workspace: Arc::new(Mutex::new(document)),
             persistence,
+            persistence_writer: WorkspacePersistenceWriter::default(),
             runtime: Runtime::new(browser.clone()),
             browser: browser.clone(),
             terminals: TerminalBroker::new(browser),
@@ -204,8 +254,11 @@ impl AppState {
     }
 
     pub async fn save(&self) {
-        let document = self.workspace.lock().await.clone();
-        if let Err(error) = self.persistence.save(&document) {
+        if let Err(error) = self
+            .persistence_writer
+            .save(self.workspace.clone(), self.persistence.clone())
+            .await
+        {
             log::error!("workspace save failed: {error}");
         }
     }
@@ -576,6 +629,7 @@ pub fn find_thread<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn delta(thread_id: Uuid, turn_id: Uuid, sequence: i64, text: &str) -> ProviderRuntimeEvent {
         ProviderRuntimeEvent {
@@ -704,5 +758,51 @@ mod tests {
         let sanitized = sanitize_voice_spoken_text(&oversized);
         assert_eq!(sanitized.len(), MAX_VOICE_SPOKEN_TEXT_BYTES);
         assert!(sanitized.is_char_boundary(sanitized.len()));
+    }
+
+    #[tokio::test]
+    async fn persistence_writer_coalesces_concurrent_requests_and_reloads_losslessly() {
+        let root = std::env::temp_dir().join(format!("maxx-persistence-writer-{}", Uuid::new_v4()));
+        let path = root.join("workspace.json");
+        let persistence = WorkspacePersistence::new(&path);
+        let mut document = WorkspaceDocument::default();
+        document.concurrency_policy.global_limit = 37;
+        document.projects.push(ChatProject {
+            id: Uuid::new_v4(),
+            folder_path: "/fixture/coalesced".into(),
+            threads: vec![ChatThread::new(
+                "Phase 3 durability".into(),
+                ChatProvider::Codex,
+                "fixture-model".into(),
+            )],
+        });
+        let workspace = Arc::new(Mutex::new(document.clone()));
+        let writer = Arc::new(WorkspacePersistenceWriter::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(17));
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let writer = writer.clone();
+            let workspace = workspace.clone();
+            let persistence = persistence.clone();
+            let barrier = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                writer.save(workspace, persistence).await
+            }));
+        }
+        barrier.wait().await;
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        assert_eq!(writer.successful_writes(), 1);
+        assert!(!path.with_extension("json.tmp").exists());
+        let loaded = persistence.load().unwrap().document;
+        assert_eq!(loaded.concurrency_policy.global_limit, 37);
+        assert_eq!(loaded.projects.len(), 1);
+        assert_eq!(loaded.projects[0].threads.len(), 1);
+        assert_eq!(loaded.projects[0].threads[0].title, "Phase 3 durability");
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

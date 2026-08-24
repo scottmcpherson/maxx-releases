@@ -1,8 +1,9 @@
 # Codex Chat Performance Plan
 
 Date: 2026-08-24
-Status: proposed; Codex and Claude investigations cross-referenced; no
-implementation changes made
+Status: Phases 0, 1, 4, and the Phase 5 renderer data boundary implemented
+and verified; Phase 2 windowing/media-lifetime slice and first Phase 3
+persistence/scoped-reconciliation delivery implemented and verified
 
 ## Goal
 
@@ -15,10 +16,11 @@ loop, or making typing and scrolling feel sluggish.
 This plan is based on a read-only investigation of the Codex session
 `01a0303f-b672-7b63-882e-02b815f32d85`, shown in Maxx as **Agent coding
 challenge tournament**, plus the current renderer, runtime, persistence, and
-artifact-loading code paths. It has also been cross-referenced with the
-independent live-runtime investigation in `docs/claude-chat-performance.md`.
-The investigations agree on the structural causes and priority fixes; count,
-frequency, and byte-accounting differences are resolved below.
+artifact-loading code paths. It was cross-referenced with an independent
+live-runtime investigation whose findings were incorporated here before that
+source document was retired. The investigations agree on the structural causes
+and priority fixes; count, frequency, and byte-accounting differences are
+resolved below.
 
 ## Executive finding
 
@@ -521,6 +523,27 @@ or adding a virtualizer.
 2. Add repeated-crash safe mode.
 3. Add synthetic and real-fixture stress tests to CI or packaged verification.
 
+### Phase 5: Enforce the renderer data boundary
+
+1. Replace renderer startup and refresh snapshots with a lightweight workspace
+   catalog that excludes messages, raw runtime events, terminal archives, and
+   parent context seeds.
+2. Hydrate only a selected or explicitly opened thread through a thread-scoped
+   snapshot API. Deduplicate concurrent requests and preserve hydrated content
+   across catalog metadata refreshes.
+3. Do not materialize or retain detailed child-thread event streams until that
+   child transcript is opened. Continue updating the compact parent delegation
+   envelope and active-turn inventory.
+4. Extend the tournament gate to reject any legacy full-workspace renderer
+   request, bound catalog response size, exercise lazy parent/short/child loads,
+   and rerun every existing chat behavior.
+
+This phase establishes the renderer-facing half of the storage split without
+changing the durable workspace schema. The remaining Phase 3 work is still the
+thread-level on-disk store, lossless migration, and storage-backed historical
+paging; it must build on this API boundary rather than reintroduce workspace
+snapshots.
+
 ## Verification fixture
 
 Use the captured, reviewed derivative of the real tournament session as the
@@ -722,9 +745,8 @@ pnpm test:chat:performance
 pnpm test:chat:strict
 ```
 
-Baseline mode fails on any unexpected compatibility failure and on regressions
-beyond conservative ceilings captured before performance work. It currently
-passes while explicitly reporting these existing deficits:
+The first Phase 0 baseline intentionally recorded, but did not fail on, these
+then-existing deficits:
 
 - 2,215 ms send-click-to-visible latency versus the under-100 ms target.
 - 434 px sent-message top offset versus the at-most-24 px target.
@@ -734,11 +756,434 @@ passes while explicitly reporting these existing deficits:
   and duplicate-prevention checks pass; this separate compatibility issue is
   frozen rather than silently ignored.
 
-The measured numbers vary slightly by machine, so baseline mode also enforces
-non-regression ceilings of 5,000 ms, 600 px, and 32 px respectively. The
-compatibility, performance, and strict commands turn the named deficits into
-hard failures. As each issue is fixed, remove it from the known list and lower
-or delete its captured-baseline ceiling in the same reviewed change.
+That exception policy was too permissive for user-visible compatibility. It
+allowed the test runner to pass even though the exact send-position behavior it
+was meant to protect was broken. Phase 1 correction removed all four items from
+the known-failure lists and deleted the 5,000 ms, 600 px, and 32 px allowances.
+Every functional flag now fails the normal `pnpm test:chat` gate, while strict
+mode additionally fails any unmet performance target. There is no green
+baseline for a known chat-functionality regression.
+
+### Phase 1 implementation status (2026-08-24)
+
+Phase 1 is implemented against the existing persistence format. No source
+transcript, fixture, archive, or live user data was removed or rewritten:
+
+- `ThreadPresentation` is now the renderer-owned, per-thread projection. It
+  retains the lossless event array, uses an event-ID `Set` for O(1) duplicate
+  checks, batches new events into one revision, folds patch events once per
+  batch, and reconciles unchanged timeline entities by stable key/reference.
+  Snapshot reconciliation detects reordered, replaced, or otherwise changed
+  event records and rebuilds the affected projection deterministically.
+- Runtime events are queued by host and thread and normally flush at most once
+  per animation frame, with a short timer fallback. Approval, input, error, and
+  terminal events flush immediately. A 12-event store test produces one
+  projection revision without replacing the workspace object.
+- Selected transcripts, side chats, the side thread panel, and agent activity
+  consume the keyed thread presentation. Child-only traffic preserves the
+  selected parent presentation and workspace references. Delegation envelopes
+  update their compact parent state directly rather than requesting a full
+  workspace snapshot.
+- Repeated usage events fold into one current metadata card and usage plus
+  managed-agent control events are removed before row creation. They continue
+  to inform projection state and agent launch timing without creating invisible
+  row work or incorrect byline anchors.
+- Initial and switched threads settle at the bottom after measured layout.
+  Bottom-pinned streaming and resize corrections are coalesced to one scroll
+  write per animation frame, while trusted wheel, pointer, and touch input
+  correctly disables automatic following.
+- A normal send creates a lossless, read-only optimistic user row before the
+  asynchronous persistence round trip. Its text, browser annotations, and all
+  attachment previews appear immediately; the canonical persisted row replaces
+  it without a duplicate. The sent row is explicitly anchored to the top of the
+  viewport while a short response fits below it. A shrinking trailing spacer
+  preserves that position, then hands control back to ordinary bottom-follow as
+  a longer streamed response fills and overflows the viewport.
+- Sent image, audio, video, and file attachments are all covered by the real
+  Electron journey. Attachment data URLs are permitted by `media-src`, so the
+  playable audio/video controls survive optimistic-to-canonical reconciliation.
+- The jitter assertion now follows the screen position of an actual visible
+  transcript row. Chromium may adjust `scrollTop` to compensate for a layout
+  change while keeping pixels stationary; that is no longer misclassified as
+  visual jitter.
+- The real Electron regression journey now injects the captured 215-event burst
+  across all five child threads while observing the parent transcript. The
+  verified run dispatched the burst in 1 ms, recorded zero parent transcript
+  DOM mutations, and kept the parent pinned at the bottom.
+
+Verification completed for this phase:
+
+- Desktop TypeScript check and Electron compilation passed.
+- Focused scroll, reducer, store, timeline, row, and fixture suites passed.
+- The complete repository command passed 496 desktop tests, 63 mobile tests,
+  and three development-instance tests.
+- `pnpm test:chat:strict` passed with no known compatibility or performance
+  failures. The real renderer displayed the optimistic message in 39 ms, placed
+  it 0.54 px from the viewport top, kept it within 1.04 px after the short
+  response, followed the overflowing response to the bottom, and recorded 0 px
+  of visible idle drift. Thread switching, the scroll-to-bottom control, pinned
+  and unpinned streaming, all four media forms, persistence without duplicates,
+  and the parent/five-child subagent display also passed.
+- The normal `pnpm test:chat` gate now applies the same mandatory functional
+  assertions; none are excluded as known compatibility failures.
+- `pnpm desktop:verify` passed the packaged-app smoke test.
+
+Phase 1 now passes the strict gate for all automated behaviors listed above.
+
+### Phase 2 implementation status (2026-08-24)
+
+The first Phase 2 delivery is implemented without changing transcript storage,
+source data, fixture data, or visible chat behavior:
+
+- `ThreadTimeline` uses a variable-height TanStack virtualizer with stable row
+  keys, measured row heights, end anchoring, eight-row overscan, and a hard
+  200-row mounted ceiling. Off-window rows are evicted from React and the DOM;
+  the full lossless presentation remains available to the window.
+- The renderer disables browser scroll anchoring for the transcript so there is
+  only one anchoring owner. Bottom-follow, unpinned reading, thread switching,
+  sent-message top anchoring, and streamed growth continue to use the existing
+  compatibility contract.
+- Image, audio, video, and browser-artifact work is gated to a 600 px viewport
+  margin and a shared maximum of three concurrent loads. Returned base64 data
+  becomes scoped blob URLs rather than long-lived data URLs; every URL is
+  revoked on row eviction, thread switch, or a cancelled late load. Images use
+  lazy loading and asynchronous decode, while audio/video retain metadata-only
+  preload.
+- Initial and switched transcripts stay hidden until visible media has decoded
+  and the bottom position is stable for four frames. This prevents a late image
+  measurement from exposing an incorrectly positioned first frame.
+- The Electron tournament journey traverses every stable row key, rejects
+  duplicate mounted keys, verifies off-screen eviction and the hard ceiling,
+  measures visual row drift rather than raw `scrollTop`, enforces the media
+  concurrency limit, and proves object URLs fall to zero after switching away.
+- Unit coverage exercises a synthetic 1,000-row virtual range, the 200-row hard
+  limit, media queue cancellation, late-resource disposal, and idempotent URL
+  revocation.
+
+The verified tournament-derived run contained 99 compact presentation rows,
+visited all 99, and mounted at most 32 at once. It recorded zero pixels of
+visible idle and unpinned drift, a peak of two concurrent media loads, four
+blob URLs across the complete traversal, and zero retained URLs after a thread
+switch. Sending remained immediate at 52 ms and 0 px from the viewport top.
+All compatibility and performance flags passed.
+
+Final verification for this delivery also passed the complete repository suite
+(504 desktop tests, 63 mobile tests, and three development-instance tests), the
+strict tournament fixture/renderer gate, production TypeScript/Vite/Electron
+builds, the release Rust runtime build, ad-hoc signing, and the packaged desktop
+smoke test. Packaged verification used a separate temporary app identity so the
+existing Preview and its data were not stopped or replaced.
+
+This delivery intentionally does not claim that all of Phase 2 is complete.
+Persisted image dimensions/thumbnail variants, newest-first storage paging, and
+memoized row-content boundaries remain. Storage paging must be coordinated with
+the Phase 3 thread-level storage boundary; the current virtual window bounds
+mounted React/DOM/media work but the lossless presentation is still resident in
+renderer memory.
+
+### Phase 3 implementation status (first delivery, 2026-08-24)
+
+The first Phase 3 delivery removes blocking persistence work and the hottest
+full-workspace refreshes without changing the on-disk schema or deleting,
+truncating, migrating, or rewriting existing chat data:
+
+- Workspace cloning for persistence, normalization, compaction, JSON encoding,
+  file flush/sync, and atomic rename now run on the blocking pool rather than a
+  Tokio worker. JSON is streamed through a buffered writer instead of first
+  allocating another complete pretty-printed `String`.
+- One serialized workspace writer owns every asynchronous save. Callers receive
+  monotonically increasing revisions, concurrent requests wait on one gate, and
+  requests arriving in the same interaction receive one 12 ms debounce window.
+  A completed write covers every revision captured in its snapshot; later
+  revisions cannot be overwritten by an older writer.
+- Loading a versioned document now identifies the top-level JSON shape from its
+  first non-whitespace byte instead of parsing the complete workspace into an
+  intermediate generic JSON value before decoding it again.
+- `send_prompt` returns a small canonical admission containing the turn ID,
+  newly persisted user/system messages, and thread timestamp. The renderer
+  patches only that owning thread, so optimistic-to-canonical reconciliation no
+  longer downloads, parses, and installs the 15+ MB workspace after a send.
+- Turn completion uses a new thread-scoped reconciliation API for canonical
+  messages, timestamps, session binding, and interaction requests. It does not
+  transfer the raw event history or replace unrelated projects and threads.
+  Queue draining waits for this reconciliation, preventing a completed-turn
+  snapshot from racing and overwriting the next admitted user message.
+- A deterministic Rust test launches 16 simultaneous save requests, verifies
+  that they coalesce to one successful atomic write, confirms no temporary file
+  remains, reloads the result, and checks representative policy, project,
+  thread, and title fields for lossless preservation.
+- The real Electron journey probes ordinary control requests continuously for
+  one second across send persistence and canonical reconciliation. The first
+  run correctly failed at 492.8 ms and exposed the renderer's post-send full
+  workspace refresh. After the scoped admission/reconciliation change, the
+  final captured tournament run sampled 187 requests with a 5.7 ms maximum;
+  send-to-visible remained 38 ms and 0 px from the viewport top.
+
+Verification passed the strict tournament journey with every compatibility and
+performance flag enabled, all 504 desktop tests, all 63 mobile tests, the three
+development-instance tests, 49 maxx-core unit tests plus its 46 persistence and
+normalizer integration tests, and the 257-test Rust library run (five
+environment-dependent tests ignored). Production renderer/Electron and release
+Rust builds passed. The isolated, ad-hoc-signed `Maxx Phase3 Verify` packaged
+smoke initially exposed a stale raw-turn-ID assumption in its harness; that
+regression was corrected and the complete packaged smoke then passed.
+
+This is not the complete Phase 3 storage migration. `workspace.json` still
+contains transcript messages and raw audit events, initial startup still loads
+one full workspace snapshot, and renderer memory still holds the lossless
+presentations it has loaded. The remaining Phase 3 work is to introduce the
+thread-level durable store, separate lightweight catalog/settings APIs from
+paged thread presentation APIs, and perform the manifest-verified lossless
+migration before selecting that store as authoritative.
+
+### Phase 4 implementation status (2026-08-24)
+
+Phase 4 adds bounded diagnostics, a non-destructive renderer recovery state
+machine, and CI reliability gates without changing normal chat rendering or any
+transcript data:
+
+- Chromium User Timing now measures renderer bootstrap, selected-thread
+  projection, and React commit work. The renderer coalesces the newest sample
+  per metric for one second before sending a maximum 20-entry batch. Each
+  thread sample carries the selected thread ID, presentation revision, total
+  rows, mounted rows, and decoded-media count where applicable. The main
+  process validates and bounds every value before logging it.
+- Electron records renderer load duration, `unresponsive`/`responsive`
+  intervals, and `render-process-gone` reason and exit code with the most recent
+  thread/revision context. Successful normal rendering clears old failure
+  history after 60 seconds; the monitor retains at most 32 thread contexts.
+- Automatic recovery is now a finite state machine per selected thread. The
+  first two failures within 60 seconds reload normally. The third opens the
+  same app in safe mode; a failure of the safe-mode renderer halts automatic
+  recovery and offers a native user-controlled retry or quit instead of
+  entering a reload loop.
+- Safe mode initially exposes only the newest 40 renderable rows and suspends
+  all viewport media fetch/decode work. Its visible banner states that no chat
+  data changed, can load history in 40-row pages, and provides an explicit
+  **Resume full transcript** action. Safe mode never deletes, truncates,
+  compacts, or rewrites a thread.
+- The tournament journey now repeats the long/short/long thread-switch cycle
+  three times and fails on any renderer exit, unresponsive event, safe-mode
+  entry, missing performance telemetry, broken bottom anchor, or prior
+  compatibility/performance regression. CI runs the strict gate for every
+  desktop renderer/runtime change rather than the permissive baseline.
+- A separate Electron recovery smoke deliberately kills only its isolated
+  renderer four times. It asserts the exact `normal, normal, safe mode, halt`
+  sequence, confirms the safe-mode transcript banner is rendered, and proves
+  the fourth failure does not schedule another load. Its workspace and user
+  data are temporary; live chats and the preserved fixture are never opened for
+  writing.
+
+The final tournament-derived run completed all three switch cycles, traversed
+all 99 rows while mounting at most 32, recorded zero visible scroll drift, zero
+renderer failures, and zero unresponsive events. It collected 14 bounded
+performance entries; send-to-visible was 52 ms at a 0 px top offset and the
+maximum of 186 backend probes during persistence was 6.9 ms. Every functional,
+compatibility, and strict performance flag passed.
+
+Final verification also passed 508 desktop tests, 63 mobile tests, three
+development-instance tests, 49 maxx-core unit tests plus 46 persistence and
+normalizer integration tests, and 257 Rust library tests (five
+environment-dependent tests ignored). Production TypeScript/Vite/Electron and
+release Rust builds passed. An isolated ad-hoc-signed `MaxxPhase4Verify`
+package passed the full desktop smoke; that smoke exposed noisy rejection of
+in-flight renderer requests during successful shutdown, which was corrected
+and reverified before handoff.
+
+### Phase 5 implementation status (2026-08-24)
+
+Phase 5 implements the renderer-facing data boundary without changing,
+migrating, truncating, or deleting the durable workspace or preserved fixture:
+
+- `workspace_catalog` constructs lightweight thread entries field by field. It
+  retains sidebar/settings metadata, interaction state, and compact delegation
+  records, but never clones or serializes messages, raw runtime events,
+  terminal archives, or parent context seeds.
+- `thread_snapshot` returns one canonical thread only when that thread is
+  selected, opened as a side thread, or opened from Subagents. Concurrent opens
+  share one request. Hydrated transcript bodies and their stable presentation
+  survive later catalog refreshes while newer catalog metadata remains
+  authoritative.
+- Live events for unopened child threads update the bounded active-turn and
+  parent delegation state without constructing a child presentation or keeping
+  its detailed delta stream in renderer memory. Opening the child later loads
+  its canonical backend snapshot.
+- Local, connected-remote, preview, and host-routed IPC surfaces share the new
+  contracts. Offline remote cache fallback remains unchanged: already cached
+  readable content is retained if the remote catalog request is unavailable.
+- The tournament journey records every renderer runtime method and response
+  size. It fails if `workspace_snapshot` is called, if the workspace catalog is
+  empty or reaches 1 MB, or if thread switching and subagent inspection do not
+  produce thread-scoped hydration.
+
+The strict journey caught and drove fixes for three integration regressions
+before handoff. Subagents detail initially selected a catalog-only child without
+hydrating it. The first catalog entry also mounted an empty timeline before its
+thread snapshot arrived, so initial bottom positioning ran too early. Finally,
+managed child activity was briefly classified as anchored side-chat activity,
+which needlessly invalidated the parent transcript. Child selection now
+hydrates immediately, the selected timeline mounts only after hydration, and
+the parent derives side-chat busy state only from actual side chats.
+
+The child-isolation check now waits for late media decode and virtual-row
+measurement to reach a quiet baseline before it sends the child burst. This
+keeps the assertion strict about the work under test instead of counting
+unrelated initial settling. The final run dispatched 215 child events with zero
+parent transcript mutations. It used a 40,795-byte maximum catalog, made zero
+full-workspace renderer calls, and performed five on-demand thread loads. All
+29 functional and compatibility gates passed, including initial/switch bottom
+positioning, 42 ms send-to-visible at a 0 px top offset, media, scroll
+anchoring, streaming, the scroll-to-bottom button, complete virtualized
+traversal, and Subagents. The renderer reported zero exits and zero
+unresponsive events.
+
+Final verification passed 511 desktop tests, 63 mobile tests, three
+development-instance tests, 50 maxx-core unit tests plus 46 persistence and
+normalizer integration tests, and 257 Rust library tests (five
+environment-dependent tests ignored). Production TypeScript/Vite/Electron and
+release Rust builds passed. The isolated, uniquely identified
+`MaxxPhase5Verify` package passed strict signature verification and the full
+desktop smoke, then remained running under `com.maxx.phase5.verify` for human
+verification.
+
+### Active-scroll smoothing follow-up (2026-08-24)
+
+The long-chat virtual window is now stable while rows with different heights
+are measured, decoded, or resized. This follow-up preserves the Phase 1-5 data
+and presentation behavior; it does not remove, rewrite, compact, or migrate any
+chat content.
+
+- The strict tournament journey now scrolls continuously while deliberately
+  increasing an already mounted row above the viewport by 160 px. Before this
+  work the visible anchor moved by exactly 160 px, so the regression was
+  deterministic rather than subjective. The journey fails if visual error is
+  greater than 2 px.
+- A resize above the fold captures the first unaffected visible row and
+  restores that row's exact visual offset after the virtual layout changes.
+  Bottom-follow and sent-message anchoring remain authoritative, so this
+  correction cannot fight streaming, Scroll to bottom, or send/top alignment.
+- Virtual row transforms and total window height are now written directly to
+  the DOM. Scroll-only position changes no longer require React commits, and
+  React 19 lifecycle `flushSync` is disabled. ResizeObserver measurement is
+  frame-batched, eliminating the repeated observer-loop and lifecycle warnings
+  seen while rapidly traversing the tournament transcript.
+- Row estimates account for the transcript width, every explicit line, rich
+  attachments, and large text blocks. Measured heights are retained in a
+  bounded thread/width cache so revisiting a region or switching back to a
+  thread does not relearn the same geometry.
+- Images, video, and browser screenshots reserve a bounded aspect-ratio frame
+  before loading. Their intrinsic dimensions are retained in a bounded,
+  versioned hint cache for later mounts. The skeleton and decoded media occupy
+  the same frame, so decode no longer introduces a large row-height change.
+- Ordinary chats with at most 60 low-cost rows remain in normal document flow.
+  Rich or long chats continue to use the hard-capped virtual window. This keeps
+  virtualization's complexity out of transcripts that do not need it while
+  preserving bounded DOM and media behavior for the tournament case.
+
+The final strict tournament run passed every compatibility and performance
+gate. It traversed all 99 fixture rows while mounting at most 31, displayed all
+five subagents and browser media, and recorded 0 px active-scroll error, 0.1875
+px maximum idle visual drift, zero parent mutations during the child burst,
+zero renderer exits, and zero unresponsive events. Send-to-visible was 43 ms
+with a 0.171875 px top offset, and the maximum backend persistence probe was
+11.4 ms. The run emitted neither the prior React `flushSync` warning nor a
+ResizeObserver loop warning.
+
+Final verification passed 519 desktop tests, 63 mobile tests, three
+development-instance tests, the complete Rust workspace (257 main-library
+tests plus all integration, maxx-core, persistence, and normalizer suites; the
+seven explicitly environment-dependent tests remained ignored), production
+TypeScript/Vite/Electron builds, and the isolated packaged desktop smoke. A
+real wheel-scroll pass in the development app exercised the preserved
+`01a0303f-b672-7b63-882e-02b815f32d85` tournament task through mixed images,
+tables, code, commands, and subagent content in both directions, then verified
+Scroll to bottom. The signed `Maxx Preview` package remains available under
+the isolated `com.maxx.preview` identity for human verification.
+
+The portrait browser-screenshot regression reported in session
+`01a03560-3ccf-7f92-a0da-bef2b760170d` is also covered. PNG dimensions are
+read from the fixed IHDR header before the media source is painted, so a
+portrait artifact reserves its real aspect ratio on its first mount instead of
+using the temporary 16:10 fallback for the lifetime of that mount. General
+image and video frames likewise adopt decoded metadata immediately and retain
+the result for later virtualized mounts. The strict Electron journey now
+asserts that a decoded browser artifact's rendered frame matches its natural
+aspect ratio, in addition to asserting that it loaded. The final journey passed
+that new gate, preserved 0 px active-scroll error, traversed all 99 rows while
+mounting at most 32, and had no compatibility or performance failures. The
+complete test run now passes 520 desktop tests, 63 mobile tests, and three
+development-instance tests. Cold-load Computer Use verification against the
+reported session showed its 718 by 1622 screenshot left-aligned in a narrow
+portrait frame with no wide side gutters.
+
+### Streaming scroll-wobble follow-up (2026-08-24)
+
+The bottom-pinned streaming path now has one scroll owner. Previously the
+virtualizer anchored to the end of its own row container while Maxx separately
+anchored the complete transcript, which also includes the sent-message spacer.
+Those endpoints differed. As streamed rows grew and were remeasured, the
+virtualizer, browser anchoring, and Maxx bottom-follow could issue competing
+scroll corrections in adjacent frames. The result was a small but continuous
+up/down reversal even though the transcript eventually reached the bottom.
+
+- Browser scroll anchoring remains disabled for the managed transcript.
+- The virtualizer no longer follows appended rows or remaps the viewport to its
+  internal end. Maxx owns initial bottom placement, sent-message top anchoring,
+  bottom-follow, and preservation of an unpinned reading position.
+- While the sent-message spacer is active, streaming keeps the submitted row
+  at its exact viewport-top anchor. Once the response outgrows that reserved
+  space, normal bottom-follow takes over.
+- Resize-based virtualizer corrections are suppressed while bottom-follow or
+  sent-message anchoring is authoritative, so row measurement cannot fight the
+  active scroll contract.
+- The strict Electron journey now samples `scrollTop` on every animation frame
+  while injecting 40 paragraph-sized streaming deltas. It requires meaningful
+  forward travel and fails on either a single backward movement greater than
+  0.5 px or more than 1 px of cumulative backward movement. This catches
+  oscillation that a final "is at bottom" assertion cannot detect.
+
+Before the fix, the new journey reproduced a 55.5 px backward reversal. The
+verified run sampled 91 frames, advanced 2,777 px, and recorded 0 px maximum
+and cumulative backward movement. The sent row remained 0.046875 px from the
+viewport top while the response fit, then followed the overflowing response to
+the bottom. All 99 fixture rows remained traversable with at most 32 mounted,
+all compatibility and performance gates passed, and the complete repository
+suite passed 520 desktop tests, 63 mobile tests, and three development-instance
+tests.
+
+### Atomic thread-switch follow-up (2026-08-24)
+
+Long virtualized chats no longer expose either their estimated layout or a
+blank transcript while switching. The original readiness guard correctly hid
+unstable virtualizer frames, but it immediately removed the previous chat and
+left the transcript area blank while the incoming thread waited for four
+stable bottom-aligned frames. The tournament fixture remained blank for seven
+animation frames, compared with five for its short text-only companion, which
+made the eventual reveal look like a content-height flash.
+
+The primary timeline now retains the last stable transcript as a noninteractive,
+accessibility-hidden layer while the incoming thread mounts and measures. The
+incoming thread still waits for its media-settled, bottom-aligned stability
+gate. Its ready signal and the removal of the retained layer occur in the same
+React batch, so the user sees one atomic replacement instead of estimated,
+blank, and corrected states. A quick switch back cancels the pending layer and
+keeps the already stable transcript.
+
+The strict Electron journey now samples all 90 animation frames of the
+short-to-tournament switch. It fails if no stable transcript is visible in any
+frame, if the incoming chat's first visible frame is not at the bottom, or if
+any shared visible row moves more than 2 px after reveal. It also records
+scroll-height changes and the number of visible layout-change frames.
+
+An intentionally early reveal reproduced the reported defect with a 345.5 px
+visible row shift, a 1,239 px scroll-height correction, a 346 px temporary
+bottom-distance error, and four visible layout-change frames. The final atomic
+switch recorded zero blank frames, 0 px shared-row movement, 0 px visible
+scroll-height change, and a 0.5 px maximum bottom-distance rounding error. The
+complete functional and performance journey passed, as did 520 desktop tests,
+63 mobile tests, and three development-instance tests. Computer Use verification
+also switched the preserved development tasks in both directions and confirmed
+the correct final content and bottom position without changing transcript data.
 
 ## Acceptance criteria
 

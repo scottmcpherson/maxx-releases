@@ -1,10 +1,24 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { createPortal } from "react-dom";
+import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
-import { buildTimeline } from "../contract/timeline";
 import { delegationAgentStatus } from "../contract/agentActivity";
 import { bylineAnchors, buildRows, rendersRow, TimelineRow } from "../contract/timelineRows";
+import type { BrowserAnnotation } from "../browser";
+import { sentMessageSpacerHeight } from "../chatScroll";
+import {
+  boundedTimelineRange,
+  estimateTimelineRowHeight,
+  MAX_MOUNTED_TIMELINE_ROWS,
+  shouldVirtualizeTimeline,
+  TIMELINE_OVERSCAN_ROWS,
+} from "../timelineVirtualization";
+import {
+  readTimelineRowHeight,
+  rememberTimelineRowHeight,
+  timelineWidthBucket,
+} from "../timelineHeightCache";
 import {
   AgentDefinition,
   ChatProject,
@@ -20,7 +34,8 @@ import { providerSupportsSteering } from "../messageQueue";
 import { splitMentions } from "../mentions";
 import { relativeTime } from "../relativeTime";
 import { parseMaxxAgentChatCommand } from "../slashCommands";
-import { useAppStore } from "../store/appStore";
+import { threadPresentationKey, useAppStore } from "../store/appStore";
+import { buildThreadPresentation } from "../store/threadPresentation";
 import { showsPinnedSummary } from "../summary";
 import { beginWindowDrag } from "../windowDrag";
 import { ipc } from "../ipc";
@@ -46,7 +61,7 @@ import { MentionMenu, useMentionMenu } from "./MentionMenu";
 import { MentionTextarea } from "./MentionTextarea";
 import { SlashCommandMenu, useSlashCommandMenu } from "./SlashCommandMenu";
 import { MessageMedia } from "./MessageMedia";
-import { AttachFilesButton, PendingAttachmentStrip, useComposerAttachments } from "./ComposerAttachments";
+import { AttachFilesButton, PendingAttachmentStrip, useComposerAttachments, type ComposerAttachment } from "./ComposerAttachments";
 import { RuntimePicker } from "./RuntimePicker";
 import { QueuedMessages } from "./QueuedMessages";
 import { BrowserAnnotationPills } from "./BrowserAnnotationPills";
@@ -71,6 +86,8 @@ import { formatActivityName } from "../lib/activityName";
 import { TimelineDisclosure } from "./TimelineDisclosure";
 import { SentAttachment } from "./SentAttachment";
 import { SubagentStatusRow } from "./SubagentStatusRow";
+import { rendererSafeModeEnabled, resumeFullRenderer } from "../rendererRecovery";
+import { recordRendererDuration, recordRendererMeasure } from "../rendererTelemetry";
 
 // Stable references so Streamdown's memoization survives re-renders.
 const markdownPlugins = { code };
@@ -80,6 +97,16 @@ interface PrimaryTextSelection {
   selection: NonNullable<ReturnType<typeof createChatTextSelection>>;
   left: number;
   top: number;
+}
+
+interface OptimisticSentMessage {
+  id: string;
+  threadID: string;
+  text: string;
+  attachments: ComposerAttachment[];
+  annotations: BrowserAnnotation[];
+  baselineUserMessageIDs: string[];
+  at: number;
 }
 
 function TextSelectionActions({
@@ -178,9 +205,17 @@ export function ThreadView({
   const selectedHostID = useAppStore((state) => state.selectedHostID);
   const selectedProjectID = useAppStore((state) => state.selectedProjectID);
   const selectedThreadID = useAppStore((state) => state.selectedThreadID);
-  const activeTurns = useAppStore((state) => state.activeTurnByThread);
-  const queuedMessagesByThread = useAppStore((state) => state.queuedMessagesByThread);
-  const sendingMessageByThread = useAppStore((state) => state.sendingMessageByThread);
+  const selectedPresentation = useAppStore((state) => selectedThreadID
+    ? state.threadPresentations[threadPresentationKey(selectedHostID, selectedThreadID)]
+    : undefined);
+  const selectedThreadHydrated = useAppStore((state) => !selectedThreadID
+    || Boolean(state.hydratedThreadKeys[threadPresentationKey(selectedHostID, selectedThreadID)]));
+  const selectedQueuedMessages = useAppStore((state) => selectedThreadID
+    ? state.queuedMessagesByThread[selectedThreadID]
+    : undefined);
+  const selectedMessageSending = useAppStore((state) => selectedThreadID
+    ? state.sendingMessageByThread[selectedThreadID]
+    : undefined);
   const sendPrompt = useAppStore((state) => state.sendPrompt);
   const steerQueuedMessage = useAppStore((state) => state.steerQueuedMessage);
   const retryQueuedMessage = useAppStore((state) => state.retryQueuedMessage);
@@ -214,6 +249,8 @@ export function ThreadView({
   const [switchingSurface, setSwitchingSurface] = useState(false);
   const [surfaceError, setSurfaceError] = useState<string | null>(null);
   const [primaryTextSelection, setPrimaryTextSelection] = useState<PrimaryTextSelection | null>(null);
+  const [optimisticSentMessage, setOptimisticSentMessage] = useState<OptimisticSentMessage | null>(null);
+  const [safeModeRowCount, setSafeModeRowCount] = useState(40);
 
   const projectWorkspace = useMemo(() => {
     if (!selectedHostID || selectedHostID === "local") return workspace;
@@ -227,19 +264,75 @@ export function ThreadView({
     () => remoteSessions.find((session) => session.host.id === selectedHostID)?.host,
     [remoteSessions, selectedHostID],
   );
-  const thread = useMemo(
+  const threadSnapshot = useMemo(
     () => project?.threads.find((candidate) => candidate.id === selectedThreadID),
     [project, selectedThreadID],
   );
-  const timeline = useMemo(
-    () => (thread ? buildTimeline(thread.runtimeEvents) : []),
-    [thread],
+  const fallbackPresentation = useMemo(
+    () => threadSnapshot ? buildThreadPresentation(threadSnapshot) : undefined,
+    [threadSnapshot],
   );
+  const presentation = selectedPresentation ?? fallbackPresentation;
+  const thread = useMemo(() => threadSnapshot && presentation ? {
+    ...threadSnapshot,
+    runtimeEvents: presentation.events,
+    interactionRequests: presentation.interactionRequests,
+    providerSessionID: presentation.providerSessionID,
+  } : threadSnapshot, [presentation, threadSnapshot]);
+  const activeTurnID = useAppStore((state) => threadSnapshot
+    ? state.activeTurnByThread[threadSnapshot.id]
+    : undefined);
+  const timeline = presentation?.timeline ?? [];
   const terminalTurnIDs = useMemo(
-    () => new Set(timeline.filter((item) => item.type === "terminal").map((item) => item.turnID)),
-    [timeline],
+    () => new Set(presentation?.terminalTurnIDs ?? []),
+    [presentation],
   );
-  const rows = useMemo(() => buildRows(thread, timeline), [thread, timeline]);
+  const projectedRows = useMemo(() => {
+    const startedAt = performance.now();
+    const value = buildRows(thread, timeline);
+    return { value, durationMs: performance.now() - startedAt };
+  }, [thread, timeline]);
+  const persistedRows = projectedRows.value;
+  useLayoutEffect(() => {
+    recordRendererDuration("maxx.thread.projection", projectedRows.durationMs, {
+      threadID: thread?.id,
+      presentationRevision: presentation?.revision,
+      totalRows: persistedRows.length,
+    });
+  }, [persistedRows.length, presentation?.revision, projectedRows, thread?.id]);
+  const persistedOptimisticRow = useMemo(() => {
+    if (!optimisticSentMessage || optimisticSentMessage.threadID !== thread?.id) return undefined;
+    const baseline = new Set(optimisticSentMessage.baselineUserMessageIDs);
+    return persistedRows.find((row) => row.kind === "user"
+      && !baseline.has(row.messageID)
+      && row.text === optimisticSentMessage.text);
+  }, [optimisticSentMessage, persistedRows, thread?.id]);
+  const optimisticRowKey = optimisticSentMessage
+    ? `optimistic-message-${optimisticSentMessage.id}`
+    : undefined;
+  const pendingOptimisticMessage = optimisticSentMessage && !persistedOptimisticRow
+    ? optimisticSentMessage
+    : undefined;
+  const rows = useMemo(() => {
+    if (!pendingOptimisticMessage) return persistedRows;
+    const optimisticRow: TimelineRow = {
+      key: `optimistic-message-${pendingOptimisticMessage.id}`,
+      at: pendingOptimisticMessage.at,
+      kind: "user",
+      messageID: pendingOptimisticMessage.id,
+      text: pendingOptimisticMessage.text,
+      attachments: [],
+      annotations: pendingOptimisticMessage.annotations,
+      textSelections: [],
+    };
+    return [...persistedRows, optimisticRow].sort((left, right) => left.at - right.at);
+  }, [pendingOptimisticMessage, persistedRows]);
+  const displayedRows = useMemo(
+    () => rendererSafeModeEnabled ? rows.slice(-safeModeRowCount) : rows,
+    [rows, safeModeRowCount],
+  );
+  const sentMessageAnchorKey = persistedOptimisticRow?.key
+    ?? (pendingOptimisticMessage ? optimisticRowKey : undefined);
 
   const agents = useMemo(() => projectWorkspace?.agents ?? workspace?.agents ?? [], [projectWorkspace, workspace]);
   const agentsByID = useMemo(
@@ -251,16 +344,25 @@ export function ThreadView({
     const map = new Map<string, ChatThread[]>();
     if (!project || !thread) return map;
     for (const candidate of project.threads) {
-      if (candidate.parentThreadID !== thread.id || !candidate.anchorMessageID) continue;
+      if (candidate.agentID || candidate.parentThreadID !== thread.id || !candidate.anchorMessageID) continue;
       const bucket = map.get(candidate.anchorMessageID);
       if (bucket) bucket.push(candidate);
       else map.set(candidate.anchorMessageID, [candidate]);
     }
     return map;
   }, [project, thread]);
+  const busySideThreadKey = useAppStore((state) => project && thread
+    ? project.threads
+        .filter((candidate) => !candidate.agentID
+          && candidate.parentThreadID === thread.id
+          && state.activeTurnByThread[candidate.id])
+        .map((candidate) => candidate.id)
+        .sort()
+        .join("\n")
+    : "");
   const busySideThreadIDs = useMemo(
-    () => new Set(Object.keys(activeTurns)),
-    [activeTurns],
+    () => new Set(busySideThreadKey ? busySideThreadKey.split("\n") : []),
+    [busySideThreadKey],
   );
   const openSideThread = useMemo(
     () =>
@@ -338,7 +440,11 @@ export function ThreadView({
   }, [selectedThreadID]);
 
   useEffect(() => composerAttachments.discard(), [composerAttachments.discard, selectedThreadID]);
-  useEffect(() => setPrimaryTextSelection(null), [selectedThreadID]);
+  useEffect(() => {
+    setPrimaryTextSelection(null);
+    setOptimisticSentMessage(null);
+    setSafeModeRowCount(40);
+  }, [selectedThreadID]);
 
   // Turning the experiment off must not strand an existing terminal chat with
   // its return control hidden. Restore that chat's persisted GUI surface as
@@ -373,6 +479,10 @@ export function ThreadView({
     return <main className="flex flex-1 min-w-0 items-center justify-center gap-2 bg-background text-sm text-muted-foreground"><Spinner />Loading workspace…</main>;
   }
 
+  if (selectedThreadID && !selectedThreadHydrated) {
+    return <main className="flex flex-1 min-w-0 items-center justify-center gap-2 bg-background text-sm text-muted-foreground"><Spinner />Loading chat…</main>;
+  }
+
   if (!thread || !project) {
     return (
       <NewAgentView
@@ -385,7 +495,7 @@ export function ThreadView({
     );
   }
 
-  const isRunning = !!activeTurns[thread.id];
+  const isRunning = !!activeTurnID;
   const hasComposerContent = draft.trim().length > 0
     || composerAttachments.attachments.length > 0
     || browserAnnotations.length > 0;
@@ -395,8 +505,8 @@ export function ThreadView({
     hasContent: hasComposerContent,
     voiceEnabled,
   });
-  const queuedMessages = queuedMessagesByThread[thread.id] ?? [];
-  const queueActionPending = !!sendingMessageByThread[thread.id];
+  const queuedMessages = selectedQueuedMessages ?? [];
+  const queueActionPending = !!selectedMessageSending;
   const terminalSurface = thread.surface === "terminal";
   // The reply panel and the rail share one slot, so an open side thread leaves
   // the rail nowhere to sit — same as a window too narrow for it, and the
@@ -444,11 +554,35 @@ export function ThreadView({
     }
     setSurfaceError(null);
     setSubmitting(true);
+    const prompt = draft.trim();
+    const attachmentPaths = composerAttachments.payload.attachmentPaths;
+    const attachmentIds = composerAttachments.payload.attachmentIds;
+    const annotations = [...browserAnnotations];
+    const dispatchesImmediately = !agentChat && !isRunning && !queueActionPending && queuedMessages.length === 0;
+    const optimisticID = dispatchesImmediately ? crypto.randomUUID() : null;
+    if (optimisticID) {
+      setOptimisticSentMessage({
+        id: optimisticID,
+        threadID: thread.id,
+        text: prompt,
+        attachments: [...composerAttachments.attachments],
+        annotations,
+        baselineUserMessageIDs: thread.messages
+          .filter((message) => message.role === "user")
+          .map((message) => message.id),
+        at: Math.max(thread.updatedAt, ...persistedRows.map((row) => row.at)) + 0.001,
+      });
+    }
     const sent = await (agentChat
-      ? startSideThread(project.id, thread.id, agentChat.agentIDs, agentChat.prompt, composerAttachments.payload.attachmentPaths, [...browserAnnotations], composerAttachments.payload.attachmentIds)
-      : sendPrompt(draft.trim(), composerAttachments.payload.attachmentPaths, [...browserAnnotations], composerAttachments.payload.attachmentIds));
+      ? startSideThread(project.id, thread.id, agentChat.agentIDs, agentChat.prompt, attachmentPaths, annotations, attachmentIds)
+      : sendPrompt(prompt, attachmentPaths, annotations, attachmentIds));
     setSubmitting(false);
-    if (!sent) return;
+    if (!sent) {
+      if (optimisticID) {
+        setOptimisticSentMessage((current) => current?.id === optimisticID ? null : current);
+      }
+      return;
+    }
     // Sending is a turn boundary: anything still being transcribed has already
     // gone with the message, so the microphone closes with it.
     dictation.clear();
@@ -547,6 +681,23 @@ export function ThreadView({
         {(surfaceError || (terminalSurface ? error : null)) && (
           <Alert variant="destructive" className="mx-auto mt-2 w-[calc(100%-3rem)] max-w-3xl py-1.5"><AlertDescription className="text-xs">{surfaceError || error}</AlertDescription></Alert>
         )}
+        {rendererSafeModeEnabled && !terminalSurface && (
+          <Alert role="status" className="mx-auto mt-2 w-[calc(100%-3rem)] max-w-3xl py-2" data-renderer-safe-mode="true">
+            <AlertDescription className="flex items-center justify-between gap-3 text-xs">
+              <span>
+                Safe mode is showing the newest {displayedRows.length} transcript rows with media paused. Your chat data was not changed.
+              </span>
+              <span className="flex shrink-0 gap-2">
+                {displayedRows.length < rows.length && (
+                  <Button size="sm" variant="outline" onClick={() => setSafeModeRowCount((count) => count + 40)}>
+                    Load earlier
+                  </Button>
+                )}
+                <Button size="sm" onClick={resumeFullRenderer}>Resume full transcript</Button>
+              </span>
+            </AlertDescription>
+          </Alert>
+        )}
         {terminalSurface ? (
           <TerminalView
             key={`${selectedHostID ?? "local"}:${thread.id}`}
@@ -559,14 +710,17 @@ export function ThreadView({
           />
         ) : (
         <>
-        <ThreadTimeline
-          key={thread.id}
+        <StableThreadTimeline
           projectID={project.id}
           threadID={thread.id}
           hostID={selectedHostID}
-          rows={rows}
+          rows={displayedRows}
+          presentationRevision={presentation?.revision ?? 0}
+          optimisticMessage={pendingOptimisticMessage}
+          sentMessageAnchorID={optimisticSentMessage?.id}
+          sentMessageAnchorKey={sentMessageAnchorKey}
           terminalTurnIDs={terminalTurnIDs}
-          activeTurnID={activeTurns[thread.id]}
+          activeTurnID={activeTurnID}
           resolvedStatus={resolvedStatus}
           onResolve={(requestID, decision) =>
             void resolveRequest(project.id, thread.id, requestID, decision)}
@@ -756,28 +910,15 @@ export function ThreadView({
  * ResizeObserver mutates scroll position only; it never feeds layout changes
  * back into React state.
  */
-export function ThreadTimeline({
-  projectID,
-  threadID,
-  hostID,
-  rows,
-  terminalTurnIDs,
-  activeTurnID,
-  resolvedStatus,
-  onResolve,
-  sideThreadsByMessage,
-  busySideThreadIDs,
-  openSideThreadID,
-  onOpenSideThread,
-  agentsByID,
-  turnAgents,
-  turnTimes,
-  onTextSelection,
-}: {
+interface ThreadTimelineProps {
   projectID: string;
   threadID: string;
   hostID?: string;
   rows: TimelineRow[];
+  presentationRevision?: number;
+  optimisticMessage?: OptimisticSentMessage;
+  sentMessageAnchorID?: string;
+  sentMessageAnchorKey?: string;
   terminalTurnIDs: Set<string>;
   activeTurnID: string | undefined;
   resolvedStatus: (requestID: string | undefined) => string | null;
@@ -794,31 +935,152 @@ export function ThreadTimeline({
   turnTimes?: Map<string, number>;
   /** Primary-chat text selection action. Omitted in child/side timelines. */
   onTextSelection?: (selection: NonNullable<ReturnType<typeof createChatTextSelection>>, rect: DOMRect) => void;
-}) {
+  /** Atomically replaces the previous thread after this timeline is stable. */
+  onInitialReady?: () => void;
+}
+
+/**
+ * Keeps the last stable primary transcript painted while the next thread
+ * measures offscreen. The incoming layer replaces it in the same React batch
+ * that marks its bottom-aligned layout ready, so switching never exposes the
+ * virtualizer's estimated or blank intermediate frames.
+ */
+function StableThreadTimeline(props: ThreadTimelineProps) {
+  const [displayedThreadID, setDisplayedThreadID] = useState(props.threadID);
+  const displayedPropsRef = useRef(props);
+  const switching = displayedThreadID !== props.threadID;
+  if (!switching) displayedPropsRef.current = props;
+
+  const layers = switching ? [displayedPropsRef.current, props] : [props];
+  return (
+    <div
+      className="relative flex min-h-0 min-w-0 flex-1"
+      data-chat-timeline-switching={switching ? "true" : "false"}
+    >
+      {layers.map((layerProps) => {
+        const incoming = layerProps.threadID === props.threadID;
+        const retained = switching && !incoming;
+        return (
+          <div
+            key={layerProps.threadID}
+            className={cn("absolute inset-0 flex min-h-0 min-w-0", retained && "pointer-events-none")}
+            aria-hidden={retained ? true : undefined}
+            data-chat-timeline-layer={retained ? "retained" : "incoming"}
+          >
+            <ThreadTimeline
+              {...layerProps}
+              onInitialReady={incoming ? () => setDisplayedThreadID(props.threadID) : undefined}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ThreadTimeline({
+  projectID,
+  threadID,
+  hostID,
+  rows,
+  presentationRevision,
+  optimisticMessage,
+  sentMessageAnchorID,
+  sentMessageAnchorKey,
+  terminalTurnIDs,
+  activeTurnID,
+  resolvedStatus,
+  onResolve,
+  sideThreadsByMessage,
+  busySideThreadIDs,
+  openSideThreadID,
+  onOpenSideThread,
+  agentsByID,
+  turnAgents,
+  turnTimes,
+  onTextSelection,
+  onInitialReady,
+}: ThreadTimelineProps) {
+  const commitStartedAt = performance.now();
   const [ready, setReady] = useState(false);
+  const readyRef = useRef(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const sendSpacerRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
+  const bottomPinnedRef = useRef(true);
+  const manualScrollIntentRef = useRef(false);
+  const sentMessageAnchorActiveRef = useRef(false);
+  const sentMessageAnchorIDRef = useRef<string | null>(null);
+  const sentMessageAnchorKeyRef = useRef<string | null>(null);
+  const timelineWidthRef = useRef(720);
+  const visualAnchorRef = useRef<{ key: string; top: number } | null>(null);
+  const activeScrollUntilRef = useRef(0);
   const showProviderDiagnostics = useAppStore((state) => state.showProviderDiagnostics);
   const revealAgentActivity = useAppStore((state) => state.revealAgentActivity);
+
+  const revealTimeline = useCallback(() => {
+    if (readyRef.current) return;
+    readyRef.current = true;
+    setReady(true);
+    onInitialReady?.();
+  }, [onInitialReady]);
 
   const updateAtBottom = useCallback((next: boolean) => {
     if (isAtBottomRef.current === next) return;
     isAtBottomRef.current = next;
     setIsAtBottom(next);
   }, []);
+  const clearSentMessageAnchor = useCallback(() => {
+    sentMessageAnchorActiveRef.current = false;
+    sentMessageAnchorKeyRef.current = null;
+    if (sendSpacerRef.current) sendSpacerRef.current.style.height = "0px";
+  }, []);
+  const updateSentMessageSpacer = useCallback((): number | null => {
+    if (!sentMessageAnchorActiveRef.current || !sentMessageAnchorKeyRef.current) return null;
+    const viewport = scrollRef.current;
+    const content = contentRef.current;
+    const spacer = sendSpacerRef.current;
+    if (!viewport || !content || !spacer) return null;
+    const anchor = [...content.querySelectorAll<HTMLElement>("[data-row-key]")]
+      .find((candidate) => candidate.dataset.rowKey === sentMessageAnchorKeyRef.current);
+    if (!anchor) return null;
+
+    const viewportRect = viewport.getBoundingClientRect();
+    const anchorTop = viewport.scrollTop + anchor.getBoundingClientRect().top - viewportRect.top;
+    const contentEnd = viewport.scrollTop
+      + spacer.getBoundingClientRect().top
+      - viewportRect.top
+      + Number.parseFloat(getComputedStyle(content).paddingBottom || "0");
+    const nextHeight = sentMessageSpacerHeight(viewport.clientHeight, anchorTop, contentEnd);
+    spacer.style.height = `${nextHeight}px`;
+    return anchorTop;
+  }, []);
   const scrollToBottom = useCallback(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
+    clearSentMessageAnchor();
+    bottomPinnedRef.current = true;
     viewport.scrollTop = viewport.scrollHeight;
     updateAtBottom(true);
-  }, [updateAtBottom]);
+  }, [clearSentMessageAnchor, updateAtBottom]);
   const handleTimelineScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     const viewport = event.currentTarget;
     const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
-    updateAtBottom(distance <= 70);
-  }, [updateAtBottom]);
+    const atBottom = distance <= 70;
+    if (atBottom) {
+      bottomPinnedRef.current = true;
+    }
+    // Browser-driven anchor/layout corrections are trusted scroll events and
+    // must not revoke bottom pinning. Synthetic regression input and explicit
+    // pointer/wheel/touch intent do revoke it.
+    else if (!event.nativeEvent.isTrusted || manualScrollIntentRef.current) {
+      bottomPinnedRef.current = false;
+      clearSentMessageAnchor();
+    }
+    updateAtBottom(atBottom);
+  }, [clearSentMessageAnchor, updateAtBottom]);
 
   // Agents referenced by mention rendering inside user bubbles.
   const mentionAgents = useMemo(
@@ -830,27 +1092,238 @@ export function ThreadTimeline({
     () => bylineAnchors(rows, turnAgents, terminalTurnIDs, showProviderDiagnostics),
     [rows, showProviderDiagnostics, terminalTurnIDs, turnAgents],
   );
+  const renderableRows = useMemo(
+    () => rows.filter((row) => row.kind !== "item"
+      || rendersRow(row.item, terminalTurnIDs, showProviderDiagnostics)),
+    [rows, showProviderDiagnostics, terminalTurnIDs],
+  );
+  const virtualized = useMemo(() => shouldVirtualizeTimeline(renderableRows), [renderableRows]);
+  const estimateRowSize = useCallback(
+    (index: number) => {
+      const row = renderableRows[index];
+      if (!row) return 36;
+      return readTimelineRowHeight(threadID, row.key, timelineWidthRef.current)
+        ?? estimateTimelineRowHeight(row, timelineWidthRef.current);
+    },
+    [renderableRows, threadID],
+  );
+  const rowKey = useCallback(
+    (index: number) => renderableRows[index]?.key ?? index,
+    [renderableRows],
+  );
+  const restoreVisualAnchor = useCallback(() => {
+    const viewport = scrollRef.current;
+    const content = contentRef.current;
+    const anchor = visualAnchorRef.current;
+    visualAnchorRef.current = null;
+    if (!viewport || !content || !anchor || bottomPinnedRef.current || sentMessageAnchorActiveRef.current) return;
+    const viewportTop = viewport.getBoundingClientRect().top;
+    const element = [...content.querySelectorAll<HTMLElement>('[data-timeline-row="true"]')]
+      .find((candidate) => candidate.dataset.rowKey === anchor.key);
+    if (!element) return;
+    const visualDelta = element.getBoundingClientRect().top - viewportTop - anchor.top;
+    if (Math.abs(visualDelta) > 0.25) viewport.scrollTop += visualDelta;
+  }, []);
+  const measureTimelineElement = useCallback((
+    element: HTMLElement,
+    entry: ResizeObserverEntry | undefined,
+    instance: Virtualizer<HTMLDivElement, HTMLElement>,
+  ): number => {
+    const borderSize = entry?.borderBoxSize[0]?.blockSize;
+    const height = borderSize && borderSize > 0 ? borderSize : element.getBoundingClientRect().height;
+    const index = Number(element.dataset.index);
+    const row = Number.isInteger(index) ? renderableRows[index] : undefined;
+    const previousHeight = row
+      ? instance.itemSizeCache.get(row.key) ?? instance.measurementsCache[index]?.size
+      : undefined;
+    const previousStart = Number.isInteger(index) ? instance.measurementsCache[index]?.start : undefined;
+    const previousEnd = previousHeight !== undefined && previousStart !== undefined
+      ? previousStart + previousHeight
+      : undefined;
+    const viewport = scrollRef.current;
+    const content = contentRef.current;
+    if (
+      viewport && content && !bottomPinnedRef.current && !sentMessageAnchorActiveRef.current
+      && (entry !== undefined || manualScrollIntentRef.current || performance.now() <= activeScrollUntilRef.current)
+      && visualAnchorRef.current === null
+      && previousHeight !== undefined && Math.abs(height - previousHeight) > 0.25
+      && previousEnd !== undefined && previousEnd <= (instance.scrollOffset ?? 0) + 1
+    ) {
+      const viewportTop = viewport.getBoundingClientRect().top;
+      const anchor = [...content.querySelectorAll<HTMLElement>('[data-timeline-row="true"]')]
+        .filter((candidate) => candidate !== element && candidate.getBoundingClientRect().top >= viewportTop - 0.5)
+        .sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0];
+      if (anchor?.dataset.rowKey) {
+        visualAnchorRef.current = {
+          key: anchor.dataset.rowKey,
+          top: anchor.getBoundingClientRect().top - viewportTop,
+        };
+      }
+    }
+    if (row) rememberTimelineRowHeight(threadID, row.key, timelineWidthRef.current, height);
+    return height;
+  }, [renderableRows, restoreVisualAnchor, threadID]);
+  const rowVirtualizer = useVirtualizer({
+    count: renderableRows.length,
+    enabled: virtualized,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: estimateRowSize,
+    getItemKey: rowKey,
+    rangeExtractor: boundedTimelineRange,
+    overscan: TIMELINE_OVERSCAN_ROWS,
+    gap: 12,
+    paddingStart: 8,
+    paddingEnd: 24,
+    // Count changes must not remap the virtual container's endpoint because
+    // the real chat endpoint also includes the external sent-message spacer.
+    anchorTo: "start",
+    // The sent-message spacer lives outside the virtual container, so the
+    // virtualizer's own end is not the viewport's true end. The timeline's
+    // ResizeObserver below is the sole bottom-follow owner.
+    followOnAppend: false,
+    measureElement: measureTimelineElement,
+    directDomUpdates: true,
+    directDomUpdatesMode: "transform",
+    useFlushSync: false,
+    useAnimationFrameWithResizeObserver: true,
+    onChange: restoreVisualAnchor,
+  });
+  rowVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (
+      bottomPinnedRef.current
+      || sentMessageAnchorActiveRef.current
+      || manualScrollIntentRef.current
+      || performance.now() <= activeScrollUntilRef.current
+    ) return false;
+    const offset = (instance.scrollOffset ?? 0) + instance.scrollAdjustments;
+    const firstMeasurement = !instance.itemSizeCache.has(item.key);
+    return firstMeasurement
+      ? item.start < offset
+      : item.end <= offset && instance.scrollDirection !== "backward";
+  };
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const mountedRows = virtualized
+    ? virtualRows.map((virtualRow) => ({ index: virtualRow.index }))
+    : renderableRows.map((_, index) => ({ index }));
 
   useLayoutEffect(() => {
+    const content = contentRef.current;
+    recordRendererMeasure("maxx.thread.commit", commitStartedAt, {
+      threadID,
+      presentationRevision,
+      totalRows: renderableRows.length,
+      mountedRows: content?.querySelectorAll('[data-timeline-row="true"]').length ?? mountedRows.length,
+      decodedMedia: content?.querySelectorAll('[data-media-state="loaded"]').length ?? 0,
+    });
+  }, [mountedRows.length, presentationRevision, renderableRows.length, threadID]);
+
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!content) return;
+    let frame: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        const width = content.clientWidth;
+        if (!width || timelineWidthBucket(width) === timelineWidthBucket(timelineWidthRef.current)) return;
+        timelineWidthRef.current = width;
+        if (virtualized) rowVirtualizer.measure();
+      });
+    });
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [rowVirtualizer, virtualized]);
+
+  useLayoutEffect(() => {
+    readyRef.current = false;
+    setReady(false);
+    bottomPinnedRef.current = true;
     scrollToBottom();
-    setReady(true);
   }, [scrollToBottom, threadID]);
+
+  useLayoutEffect(() => {
+    if (!sentMessageAnchorID || !sentMessageAnchorKey) {
+      clearSentMessageAnchor();
+      sentMessageAnchorIDRef.current = null;
+      return;
+    }
+    const newSend = sentMessageAnchorIDRef.current !== sentMessageAnchorID;
+    sentMessageAnchorIDRef.current = sentMessageAnchorID;
+    sentMessageAnchorKeyRef.current = sentMessageAnchorKey;
+    if (newSend) sentMessageAnchorActiveRef.current = true;
+    if (!sentMessageAnchorActiveRef.current) return;
+    bottomPinnedRef.current = true;
+    const viewport = scrollRef.current;
+    const anchorTop = updateSentMessageSpacer();
+    if (viewport && anchorTop !== null) {
+      viewport.scrollTop = anchorTop;
+      updateAtBottom(true);
+    }
+  }, [clearSentMessageAnchor, sentMessageAnchorID, sentMessageAnchorKey, updateAtBottom, updateSentMessageSpacer]);
 
   useEffect(() => {
     const viewport = scrollRef.current;
     const content = contentRef.current;
     if (!viewport || !content) return;
-    const observer = new ResizeObserver(() => {
-      if (isAtBottomRef.current) viewport.scrollTop = viewport.scrollHeight;
-    });
+    let scrollFrame: number | null = null;
+    let initialStableBottomFrames = 0;
+    let initialBottomAttempts = 0;
+    const commitBottomWrite = () => {
+      scrollFrame = null;
+      if (!bottomPinnedRef.current) {
+        // A user scroll can revoke following after this frame was queued.
+        // Never let the stale write snap the transcript back to the bottom.
+        revealTimeline();
+        return;
+      }
+      // Capture the pinned intent when ResizeObserver fires. A content-size
+      // change can dispatch a scroll event before this frame and make the
+      // newly positive bottom distance look like a user scroll.
+      const anchorTop = updateSentMessageSpacer();
+      const spacerHeight = sendSpacerRef.current?.getBoundingClientRect().height ?? 0;
+      viewport.scrollTop = anchorTop !== null && spacerHeight > 0
+        ? anchorTop
+        : viewport.scrollHeight;
+      updateAtBottom(true);
+      initialBottomAttempts += 1;
+      const bottomDistance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      const waitingForVisibleMedia = content.querySelector('[data-media-state="loading"]') !== null;
+      initialStableBottomFrames = !waitingForVisibleMedia && Math.abs(bottomDistance) <= 1
+        ? initialStableBottomFrames + 1
+        : 0;
+      if (initialStableBottomFrames < 4 && initialBottomAttempts < 120) {
+        scrollFrame = requestAnimationFrame(commitBottomWrite);
+      } else {
+        revealTimeline();
+      }
+    };
+    const scheduleBottomWrite = () => {
+      if (!bottomPinnedRef.current || scrollFrame !== null) return;
+      scrollFrame = requestAnimationFrame(commitBottomWrite);
+    };
+    const observer = new ResizeObserver(scheduleBottomWrite);
     observer.observe(content);
-    return () => observer.disconnect();
-  }, [threadID]);
+    observer.observe(viewport);
+    // Keep a newly mounted transcript hidden until its measured bottom has
+    // settled. The primary timeline switcher keeps the previous chat visible
+    // during these frames, then swaps the stable transcript atomically.
+    scheduleBottomWrite();
+    return () => {
+      observer.disconnect();
+      if (scrollFrame !== null) cancelAnimationFrame(scrollFrame);
+    };
+  }, [revealTimeline, threadID, updateAtBottom, updateSentMessageSpacer]);
 
   return (
     <div
       className={cn("relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden", !ready && "invisible")}
       role="log"
+      data-chat-timeline-thread={threadID}
+      data-chat-timeline-ready={ready ? "true" : "false"}
       onPointerUp={(event) => {
         if (!onTextSelection) return;
         const selection = window.getSelection();
@@ -864,17 +1337,67 @@ export function ThreadTimeline({
     >
       <div
         ref={scrollRef}
+        data-chat-scroll-viewport="true"
         className="min-h-0 flex-1 overflow-auto"
-        style={{ scrollbarGutter: "stable both-edges" }}
+        style={{ scrollbarGutter: "stable both-edges", overflowAnchor: "none" }}
         onScroll={handleTimelineScroll}
+        onWheel={() => {
+          activeScrollUntilRef.current = performance.now() + 160;
+          manualScrollIntentRef.current = true;
+          requestAnimationFrame(() => { manualScrollIntentRef.current = false; });
+        }}
+        onPointerDown={() => {
+          activeScrollUntilRef.current = performance.now() + 160;
+          manualScrollIntentRef.current = true;
+        }}
+        onPointerUp={() => { manualScrollIntentRef.current = false; }}
+        onPointerCancel={() => { manualScrollIntentRef.current = false; }}
+        onTouchStart={() => {
+          activeScrollUntilRef.current = performance.now() + 160;
+          manualScrollIntentRef.current = true;
+        }}
+        onTouchEnd={() => { manualScrollIntentRef.current = false; }}
       >
-        <div ref={contentRef} className="mx-auto flex h-max min-h-full w-[calc(100%-2rem)] max-w-3xl flex-col gap-3 overflow-x-hidden pb-6 pt-2">
-        {rows.map((row) => {
+        <div ref={contentRef} className="relative mx-auto min-h-full w-[calc(100%-2rem)] max-w-3xl overflow-x-hidden">
+        <div
+          key={virtualized ? "virtual" : "static"}
+          ref={virtualized ? rowVirtualizer.containerRef : undefined}
+          className={cn("relative w-full", !virtualized && "flex flex-col gap-3 py-2 pb-6")}
+          data-total-rows={renderableRows.length}
+          data-mounted-row-ceiling={MAX_MOUNTED_TIMELINE_ROWS}
+        >
+        {mountedRows.map((mountedRow) => {
+          const row = renderableRows[mountedRow.index];
+          if (!row) return null;
+          return (
+            <div
+              key={row.key}
+              ref={virtualized ? rowVirtualizer.measureElement : undefined}
+              data-index={virtualized ? mountedRow.index : undefined}
+              data-virtual-row={virtualized ? "true" : undefined}
+              data-timeline-row="true"
+              data-row-key={row.key}
+              className={cn("w-full", virtualized && "absolute left-0 top-0")}
+            >
+            {(() => {
           if (row.kind === "user") {
             const anchored = sideThreadsByMessage?.get(row.messageID) ?? [];
+            const optimistic = optimisticMessage?.id === row.messageID ? optimisticMessage : undefined;
             return (
-              <Message key={row.key} align="end" className="flex flex-col items-end gap-1.5">
+              <Message
+                key={row.key}
+                align="end"
+                className="flex flex-col items-end gap-1.5"
+                data-row-key={row.key}
+                data-message-id={row.messageID}
+                data-optimistic={optimistic ? "true" : undefined}
+              >
                 <MessageContent className="items-end gap-1.5">
+                {optimistic && optimistic.attachments.length > 0 && (
+                  <div className="flex w-fit max-w-[min(82%,35rem)] justify-end">
+                    <PendingAttachmentStrip attachments={optimistic.attachments} />
+                  </div>
+                )}
                 {row.attachments.length > 0 && (
                   <div className="flex w-fit max-w-[min(82%,35rem)] flex-wrap justify-end gap-1.5">
                     {row.attachments.map((attachment) => (
@@ -943,7 +1466,6 @@ export function ThreadTimeline({
           }
           const byline = bylineByRowKey.get(row.key);
           const item = row.item;
-          if (!rendersRow(item, terminalTurnIDs, showProviderDiagnostics)) return null;
           const rendered = (() => {
           switch (item.type) {
             case "assistantText":
@@ -1006,7 +1528,12 @@ export function ThreadTimeline({
               {rendered}
             </Fragment>
           );
+            })()}
+            </div>
+          );
         })}
+        </div>
+        <div ref={sendSpacerRef} className="shrink-0" aria-hidden="true" style={{ height: 0 }} />
         {rows.length === 0 && <p className="m-auto text-center text-sm text-muted-foreground">Send a message to begin.</p>}
         </div>
       </div>

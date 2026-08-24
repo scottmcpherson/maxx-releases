@@ -43,6 +43,63 @@ pub async fn workspace_snapshot(state: Arc<AppState>) -> Result<WorkspaceDocumen
     Ok(state.workspace.lock().await.clone())
 }
 
+/// Lightweight workspace metadata for startup, sidebar, settings, and search.
+/// Transcript content remains backend-owned until a thread is opened.
+pub async fn workspace_catalog(state: Arc<AppState>) -> Result<WorkspaceDocument, String> {
+    Ok(state.workspace.lock().await.catalog_snapshot())
+}
+
+pub async fn thread_snapshot(
+    state: Arc<AppState>,
+    project_id: Uuid,
+    thread_id: Uuid,
+) -> Result<ChatThread, String> {
+    let workspace = state.workspace.lock().await;
+    workspace
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.threads.iter().find(|thread| thread.id == thread_id))
+        .cloned()
+        .ok_or_else(|| "Unknown thread".to_string())
+}
+
+#[derive(Serialize)]
+pub struct ThreadReconciliation {
+    pub messages: Vec<ChatMessage>,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: AppleDate,
+    #[serde(rename = "lastTurnID")]
+    pub last_turn_id: Option<Uuid>,
+    #[serde(rename = "providerSessionID")]
+    pub provider_session_id: Option<String>,
+    #[serde(rename = "interactionRequests")]
+    pub interaction_requests: Vec<RuntimeInteractionRecord>,
+}
+
+/// Return only the canonical fields that a renderer-owned live presentation
+/// cannot derive. This keeps turn completion off the full-workspace boundary.
+pub async fn thread_reconciliation(
+    state: Arc<AppState>,
+    project_id: Uuid,
+    thread_id: Uuid,
+) -> Result<ThreadReconciliation, String> {
+    let workspace = state.workspace.lock().await;
+    let thread = workspace
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.threads.iter().find(|thread| thread.id == thread_id))
+        .ok_or("Unknown thread")?;
+    Ok(ThreadReconciliation {
+        messages: thread.messages.clone(),
+        updated_at: thread.updated_at,
+        last_turn_id: thread.last_turn_id,
+        provider_session_id: thread.provider_session_id.clone(),
+        interaction_requests: thread.interaction_requests.clone(),
+    })
+}
+
 /// Backend-authoritative inventory of in-flight provider turns for sidebar activity.
 pub async fn active_turns(state: Arc<AppState>) -> Result<Vec<ActiveTurnInfo>, String> {
     Ok(state.runtime.active_turns().await)
@@ -730,6 +787,15 @@ fn validate_surface_prompt(
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+pub struct PromptAdmission {
+    #[serde(rename = "turnID")]
+    pub turn_id: Uuid,
+    pub messages: Vec<ChatMessage>,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: AppleDate,
+}
+
 pub async fn send_prompt(
     state: Arc<AppState>,
     project_id: Uuid,
@@ -739,7 +805,7 @@ pub async fn send_prompt(
     attachment_ids: Vec<Uuid>,
     annotations: Vec<BrowserAnnotationContext>,
     text_selections: Vec<ChatTextSelection>,
-) -> Result<Uuid, String> {
+) -> Result<PromptAdmission, String> {
     let has_terminal_extras = !attachment_paths.is_empty()
         || !attachment_ids.is_empty()
         || !annotations.is_empty()
@@ -753,7 +819,7 @@ pub async fn send_prompt(
     );
     let turn_id = Uuid::new_v4();
     let title_message = prompt.clone();
-    let (request, title_job) = {
+    let (request, title_job, messages, updated_at) = {
         let mut workspace = state.workspace.lock().await;
         let project_folder = workspace
             .projects
@@ -781,6 +847,7 @@ pub async fn send_prompt(
             .is_none()
             .then(|| thread.context_seed.clone())
             .flatten();
+        let first_admitted_message = thread.messages.len();
         // Recorded before the user turn so the transcript reads in order, and as
         // `system` so it never re-enters a later handoff as conversation.
         if let Some((handoff, from_label)) = &handoff {
@@ -861,7 +928,8 @@ pub async fn send_prompt(
                 &profiles,
             ),
         });
-        (request, title_job)
+        let messages = thread.messages[first_admitted_message..].to_vec();
+        (request, title_job, messages, thread.updated_at)
     };
     state.save().await;
     // Inventory must include this turn before the command returns so a concurrent
@@ -876,7 +944,11 @@ pub async fn send_prompt(
         tokio::spawn(title_state.run_title_generation(project_id, thread_id, job));
     }
     tokio::spawn(state_arc.run_turn(project_id, request));
-    Ok(turn_id)
+    Ok(PromptAdmission {
+        turn_id,
+        messages,
+        updated_at,
+    })
 }
 
 /// Run a prompt in a dedicated automation thread and wait for its terminal

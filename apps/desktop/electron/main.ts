@@ -34,6 +34,7 @@ import type {
   NativeContextMenuAction,
   NativeContextMenuRequest,
 } from "./contracts.js";
+import { RendererRecoveryMonitor } from "./renderer-health.js";
 import { SidecarClient } from "./sidecar-client.js";
 import { MaxxUpdater } from "./updater.js";
 
@@ -53,9 +54,14 @@ const developmentRendererURL = configuredDevelopmentRendererURL();
 const appSmoke = process.argv.includes("--app-smoke");
 const browserSmoke = process.argv.includes("--browser-smoke");
 const hermesBrowserSmoke = process.argv.includes("--hermes-browser-smoke");
+const rendererRecoverySmoke = process.argv.includes("--renderer-recovery-smoke");
 const chatRegressionSmoke = process.argv.includes("--chat-regression-smoke");
 const chatRegressionEnforcePerformance = process.argv.includes("--chat-regression-enforce-performance");
 const chatRegressionEnforceCompatibility = process.argv.includes("--chat-regression-enforce-compatibility");
+const chatRegressionStressCycles = Math.max(1, Math.min(10, Number(
+  process.argv.find((argument) => argument.startsWith("--chat-regression-stress-cycles="))
+    ?.slice("--chat-regression-stress-cycles=".length) ?? "1",
+) || 1));
 const chatRegressionProjectID = process.argv.find((argument) => argument.startsWith("--chat-regression-project-id="))
   ?.slice("--chat-regression-project-id=".length) ?? "";
 const chatRegressionParentThreadID = process.argv.find((argument) => argument.startsWith("--chat-regression-parent-thread-id="))
@@ -74,7 +80,7 @@ const chatRegressionAttachmentPaths = (() => {
 const terminalUiSmoke = process.argv.includes("--terminal-ui-smoke");
 const terminalUiProject = process.argv.find((argument) => argument.startsWith("--terminal-ui-project="))
   ?.slice("--terminal-ui-project=".length) || process.cwd();
-const smokeMode = appSmoke || browserSmoke || hermesBrowserSmoke || chatRegressionSmoke || terminalUiSmoke;
+const smokeMode = appSmoke || browserSmoke || hermesBrowserSmoke || rendererRecoverySmoke || chatRegressionSmoke || terminalUiSmoke;
 const smokeUserData = process.argv.find((argument) => argument.startsWith("--browser-smoke-user-data="))?.slice("--browser-smoke-user-data=".length);
 const BEST_BUY_BENCHMARK = "https://www.bestbuy.com/site/searchpage.jsp?browsedCategory=pcmcat335400050008&id=pcat17071&qp=brand_facet%3DBrand%7EBambu+Lab%5Estorepickupstores_facet%3DStore+Availability+-+In+Store+Pickup%7E885&st=categoryid%24pcmcat335400050008";
 const HERMES_SMOKE_MODEL = "custom:vllm-spark:unsloth/Qwen3.6-35B-A3B-NVFP4";
@@ -123,6 +129,17 @@ let quitting = false;
 let quitCleanupStarted = false;
 let staleDevelopmentRendererRecoveryRequested = false;
 const STALE_DEVELOPMENT_RENDERER_EXIT_CODE = 75;
+const RENDERER_STABLE_RESET_MS = 60_000;
+const rendererRecovery = new RendererRecoveryMonitor();
+let rendererSafeMode = false;
+let rendererStableTimer: NodeJS.Timeout | null = null;
+let rendererLoadStartedAt = 0;
+let rendererUnresponsiveAt: number | null = null;
+let rendererFailureEvents = 0;
+let rendererUnresponsiveEvents = 0;
+let rendererPerformanceEntries = 0;
+const rendererRuntimeRequests = new Map<string, { calls: number; totalBytes: number; maxBytes: number }>();
+let rendererContext: { threadID?: string; presentationRevision?: number } = {};
 const authorizedMedia = new Set<string>();
 const reportedChatRegressionWarnings = new Set<string>();
 // Keep this list aligned with the renderer and Rust validators.
@@ -145,8 +162,12 @@ function isSupportedAttachmentPath(filePath: string): boolean {
     return false;
   }
 }
+
+function rendererRuntimeSnapshot(): Record<string, { calls: number; totalBytes: number; maxBytes: number }> {
+  return Object.fromEntries(rendererRuntimeRequests);
+}
 const RUNTIME_METHODS = new Set([
-  "workspace_snapshot", "active_turns", "git_status", "git_branches", "git_checkout", "git_create_branch", "git_commit", "git_push",
+  "workspace_snapshot", "workspace_catalog", "thread_snapshot", "thread_reconciliation", "active_turns", "git_status", "git_branches", "git_checkout", "git_create_branch", "git_commit", "git_push",
   "list_automations", "create_automation", "update_automation", "delete_automation", "run_automation",
   "add_project", "remove_project", "add_thread", "add_chat",
   "add_thread_with_runtime", "remove_thread", "update_thread", "update_profiles",
@@ -179,6 +200,76 @@ function emitRenderer(event: string, payload: JsonValue): void {
     contents.send(`maxx:event:${event}`, payload);
   } catch (error) {
     if (!contents.isDestroyed() && !contents.mainFrame.isDestroyed()) throw error;
+  }
+}
+
+function rendererContextKey(): string {
+  return rendererContext.threadID || "renderer";
+}
+
+function rendererHealthSnapshot(): {
+  failures: number;
+  unresponsive: number;
+  performanceEntries: number;
+  safeMode: boolean;
+} {
+  return {
+    failures: rendererFailureEvents,
+    unresponsive: rendererUnresponsiveEvents,
+    performanceEntries: rendererPerformanceEntries,
+    safeMode: rendererSafeMode,
+  };
+}
+
+function recordRendererPerformance(rawEntries: unknown): void {
+  if (!Array.isArray(rawEntries)) return;
+  const entries = rawEntries.slice(0, 20).flatMap((rawEntry) => {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return [];
+    const entry = rawEntry as Record<string, unknown>;
+    const name = typeof entry.name === "string" && /^maxx\.[a-z0-9.-]{1,80}$/.test(entry.name)
+      ? entry.name
+      : null;
+    const durationMs = typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)
+      ? Math.max(0, Math.min(120_000, entry.durationMs))
+      : null;
+    if (!name || durationMs === null) return [];
+    const threadID = typeof entry.threadID === "string" && entry.threadID.length <= 128
+      ? entry.threadID
+      : undefined;
+    const presentationRevision = typeof entry.presentationRevision === "number"
+      && Number.isSafeInteger(entry.presentationRevision)
+      && entry.presentationRevision >= 0
+      ? entry.presentationRevision
+      : undefined;
+    if (threadID) rendererContext.threadID = threadID;
+    if (presentationRevision !== undefined) rendererContext.presentationRevision = presentationRevision;
+    return [{
+      name,
+      durationMs: Math.round(durationMs * 10) / 10,
+      threadID,
+      presentationRevision,
+      totalRows: typeof entry.totalRows === "number" ? Math.max(0, Math.floor(entry.totalRows)) : undefined,
+      mountedRows: typeof entry.mountedRows === "number" ? Math.max(0, Math.floor(entry.mountedRows)) : undefined,
+      decodedMedia: typeof entry.decodedMedia === "number" ? Math.max(0, Math.floor(entry.decodedMedia)) : undefined,
+    }];
+  });
+  if (entries.length === 0) return;
+  rendererPerformanceEntries += entries.length;
+  process.stderr.write(`MAXX_RENDERER_PERFORMANCE ${JSON.stringify({ entries })}\n`);
+}
+
+async function loadApplicationRenderer(safeMode: boolean): Promise<void> {
+  const window = mainWindow;
+  if (!window || window.isDestroyed()) return;
+  rendererSafeMode = safeMode;
+  rendererLoadStartedAt = Date.now();
+  const query = safeMode ? { "maxx-renderer-safe-mode": "1" } : undefined;
+  if (development) {
+    const url = new URL(developmentRendererURL);
+    if (safeMode) url.searchParams.set("maxx-renderer-safe-mode", "1");
+    await window.loadURL(url.toString());
+  } else {
+    await window.loadFile(path.join(desktopDirectory, "dist", "index.html"), { query });
   }
 }
 
@@ -347,6 +438,43 @@ async function createWindow(): Promise<void> {
     event.preventDefault();
     mainWindow?.setTitle(applicationDisplayName);
   });
+  mainWindow.webContents.on("did-start-loading", () => {
+    rendererLoadStartedAt = Date.now();
+  });
+  mainWindow.webContents.on("did-finish-load", () => {
+    const contextKey = rendererContextKey();
+    process.stderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
+      event: "loaded",
+      safeMode: rendererSafeMode,
+      loadMs: rendererLoadStartedAt > 0 ? Date.now() - rendererLoadStartedAt : undefined,
+      ...rendererContext,
+    })}\n`);
+    if (rendererStableTimer) clearTimeout(rendererStableTimer);
+    rendererStableTimer = rendererSafeMode
+      ? null
+      : setTimeout(() => {
+          rendererRecovery.markStable(contextKey);
+          rendererStableTimer = null;
+        }, RENDERER_STABLE_RESET_MS);
+  });
+  mainWindow.on("unresponsive", () => {
+    rendererUnresponsiveEvents += 1;
+    rendererUnresponsiveAt = Date.now();
+    process.stderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
+      event: "unresponsive",
+      safeMode: rendererSafeMode,
+      ...rendererContext,
+    })}\n`);
+  });
+  mainWindow.on("responsive", () => {
+    process.stderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
+      event: "responsive",
+      unresponsiveMs: rendererUnresponsiveAt === null ? undefined : Date.now() - rendererUnresponsiveAt,
+      safeMode: rendererSafeMode,
+      ...rendererContext,
+    })}\n`);
+    rendererUnresponsiveAt = null;
+  });
   if (appSmoke || chatRegressionSmoke) {
     mainWindow.webContents.on("console-message", (details) => {
       if (details.level === "warning" || details.level === "error") {
@@ -395,12 +523,40 @@ async function createWindow(): Promise<void> {
   });
   mainWindow.webContents.on("render-process-gone", (_event, details) => {
     if (quitting || details.reason === "clean-exit") return;
-    process.stderr.write(`MAXX_RENDERER_RECOVERY ${JSON.stringify({ reason: details.reason, exitCode: details.exitCode })}\n`);
+    rendererFailureEvents += 1;
+    if (rendererStableTimer) {
+      clearTimeout(rendererStableTimer);
+      rendererStableTimer = null;
+    }
+    const decision = rendererRecovery.recordFailure(rendererContextKey());
+    process.stderr.write(`MAXX_RENDERER_FAILURE ${JSON.stringify({
+      reason: details.reason,
+      exitCode: details.exitCode,
+      safeMode: rendererSafeMode,
+      ...rendererContext,
+      ...decision,
+    })}\n`);
     browser?.setVisible(false);
     const window = mainWindow;
+    if (decision.action === "halt") {
+      if (!smokeMode && window && !window.isDestroyed()) {
+        void dialog.showMessageBox(window, {
+          type: "error",
+          message: "Maxx paused renderer recovery",
+          detail: "The recovery view also stopped unexpectedly, so Maxx will not reload it in a loop. Your chat data was not changed.",
+          buttons: ["Try safe mode again", "Quit Maxx"],
+          defaultId: 0,
+          cancelId: 1,
+        }).then(({ response }) => {
+          if (response === 0) void loadApplicationRenderer(true);
+          else app.quit();
+        });
+      }
+      return;
+    }
     setTimeout(() => {
       if (!window || window !== mainWindow || window.isDestroyed() || window.webContents.isDestroyed()) return;
-      window.webContents.reload();
+      void loadApplicationRenderer(decision.action === "safe-mode");
     }, 250);
   });
   mainWindow.on("close", (event) => {
@@ -487,8 +643,62 @@ async function createWindow(): Promise<void> {
     },
     onLog: (line) => console.error(`[maxx-runtime] ${line}`),
   });
-  if (development) await mainWindow.loadURL(developmentRendererURL);
-  else await mainWindow.loadFile(path.join(desktopDirectory, "dist", "index.html"));
+  await loadApplicationRenderer(false);
+}
+
+async function runRendererRecoverySmoke(): Promise<void> {
+  registerMediaProtocol();
+  registerIPC();
+  await createWindow();
+  const project = await runtime!.request("add_project", { folderPath: process.cwd() }, 5_000) as Record<string, JsonValue>;
+  await runtime!.request("add_thread", {
+    projectId: String(project.id),
+    provider: "codex",
+    model: "default",
+    title: "Renderer recovery fixture",
+  }, 5_000);
+  const selected = new Promise<void>((resolve) => mainWindow!.webContents.once("did-finish-load", () => resolve()));
+  mainWindow!.webContents.reload();
+  await selected;
+  await new Promise((resolve) => setTimeout(resolve, 1_200));
+  const observedSafeModes: boolean[] = [];
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const loaded = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error(`renderer recovery ${attempt + 1} did not finish loading`)), 10_000);
+      mainWindow!.webContents.once("did-finish-load", () => {
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+    mainWindow!.webContents.forcefullyCrashRenderer();
+    await loaded;
+    observedSafeModes.push(await mainWindow!.webContents.executeJavaScript(
+      `new URLSearchParams(location.search).get("maxx-renderer-safe-mode") === "1"`,
+    ) as boolean);
+  }
+  let safeModeBanner = false;
+  for (let attempt = 0; attempt < 50 && !safeModeBanner; attempt += 1) {
+    safeModeBanner = await mainWindow!.webContents.executeJavaScript(
+      `Boolean(document.querySelector('[data-renderer-safe-mode="true"]'))`,
+    ) as boolean;
+    if (!safeModeBanner) await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  let unexpectedReload = false;
+  mainWindow!.webContents.once("did-finish-load", () => { unexpectedReload = true; });
+  mainWindow!.webContents.forcefullyCrashRenderer();
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  if (observedSafeModes.join(",") !== "false,false,true") {
+    throw new Error(`unexpected recovery sequence ${observedSafeModes.join(",")}`);
+  }
+  if (!safeModeBanner) throw new Error("safe-mode renderer did not expose its recoverable transcript banner");
+  if (unexpectedReload) throw new Error("safe-mode renderer failure restarted an automatic reload loop");
+  process.stdout.write(`MAXX_RENDERER_RECOVERY_SMOKE ${JSON.stringify({
+    ok: true,
+    observedSafeModes,
+    safeModeBanner,
+    finalAction: "halt",
+    failures: rendererHealthSnapshot().failures,
+  })}\n`);
 }
 
 async function runAppSmoke(): Promise<void> {
@@ -739,7 +949,7 @@ async function runAppSmoke(): Promise<void> {
   const smokeAnnotationPreview = nativeImage.createFromDataURL(`data:image/png;base64,${SMOKE_ANNOTATION_PNG}`);
   if (smokeAnnotationPreview.isEmpty()) throw new Error("packaged annotation fixture PNG did not decode");
   const smokeAnnotationPreviewDataUrl = smokeAnnotationPreview.resize({ width: 96, height: 64, quality: "good" }).toDataURL();
-  const turnId = await runtime!.request("send_prompt", {
+  const promptAdmission = await runtime!.request("send_prompt", {
     projectId,
     threadId,
     // Exercise the runtime's ownership guard through the packaged bridge: a
@@ -764,7 +974,8 @@ async function runAppSmoke(): Promise<void> {
       rect: { x: 10, y: 20, width: 100, height: 30 },
       createdAt: Date.now(),
     }],
-  }, 5_000) as string;
+  }, 5_000) as Record<string, JsonValue>;
+  const turnId = String(promptAdmission.turnID ?? "");
   const persisted = await runtime!.request("workspace_snapshot", {}, 5_000) as Record<string, JsonValue>;
   const persistedProject = (persisted.projects as Array<Record<string, JsonValue>>).find((value) => value.id === projectId);
   const persistedThread = (persistedProject?.threads as Array<Record<string, JsonValue>> | undefined)?.find((value) => value.id === threadId);
@@ -1249,7 +1460,12 @@ async function runHermesBrowserSmoke(): Promise<void> {
       "4. Snapshot the Best Buy page with includeScreenshot=true.",
       "5. Reply with the fixture status, Best Buy page title, final URL, and whether the screenshot succeeded. Do not skip any browser action.",
     ].join("\n");
-    turnId = await client.request("send_prompt", { projectId, threadId, prompt, attachmentPaths: [] }, 30_000) as string;
+    const promptAdmission = await client.request(
+      "send_prompt",
+      { projectId, threadId, prompt, attachmentPaths: [] },
+      30_000,
+    ) as Record<string, JsonValue>;
+    turnId = String(promptAdmission.turnID ?? "");
     finishTurnId = turnId;
     const alreadyFinished = finishEvents.some((event) => event.turnID === turnId);
     if (!alreadyFinished) {
@@ -1310,6 +1526,13 @@ function registerIPC(): void {
     if (typeof method !== "string") throw new Error("IPC method must be a string");
     const params = (rawParams ?? {}) as Record<string, unknown>;
     switch (method) {
+      case "renderer_performance":
+        recordRendererPerformance(params.entries);
+        return null;
+      case "renderer_recovery_resume":
+        rendererRecovery.reset();
+        setTimeout(() => { void loadApplicationRenderer(false); }, 0);
+        return null;
       case "browser_view_bounds":
         browser?.setBounds(params.bounds as BrowserViewBounds);
         return null;
@@ -1460,13 +1683,28 @@ function registerIPC(): void {
         };
       default: {
         if (!RUNTIME_METHODS.has(method)) throw new Error(`IPC method is not allowed: ${method}`);
-        if (chatRegressionSmoke && quitting) return null;
+        if (smokeMode && quitting) return null;
         if (!runtime) throw new Error("Maxx runtime is not ready");
-        const value = await runtime.request(method, (params as unknown) as JsonValue);
+        let value: JsonValue;
+        try {
+          value = await runtime.request(method, (params as unknown) as JsonValue);
+        } catch (error) {
+          if (smokeMode && quitting) return null;
+          throw error;
+        }
         if (method === "resolve_media_source" && value && typeof value === "object" && !Array.isArray(value) && typeof value.path === "string") {
           authorizedMedia.add(path.resolve(value.path));
         }
         if (method === "import_agent_image" && typeof value === "string") authorizedMedia.add(path.resolve(value));
+        if (chatRegressionSmoke) {
+          const bytes = Buffer.byteLength(JSON.stringify(value));
+          const current = rendererRuntimeRequests.get(method) ?? { calls: 0, totalBytes: 0, maxBytes: 0 };
+          rendererRuntimeRequests.set(method, {
+            calls: current.calls + 1,
+            totalBytes: current.totalBytes + bytes,
+            maxBytes: Math.max(current.maxBytes, bytes),
+          });
+        }
         return value;
       }
     }
@@ -1482,6 +1720,27 @@ else {
     mainWindow.focus();
   });
   app.whenReady().then(async () => {
+    if (rendererRecoverySmoke) {
+      let exitCode = 0;
+      try { await runRendererRecoverySmoke(); }
+      catch (error) {
+        process.stderr.write(`MAXX_RENDERER_RECOVERY_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+        exitCode = 1;
+      }
+      quitting = true;
+      browser?.shutdown();
+      browser = null;
+      mainWindow?.destroy();
+      mainWindow = null;
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      const stoppingRuntime = runtime;
+      stoppingRuntime?.shutdown();
+      stoppingRuntime?.terminate();
+      if (stoppingRuntime && !await stoppingRuntime.waitForExit()) exitCode = 1;
+      runtime = null;
+      app.exit(exitCode);
+      return;
+    }
     if (chatRegressionSmoke) {
       let exitCode = 0;
       try {
@@ -1500,6 +1759,9 @@ else {
           attachmentCount: chatRegressionAttachmentPaths.length,
           enforcePerformance: chatRegressionEnforcePerformance,
           enforceCompatibility: chatRegressionEnforceCompatibility,
+          stressCycles: chatRegressionStressCycles,
+          rendererHealthSnapshot,
+          rendererRuntimeSnapshot,
           emitRenderer,
         });
         process.stdout.write(`MAXX_CHAT_REGRESSION ${JSON.stringify(report)}\n`);
@@ -1533,10 +1795,14 @@ else {
         await runAppSmoke();
       }
       catch (error) { process.stderr.write(`MAXX_APP_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
+      quitting = true;
       browser?.shutdown();
       browser = null;
       mainWindow?.destroy();
       mainWindow = null;
+      // Let the destroyed renderer's in-flight effect requests settle before
+      // rejecting the sidecar queue; smoke output must stay failure-only.
+      await new Promise((resolve) => setTimeout(resolve, 750));
       const stoppingRuntime = runtime;
       stoppingRuntime?.shutdown();
       stoppingRuntime?.terminate();

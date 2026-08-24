@@ -61,6 +61,7 @@ impl AccessPreset {
 pub fn required_capability(method: &str) -> Option<Capability> {
     match method {
         "workspace_snapshot"
+        | "thread_reconciliation"
         | "active_turns"
         | "git_status"
         | "git_branches"

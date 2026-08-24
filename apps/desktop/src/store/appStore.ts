@@ -34,6 +34,7 @@ import type {
 } from "../keyboardShortcuts";
 import {
   AgentDefinition,
+  AgentDelegationUpdatedEnvelope,
   CHATS_PROJECT_ID,
   DEFAULT_COMPUTER_USE_SETTINGS,
   ChatProvider,
@@ -41,10 +42,13 @@ import {
   ChatSurface,
   ChatThread,
   ComputerUseSettings,
+  EventKind,
   ProviderProfile,
+  PromptAdmission,
   RuntimeEventEnvelope,
   RuntimeInteractionDecision,
   ThreadTitleUpdatedEnvelope,
+  ThreadReconciliation,
   TitleGenerationRuntime,
   TurnFinishedEnvelope,
   WorkspaceDocument,
@@ -53,7 +57,6 @@ import {
 import {
   clearFinishedTurn,
   hydrateActiveTurns,
-  reduceRuntimeEvent,
   setActiveTurn,
 } from "./threadActivity";
 import {
@@ -86,6 +89,11 @@ import { prepareAttachmentsForHost } from "../host/mediaUpload";
 import type { QueuedMessage } from "../messageQueue";
 import type { GitEnvironmentMode } from "../git";
 import type { SideChatRequest } from "../sideChat";
+import {
+  applyThreadPresentationEvents,
+  buildThreadPresentation,
+  type ThreadPresentation,
+} from "./threadPresentation";
 
 let listenersStarted = false;
 let hostStatusRefreshSequence = 0;
@@ -96,8 +104,167 @@ interface AgentActivityReveal {
   runID?: string;
 }
 
-interface AppStoreState {
+export function threadPresentationKey(hostID: string | null | undefined, threadID: string): string {
+  return `${isLocalHost(hostID) ? LOCAL_HOST_ID : hostID}:${threadID}`;
+}
+
+function threadInWorkspace(
+  workspace: WorkspaceDocument | null,
+  projectID: string,
+  threadID: string,
+): ChatThread | undefined {
+  return workspace?.projects
+    .find((project) => project.id === projectID)
+    ?.threads.find((thread) => thread.id === threadID);
+}
+
+function replaceThreadInWorkspace(
+  workspace: WorkspaceDocument,
+  projectID: string,
+  thread: ChatThread,
+): WorkspaceDocument {
+  return {
+    ...workspace,
+    projects: workspace.projects.map((project) => project.id !== projectID
+      ? project
+      : {
+          ...project,
+          threads: project.threads.map((candidate) => candidate.id === thread.id ? thread : candidate),
+        }),
+  };
+}
+
+/** Preserve only explicitly hydrated transcript fields across a lightweight
+ * catalog refresh. Catalog metadata always wins. */
+export function mergeWorkspaceCatalog(
+  previous: WorkspaceDocument | null,
+  catalog: WorkspaceDocument,
+  hostID: string,
+  hydratedThreadKeys: Record<string, true>,
+): WorkspaceDocument {
+  if (!previous) return catalog;
+  const previousByID = new Map(
+    previous.projects.flatMap((project) => project.threads.map((thread) => [thread.id, thread] as const)),
+  );
+  return {
+    ...catalog,
+    projects: catalog.projects.map((project) => ({
+      ...project,
+      threads: project.threads.map((entry) => {
+        if (!hydratedThreadKeys[threadPresentationKey(hostID, entry.id)]) return entry;
+        const loaded = previousByID.get(entry.id);
+        return loaded
+          ? {
+              ...entry,
+              messages: loaded.messages,
+              runtimeEvents: loaded.runtimeEvents,
+              terminalArchives: loaded.terminalArchives,
+              contextSeed: loaded.contextSeed,
+            }
+          : entry;
+      }),
+    })),
+  };
+}
+
+function retainCatalogPresentations(
+  previous: Record<string, ThreadPresentation>,
+  workspaces: Array<{ hostID: string; workspace: WorkspaceDocument | null }>,
+): Record<string, ThreadPresentation> {
+  const retained = new Set<string>();
+  for (const { hostID, workspace } of workspaces) {
+    for (const project of workspace?.projects ?? []) {
+      for (const thread of project.threads) retained.add(threadPresentationKey(hostID, thread.id));
+    }
+  }
+  return Object.fromEntries(Object.entries(previous).filter(([key]) => retained.has(key)));
+}
+
+function applyDelegationEnvelope(
+  workspace: WorkspaceDocument,
+  envelope: AgentDelegationUpdatedEnvelope,
+): WorkspaceDocument {
+  return {
+    ...workspace,
+    projects: workspace.projects.map((project) => {
+      if (project.id !== envelope.projectID) return project;
+      let changed = false;
+      const threads = project.threads.map((thread) => {
+        if (thread.id !== envelope.parentThreadID) return thread;
+        const delegations = thread.delegations ?? [];
+        const index = delegations.findIndex((delegation) => delegation.id === envelope.delegation.id);
+        const next = index < 0
+          ? [...delegations, envelope.delegation]
+          : delegations.map((delegation, candidate) => candidate === index ? envelope.delegation : delegation);
+        changed = true;
+        return { ...thread, delegations: next };
+      });
+      return changed ? { ...project, threads } : project;
+    }),
+  };
+}
+
+function applyPromptAdmission(
+  workspace: WorkspaceDocument,
+  projectID: string,
+  threadID: string,
+  admission: PromptAdmission,
+): WorkspaceDocument {
+  return {
+    ...workspace,
+    projects: workspace.projects.map((project) => {
+      if (project.id !== projectID) return project;
+      return {
+        ...project,
+        threads: project.threads.map((thread) => {
+          if (thread.id !== threadID) return thread;
+          const existing = new Set(thread.messages.map((message) => message.id));
+          const admitted = admission.messages.filter((message) => !existing.has(message.id));
+          return {
+            ...thread,
+            messages: admitted.length > 0 ? [...thread.messages, ...admitted] : thread.messages,
+            lastTurnID: admission.turnID,
+            updatedAt: admission.updatedAt,
+          };
+        }),
+      };
+    }),
+  };
+}
+
+function applyThreadReconciliation(
+  workspace: WorkspaceDocument,
+  projectID: string,
+  threadID: string,
+  reconciliation: ThreadReconciliation,
+): WorkspaceDocument {
+  return {
+    ...workspace,
+    projects: workspace.projects.map((project) => project.id !== projectID
+      ? project
+      : {
+          ...project,
+          threads: project.threads.map((thread) => thread.id !== threadID
+            ? thread
+            : {
+                ...thread,
+                messages: reconciliation.messages,
+                updatedAt: reconciliation.updatedAt,
+                lastTurnID: reconciliation.lastTurnID ?? undefined,
+                providerSessionID: reconciliation.providerSessionID ?? undefined,
+                interactionRequests: reconciliation.interactionRequests,
+              }),
+        }),
+  };
+}
+
+export interface AppStoreState {
   workspace: WorkspaceDocument | null;
+  /** Stable, renderer-owned projections keyed by host and thread. */
+  threadPresentations: Record<string, ThreadPresentation>;
+  /** Catalog entries whose transcript bodies have been fetched on demand. */
+  hydratedThreadKeys: Record<string, true>;
+  hydratingThreadKeys: Record<string, true>;
   selectedHostID: string;
   remoteSessions: RemoteSession[];
   hostStatus: HostStatus | null;
@@ -156,6 +323,7 @@ interface AppStoreState {
   bootstrap: () => Promise<void>;
   refresh: () => Promise<void>;
   refreshHost: (hostID: string) => Promise<void>;
+  hydrateThread: (projectID: string, threadID: string, hostID?: string) => Promise<void>;
   selectThread: (projectID: string, threadID: string, hostID?: string) => void;
   addProject: (folderPath: string, hostID?: string) => Promise<void>;
   removeProject: (projectID: string, hostID?: string) => Promise<void>;
@@ -294,6 +462,8 @@ interface AppStoreState {
   setShowProviderDiagnostics: (visible: boolean) => void;
   setTerminalModeEnabled: (enabled: boolean) => void;
   applyRuntimeEvent: (envelope: RuntimeEventEnvelope, hostID?: string) => void;
+  enqueueRuntimeEvent: (envelope: RuntimeEventEnvelope, hostID?: string) => void;
+  applyDelegationUpdated: (envelope: AgentDelegationUpdatedEnvelope, hostID?: string) => void;
   applyThreadTitleUpdated: (envelope: ThreadTitleUpdatedEnvelope, hostID?: string) => void;
   applyTurnFinished: (envelope: TurnFinishedEnvelope, hostID?: string) => void;
 }
@@ -382,10 +552,67 @@ function hostActionError(
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => {
-  const dispatchQueuedMessage = async (message: QueuedMessage): Promise<string> => {
+  const pendingThreadHydrations = new Map<string, Promise<void>>();
+  const commitPromptAdmission = (
+    hostID: string,
+    projectID: string,
+    threadID: string,
+    admission: PromptAdmission,
+  ) => set((state) => {
+    if (!isLocalHost(hostID)) {
+      return {
+        remoteSessions: state.remoteSessions.map((session) => session.host.id === hostID
+          ? { ...session, workspace: applyPromptAdmission(session.workspace, projectID, threadID, admission) }
+          : session),
+        error: null,
+        errorHostID: null,
+      };
+    }
+    return {
+      workspace: state.workspace
+        ? applyPromptAdmission(state.workspace, projectID, threadID, admission)
+        : state.workspace,
+      error: null,
+      errorHostID: null,
+    };
+  });
+
+  const reconcileThread = async (hostID: string, projectID: string, threadID: string) => {
+    const reconciliation = await ipc.threadReconciliation(projectID, threadID, hostID);
+    set((state) => {
+      if (!isLocalHost(hostID)) {
+        return {
+          remoteSessions: state.remoteSessions.map((session) => session.host.id === hostID
+            ? {
+                ...session,
+                workspace: applyThreadReconciliation(
+                  session.workspace,
+                  projectID,
+                  threadID,
+                  reconciliation,
+                ),
+              }
+            : session),
+          error: null,
+          errorHostID: null,
+        };
+      }
+      return {
+        workspace: state.workspace
+          ? applyThreadReconciliation(state.workspace, projectID, threadID, reconciliation)
+          : state.workspace,
+        error: null,
+        errorHostID: null,
+      };
+    });
+  };
+
+  const dispatchQueuedMessage = async (
+    message: QueuedMessage,
+  ): Promise<{ turnID: string; admission: PromptAdmission | null }> => {
     const prepared = await prepareAttachmentsForHost(message.hostID, message.attachmentPaths, message.attachmentIds);
     if (message.kind === "agent") {
-      return ipc.sendAgentPrompt(
+      const turnID = await ipc.sendAgentPrompt(
         message.projectID,
         message.threadID,
         message.agentIDs,
@@ -394,8 +621,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         message.hostID,
         prepared.attachmentIds,
       );
+      return { turnID, admission: null };
     }
-    return ipc.sendPrompt(
+    const admission = await ipc.sendPrompt(
       message.projectID,
       message.threadID,
       message.prompt,
@@ -405,6 +633,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       message.annotations,
       message.textSelections,
     );
+    return { turnID: admission.turnID, admission };
   };
 
   const setMessageSending = (threadID: string, sending: boolean) => {
@@ -425,8 +654,106 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }));
   };
 
+  const pendingRuntimeEvents = new Map<string, {
+    hostID: string;
+    envelope: RuntimeEventEnvelope;
+  }[]>();
+  const pendingRuntimeEventIDs = new Set<string>();
+  let scheduledRuntimeFlush: number | ReturnType<typeof setTimeout> | null = null;
+  let scheduledWithAnimationFrame = false;
+
+  const flushRuntimeEvents = () => {
+    if (scheduledRuntimeFlush !== null) {
+      if (scheduledWithAnimationFrame && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scheduledRuntimeFlush as number);
+      } else {
+        clearTimeout(scheduledRuntimeFlush as ReturnType<typeof setTimeout>);
+      }
+      scheduledRuntimeFlush = null;
+    }
+    scheduledWithAnimationFrame = false;
+    if (pendingRuntimeEvents.size === 0) return;
+    const batches = [...pendingRuntimeEvents.entries()];
+    pendingRuntimeEvents.clear();
+    pendingRuntimeEventIDs.clear();
+
+    set((state) => {
+      let threadPresentations = state.threadPresentations;
+      let activeTurnByThread = state.activeTurnByThread;
+      for (const [key, queued] of batches) {
+        const { hostID, envelope } = queued[0];
+        const isSelected = state.selectedThreadID === envelope.threadID
+          && (isLocalHost(hostID) ? isLocalHost(state.selectedHostID) : state.selectedHostID === hostID);
+        const materializeTranscript = Boolean(state.hydratedThreadKeys[key])
+          || isSelected
+          || state.openSideThreadID === envelope.threadID;
+        if (materializeTranscript) {
+          const workspace = isLocalHost(hostID)
+            ? state.workspace
+            : state.remoteSessions.find((session) => session.host.id === hostID)?.workspace ?? null;
+          const source = threadInWorkspace(workspace, envelope.projectID, envelope.threadID);
+          const current = threadPresentations[key] ?? (source ? buildThreadPresentation(source) : null);
+          if (current) {
+            const next = applyThreadPresentationEvents(current, queued.map((item) => item.envelope.event));
+            if (next !== current) {
+              if (threadPresentations === state.threadPresentations) {
+                threadPresentations = { ...threadPresentations };
+              }
+              threadPresentations[key] = next;
+            }
+          }
+        }
+        const last = queued[queued.length - 1].envelope.event;
+        if (
+          last.kind !== EventKind.turnTerminal
+          && activeTurnByThread[envelope.threadID] !== last.turnID
+        ) {
+          activeTurnByThread = setActiveTurn(activeTurnByThread, envelope.threadID, last.turnID);
+        }
+      }
+      if (
+        threadPresentations === state.threadPresentations
+        && activeTurnByThread === state.activeTurnByThread
+      ) return {};
+      return { threadPresentations, activeTurnByThread };
+    });
+  };
+
+  const scheduleRuntimeEvent = (envelope: RuntimeEventEnvelope, hostID?: string) => {
+    const routedHostID = isLocalHost(hostID) ? LOCAL_HOST_ID : hostID!;
+    const key = threadPresentationKey(routedHostID, envelope.threadID);
+    const dedupeKey = `${key}:${envelope.event.id}`;
+    if (pendingRuntimeEventIDs.has(dedupeKey)) return;
+    const current = get().threadPresentations[key];
+    if (current?.eventIDs.has(envelope.event.id)) return;
+    pendingRuntimeEventIDs.add(dedupeKey);
+    const bucket = pendingRuntimeEvents.get(key);
+    const item = { hostID: routedHostID, envelope };
+    if (bucket) bucket.push(item);
+    else pendingRuntimeEvents.set(key, [item]);
+
+    const urgent = envelope.event.kind === EventKind.turnTerminal
+      || envelope.event.kind === EventKind.approvalRequest
+      || envelope.event.kind === EventKind.userInputRequest
+      || envelope.event.kind === EventKind.error;
+    if (urgent) {
+      flushRuntimeEvents();
+      return;
+    }
+    if (scheduledRuntimeFlush !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      scheduledWithAnimationFrame = true;
+      scheduledRuntimeFlush = requestAnimationFrame(flushRuntimeEvents);
+    } else {
+      scheduledRuntimeFlush = setTimeout(flushRuntimeEvents, 25);
+    }
+  };
+
   return ({
   workspace: null,
+  threadPresentations: {},
+  hydratedThreadKeys: {},
+  hydratingThreadKeys: {},
   selectedHostID: LOCAL_HOST_ID,
   remoteSessions: [],
   hostStatus: null,
@@ -469,21 +796,24 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (!listenersStarted) {
       listenersStarted = true;
       try {
-        await ipc.onRuntimeEvent((envelope) => get().applyRuntimeEvent(envelope));
+        await ipc.onRuntimeEvent((envelope) => get().enqueueRuntimeEvent(envelope));
         await ipc.onTurnFinished((envelope) => get().applyTurnFinished(envelope));
         await ipc.onThreadTitleUpdated((envelope) => get().applyThreadTitleUpdated(envelope));
-        await ipc.onDelegationUpdated(() => { void get().refresh(); });
+        await ipc.onDelegationUpdated((envelope) => get().applyDelegationUpdated(envelope));
         await ipc.onUpdateStatus((status) => get().setUpdateStatus(status));
         await ipc.onBrowserReveal((event) => get().revealBrowserTab(event));
         await ipc.onHostEvent((message) => {
           if (message.event === "runtime://event") {
-            get().applyRuntimeEvent(message.payload as RuntimeEventEnvelope, message.hostId);
+            get().enqueueRuntimeEvent(message.payload as RuntimeEventEnvelope, message.hostId);
           } else if (message.event === "turn://finished") {
             get().applyTurnFinished(message.payload as TurnFinishedEnvelope, message.hostId);
           } else if (message.event === "thread://title-updated") {
             get().applyThreadTitleUpdated(message.payload as ThreadTitleUpdatedEnvelope, message.hostId);
           } else if (message.event === "delegation://updated") {
-            void get().refreshHost(message.hostId);
+            get().applyDelegationUpdated(
+              message.payload as AgentDelegationUpdatedEnvelope,
+              message.hostId,
+            );
           } else if (message.event === "host://disconnected") {
             get().markHostDisconnected(message.hostId);
             void get().refreshHostStatus();
@@ -517,18 +847,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             )
           : state.unseenThreadIDs,
       }));
+      if (threadID) await get().hydrateThread(firstProject.id, threadID, LOCAL_HOST_ID);
     }
   },
 
   refresh: async () => {
     try {
-      const workspace = await ipc.workspaceSnapshot();
+      const catalog = await ipc.workspaceCatalog();
       const remotes = await Promise.all(
         get().remoteSessions.map(async (session) => {
           try {
             return {
               host: session.host,
-              workspace: await ipc.workspaceSnapshot(session.host.id),
+              workspace: await ipc.workspaceCatalog(session.host.id),
             };
           } catch {
             return session;
@@ -536,24 +867,49 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         }),
       );
       const activeTurnByThread = await loadAllActiveTurns(remotes);
-      set((state) => ({
-        workspace,
-        remoteSessions: remotes,
-        ...(activeTurnByThread !== null ? { activeTurnByThread } : {}),
-        unseenThreadIDs: persistIfChanged(
-          state.unseenThreadIDs,
-          pruneUnseenThreads(
+      set((state) => {
+        const workspace = mergeWorkspaceCatalog(
+          state.workspace,
+          catalog,
+          LOCAL_HOST_ID,
+          state.hydratedThreadKeys,
+        );
+        const mergedRemotes = remotes.map((session) => {
+          const previous = state.remoteSessions.find((item) => item.host.id === session.host.id);
+          return {
+            ...session,
+            workspace: mergeWorkspaceCatalog(
+              previous?.workspace ?? null,
+              session.workspace,
+              session.host.id,
+              state.hydratedThreadKeys,
+            ),
+          };
+        });
+        const workspaces = [
+          { hostID: LOCAL_HOST_ID, workspace },
+          ...mergedRemotes.map((session) => ({ hostID: session.host.id, workspace: session.workspace })),
+        ];
+        return {
+          workspace,
+          remoteSessions: mergedRemotes,
+          threadPresentations: retainCatalogPresentations(state.threadPresentations, workspaces),
+          ...(activeTurnByThread !== null ? { activeTurnByThread } : {}),
+          unseenThreadIDs: persistIfChanged(
             state.unseenThreadIDs,
-            mergedWorkspace(catalogFromState({ workspace, remoteSessions: remotes, hostStatus: state.hostStatus })),
+            pruneUnseenThreads(
+              state.unseenThreadIDs,
+              mergedWorkspace(catalogFromState({ workspace, remoteSessions: mergedRemotes, hostStatus: state.hostStatus })),
+            ),
           ),
-        ),
-        error: null,
-        errorHostID: null,
-      }));
+          error: null,
+          errorHostID: null,
+        };
+      });
       // Profiles may disable the stored default (toggle, import, older builds).
       // Reconcile after each workspace load so Settings and new chats stay valid.
       const current = get().defaultRuntime;
-      const reconciled = reconcileDefaultRuntime(current, workspace.providerProfiles);
+      const reconciled = reconcileDefaultRuntime(current, catalog.providerProfiles);
       if (reconciled !== current) {
         get().setDefaultRuntime(reconciled);
       }
@@ -568,14 +924,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       return;
     }
     try {
-      const workspace = await ipc.workspaceSnapshot(hostID);
-      set((state) => ({
-        remoteSessions: state.remoteSessions.map((session) =>
+      const catalog = await ipc.workspaceCatalog(hostID);
+      set((state) => {
+        const previous = state.remoteSessions.find((session) => session.host.id === hostID)?.workspace ?? null;
+        const workspace = mergeWorkspaceCatalog(previous, catalog, hostID, state.hydratedThreadKeys);
+        const remoteSessions = state.remoteSessions.map((session) =>
           session.host.id === hostID ? { ...session, workspace } : session,
-        ),
-        error: null,
-        errorHostID: null,
-      }));
+        );
+        return {
+          remoteSessions,
+          threadPresentations: retainCatalogPresentations(state.threadPresentations, [
+            { hostID: LOCAL_HOST_ID, workspace: state.workspace },
+            ...remoteSessions.map((session) => ({ hostID: session.host.id, workspace: session.workspace })),
+          ]),
+          error: null,
+          errorHostID: null,
+        };
+      });
     } catch (error) {
       set({ error: String(error) });
     }
@@ -591,7 +956,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           try {
             return {
               host: { id: host.id, name: host.name, kind: "remote" as const, address: host.address },
-              workspace: await ipc.workspaceSnapshot(host.id),
+              workspace: await ipc.workspaceCatalog(host.id),
             };
           } catch {
             const previous = previousSessions.find((session) => session.host.id === host.id);
@@ -614,11 +979,29 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           hostStatus.name,
         );
         for (const session of sessions) {
-          if (session) catalog = attachRemote(catalog, session.host, session.workspace);
+          if (!session) continue;
+          const previous = state.remoteSessions.find((item) => item.host.id === session.host.id);
+          catalog = attachRemote(
+            catalog,
+            session.host,
+            mergeWorkspaceCatalog(
+              previous?.workspace ?? null,
+              session.workspace,
+              session.host.id,
+              state.hydratedThreadKeys,
+            ),
+          );
         }
         return {
           hostStatus,
           remoteSessions: catalog.remotes,
+          threadPresentations: retainCatalogPresentations(state.threadPresentations, [
+            { hostID: LOCAL_HOST_ID, workspace: state.workspace },
+            ...catalog.remotes.map((session) => ({
+              hostID: session.host.id,
+              workspace: session.workspace,
+            })),
+          ]),
           ...(state.errorHostID
             && connectedHostIDs.has(state.errorHostID)
             && state.error?.includes(" is offline.")
@@ -634,7 +1017,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   connectHost: async (address, code) => {
     try {
       const host = await ipc.hostConnect(address, code);
-      const workspace = await ipc.workspaceSnapshot(host.id);
+      const workspace = await ipc.workspaceCatalog(host.id);
       set((state) => ({
         remoteSessions: attachRemote(
           catalogFromState(state),
@@ -742,11 +1125,76 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
   },
 
-  selectThread: (projectID, threadID, hostID) =>
-    set((state) => ({
-      selectedHostID: routeHostId(
-        hostID ?? hostForProject(state.remoteSessions, state.workspace, projectID, state.selectedHostID),
-      ),
+  hydrateThread: async (projectID, threadID, hostID) => {
+    const current = get();
+    const routedHostID = routeHostId(
+      hostID ?? hostForProject(current.remoteSessions, current.workspace, projectID, current.selectedHostID),
+    );
+    const key = threadPresentationKey(routedHostID, threadID);
+    if (current.hydratedThreadKeys[key]) return;
+    const pending = pendingThreadHydrations.get(key);
+    if (pending) return await pending;
+
+    const hydration = (async () => {
+      set((state) => ({ hydratingThreadKeys: { ...state.hydratingThreadKeys, [key]: true } }));
+      try {
+        const snapshot = await ipc.threadSnapshot(projectID, threadID, routedHostID);
+        set((state) => {
+          const workspace = isLocalHost(routedHostID)
+            ? state.workspace
+            : state.remoteSessions.find((session) => session.host.id === routedHostID)?.workspace ?? null;
+          if (!workspace || !threadInWorkspace(workspace, projectID, threadID)) return {};
+
+          const currentPresentation = state.threadPresentations[key];
+          let presentation = buildThreadPresentation(snapshot);
+          if (currentPresentation) {
+            const snapshotEventIDs = new Set(snapshot.runtimeEvents.map((event) => event.id));
+            const newerEvents = currentPresentation.events.filter((event) => !snapshotEventIDs.has(event.id));
+            if (newerEvents.length > 0) presentation = applyThreadPresentationEvents(presentation, newerEvents);
+          }
+
+          const hydratingThreadKeys = { ...state.hydratingThreadKeys };
+          delete hydratingThreadKeys[key];
+          const patch = {
+            threadPresentations: { ...state.threadPresentations, [key]: presentation },
+            hydratedThreadKeys: { ...state.hydratedThreadKeys, [key]: true as const },
+            hydratingThreadKeys,
+            error: null,
+            errorHostID: null,
+          };
+          if (isLocalHost(routedHostID)) {
+            return { ...patch, workspace: replaceThreadInWorkspace(workspace, projectID, snapshot) };
+          }
+          return {
+            ...patch,
+            remoteSessions: state.remoteSessions.map((session) => session.host.id === routedHostID
+              ? { ...session, workspace: replaceThreadInWorkspace(session.workspace, projectID, snapshot) }
+              : session),
+          };
+        });
+      } catch (error) {
+        set((state) => {
+          const hydratingThreadKeys = { ...state.hydratingThreadKeys };
+          delete hydratingThreadKeys[key];
+          return { hydratingThreadKeys, ...hostActionError(error, routedHostID, state) };
+        });
+      }
+    })();
+    pendingThreadHydrations.set(key, hydration);
+    try {
+      await hydration;
+    } finally {
+      pendingThreadHydrations.delete(key);
+    }
+  },
+
+  selectThread: (projectID, threadID, hostID) => {
+    const state = get();
+    const selectedHostID = routeHostId(
+      hostID ?? hostForProject(state.remoteSessions, state.workspace, projectID, state.selectedHostID),
+    );
+    set((current) => ({
+      selectedHostID,
       selectedProjectID: projectID,
       selectedThreadID: threadID,
       settingsOpen: false,
@@ -754,24 +1202,26 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       automationsOpen: false,
       renamingThread: null,
       openSideThreadID: null,
-      browserOpen: state.selectedThreadID === threadID ? state.browserOpen : false,
-      pendingBrowserReveal: state.selectedThreadID === threadID
-        ? state.pendingBrowserReveal
+      browserOpen: current.selectedThreadID === threadID ? current.browserOpen : false,
+      pendingBrowserReveal: current.selectedThreadID === threadID
+        ? current.pendingBrowserReveal
         : null,
-      pendingAgentActivityReveal: state.selectedThreadID === threadID
-        ? state.pendingAgentActivityReveal
+      pendingAgentActivityReveal: current.selectedThreadID === threadID
+        ? current.pendingAgentActivityReveal
         : null,
-      pendingSideChatRequest: state.selectedThreadID === threadID
-        ? state.pendingSideChatRequest
+      pendingSideChatRequest: current.selectedThreadID === threadID
+        ? current.pendingSideChatRequest
         : null,
-      summaryPopoverOpen: state.selectedThreadID === threadID
-        ? state.summaryPopoverOpen
+      summaryPopoverOpen: current.selectedThreadID === threadID
+        ? current.summaryPopoverOpen
         : false,
       unseenThreadIDs: persistIfChanged(
-        state.unseenThreadIDs,
-        clearThreadUnseen(state.unseenThreadIDs, threadID),
+        current.unseenThreadIDs,
+        clearThreadUnseen(current.unseenThreadIDs, threadID),
       ),
-    })),
+    }));
+    void get().hydrateThread(projectID, threadID, selectedHostID);
+  },
 
   startNewThread: (projectID, hostID) => {
     const state = get();
@@ -893,6 +1343,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         newThreadSurface: "gui",
         newThreadEnvironment: "current",
       });
+      await get().hydrateThread(projectID ?? CHATS_PROJECT_ID, thread.id, hostID);
       return thread;
     } catch (error) {
       set(hostActionError(error, hostID, get()));
@@ -990,7 +1441,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         surface === "terminal" ? [] : attachmentPaths,
         surface === "terminal" ? [] : attachmentIds,
       );
-      const turnID = await ipc.sendPrompt(
+      const admission = await ipc.sendPrompt(
         ownerProjectID,
         thread.id,
         prompt.trim(),
@@ -998,10 +1449,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         hostID,
         prepared.attachmentIds,
       );
+      commitPromptAdmission(hostID, ownerProjectID, thread.id, admission);
       set((state) => ({
-        activeTurnByThread: setActiveTurn(state.activeTurnByThread, thread.id, turnID),
+        activeTurnByThread: setActiveTurn(state.activeTurnByThread, thread.id, admission.turnID),
       }));
-      await get().refresh();
     } catch (error) {
       set(hostActionError(error, hostID, get()));
       return false;
@@ -1046,11 +1497,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
     setMessageSending(selectedThreadID, true);
     try {
-      const turnID = await dispatchQueuedMessage(message);
+      const result = await dispatchQueuedMessage(message);
+      if (result.admission) {
+        commitPromptAdmission(hostID, selectedProjectID, selectedThreadID, result.admission);
+      }
       set((state) => ({
-        activeTurnByThread: setActiveTurn(state.activeTurnByThread, selectedThreadID, turnID),
+        activeTurnByThread: setActiveTurn(state.activeTurnByThread, selectedThreadID, result.turnID),
       }));
-      await get().refresh();
       return true;
     } catch (error) {
       set(hostActionError(error, hostID, get()));
@@ -1101,11 +1554,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
     setMessageSending(threadID, true);
     try {
-      const turnID = await dispatchQueuedMessage(message);
+      const result = await dispatchQueuedMessage(message);
+      if (result.admission) {
+        commitPromptAdmission(hostID, projectID, threadID, result.admission);
+      }
       set((state) => ({
-        activeTurnByThread: setActiveTurn(state.activeTurnByThread, threadID, turnID),
+        activeTurnByThread: setActiveTurn(state.activeTurnByThread, threadID, result.turnID),
       }));
-      await get().refresh();
       return true;
     } catch (error) {
       set(hostActionError(error, hostID, get()));
@@ -1122,7 +1577,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (!message) return false;
     setMessageSending(threadID, true);
     try {
-      const turnID = await dispatchQueuedMessage(message);
+      const result = await dispatchQueuedMessage(message);
+      if (result.admission) {
+        commitPromptAdmission(message.hostID, message.projectID, message.threadID, result.admission);
+      }
       set((state) => {
         const remaining = (state.queuedMessagesByThread[threadID] ?? [])
           .filter((candidate) => candidate.id !== message.id);
@@ -1130,13 +1588,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         if (remaining.length > 0) queuedMessagesByThread[threadID] = remaining;
         else delete queuedMessagesByThread[threadID];
         return {
-          activeTurnByThread: setActiveTurn(state.activeTurnByThread, threadID, turnID),
+          activeTurnByThread: setActiveTurn(state.activeTurnByThread, threadID, result.turnID),
           queuedMessagesByThread,
           error: null,
           errorHostID: null,
         };
       });
-      await get().refresh();
+      if (!result.admission) await get().refresh();
       return true;
     } catch (error) {
       set(hostActionError(error, message.hostID, get()));
@@ -1301,6 +1759,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           : state.activeTurnByThread,
       }));
       await get().refresh();
+      await get().hydrateThread(projectID, thread.id, hostID);
       return true;
     } catch (error) {
       set(hostActionError(error, hostID, get()));
@@ -1336,9 +1795,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
     setMessageSending(threadID, true);
     try {
-      const turnID = await dispatchQueuedMessage(message);
+      const result = await dispatchQueuedMessage(message);
       set((state) => ({
-        activeTurnByThread: setActiveTurn(state.activeTurnByThread, threadID, turnID),
+        activeTurnByThread: setActiveTurn(state.activeTurnByThread, threadID, result.turnID),
       }));
       await get().refresh();
       return true;
@@ -1362,7 +1821,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     automationsOpen: open,
     ...(open ? { settingsOpen: false, agentsOpen: false, renamingThread: null } : {}),
   }),
-  setOpenSideThreadID: (threadID) => set({ openSideThreadID: threadID }),
+  setOpenSideThreadID: (threadID) => {
+    set({ openSideThreadID: threadID });
+    if (!threadID) return;
+    const state = get();
+    if (!state.selectedProjectID) return;
+    void get().hydrateThread(state.selectedProjectID, threadID, state.selectedHostID);
+  },
   setSearchOpen: (open) => set({ searchOpen: open, ...(open ? { renamingThread: null } : {}) }),
   setRenamingThread: (target) => set({
     renamingThread: target,
@@ -1506,27 +1971,25 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   },
 
   applyRuntimeEvent: (envelope, hostID) => {
+    scheduleRuntimeEvent(envelope, hostID);
+    flushRuntimeEvents();
+  },
+
+  enqueueRuntimeEvent: (envelope, hostID) => scheduleRuntimeEvent(envelope, hostID),
+
+  applyDelegationUpdated: (envelope, hostID) => {
     set((state) => {
       if (hostID && !isLocalHost(hostID)) {
         const session = state.remoteSessions.find((item) => item.host.id === hostID);
         if (!session) return {};
-        const reduced = reduceRuntimeEvent(
-          { workspace: session.workspace, activeTurnByThread: state.activeTurnByThread },
-          envelope,
-        );
         return {
-          remoteSessions: replaceWorkspace(catalogFromState(state), hostID, reduced.workspace!).remotes,
-          activeTurnByThread: reduced.activeTurnByThread,
+          remoteSessions: state.remoteSessions.map((item) => item.host.id === hostID
+            ? { ...item, workspace: applyDelegationEnvelope(item.workspace, envelope) }
+            : item),
         };
       }
-      const reduced = reduceRuntimeEvent(
-        { workspace: state.workspace, activeTurnByThread: state.activeTurnByThread },
-        envelope,
-      );
-      return {
-        workspace: reduced.workspace,
-        activeTurnByThread: reduced.activeTurnByThread,
-      };
+      if (!state.workspace) return {};
+      return { workspace: applyDelegationEnvelope(state.workspace, envelope) };
     });
   },
 
@@ -1558,6 +2021,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   },
 
   applyTurnFinished: (envelope, hostID) => {
+    // Preserve every queued patch before reconciling with the durable snapshot.
+    flushRuntimeEvents();
     set((state) => {
       const catalog = catalogFromState(state);
       const workspace = hostID && !isLocalHost(hostID)
@@ -1582,8 +2047,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           : state.unseenThreadIDs,
       };
     });
-    void get().refresh();
-    void get().drainPromptQueue(envelope.threadID);
+    // The renderer projection already contains the complete child stream.
+    // Reconcile only the small canonical thread fields that it cannot derive;
+    // never transfer the complete workspace or raw event history here.
+    const current = get();
+    const finishedHostID = isLocalHost(hostID) ? LOCAL_HOST_ID : hostID!;
+    const shouldReconcile =
+      current.selectedThreadID === envelope.threadID
+      && (current.selectedHostID === finishedHostID
+        || isLocalHost(current.selectedHostID) && isLocalHost(finishedHostID));
+    const reconciliation = shouldReconcile
+      ? reconcileThread(finishedHostID, envelope.projectID, envelope.threadID).catch((error) => {
+          set({ error: String(error) });
+        })
+      : Promise.resolve();
+    void reconciliation.finally(() => {
+      void get().drainPromptQueue(envelope.threadID);
+    });
   },
   });
 });

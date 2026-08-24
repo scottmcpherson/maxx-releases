@@ -5,19 +5,14 @@ import {
   interactionRecordFromEvent,
   isThreadBusy,
   mapFromActiveTurns,
-  reduceRuntimeEvent,
   setActiveTurn,
   threadActivity,
 } from "./threadActivity";
 import {
-  DEFAULT_COMPUTER_USE_SETTINGS,
   EventKind,
   ProviderRuntimeEvent,
-  RuntimeEventEnvelope,
   RuntimeInteractionRecord,
-  WorkspaceDocument,
 } from "../contract/types";
-import { DEFAULT_VOICE_SETTINGS } from "../voice/types";
 
 function interaction(
   overrides: Partial<RuntimeInteractionRecord> &
@@ -44,41 +39,6 @@ function runtimeEvent(overrides: Partial<ProviderRuntimeEvent> = {}): ProviderRu
     kind: EventKind.assistantTextDelta,
     payload: {},
     ...overrides,
-  };
-}
-
-function workspaceWithThread(
-  threadOverrides: {
-    id?: string;
-    interactionRequests?: RuntimeInteractionRecord[];
-    runtimeEvents?: ProviderRuntimeEvent[];
-  } = {},
-): WorkspaceDocument {
-  return {
-    schemaVersion: 1,
-    providerProfiles: [],
-    agents: [],
-    voice: DEFAULT_VOICE_SETTINGS,
-    computerUse: DEFAULT_COMPUTER_USE_SETTINGS,
-    projects: [
-      {
-        id: "project-1",
-        folderPath: "/tmp/proj",
-        threads: [
-          {
-            id: threadOverrides.id ?? "thread-1",
-            title: "Thread",
-            provider: "claude",
-            model: "default",
-            messages: [],
-            runtimeEvents: threadOverrides.runtimeEvents ?? [],
-            interactionRequests: threadOverrides.interactionRequests ?? [],
-            createdAt: 1,
-            updatedAt: 1,
-          },
-        ],
-      },
-    ],
   };
 }
 
@@ -270,158 +230,5 @@ describe("interactionRecordFromEvent", () => {
         runtimeEvent({ kind: EventKind.approvalRequest, requestID: undefined }),
       ),
     ).toBeNull();
-  });
-});
-
-describe("reduceRuntimeEvent (shipped store path)", () => {
-  it("appends approval events into interactionRequests so waiting presents mid-turn", () => {
-    const envelope: RuntimeEventEnvelope = {
-      projectID: "project-1",
-      threadID: "thread-1",
-      event: runtimeEvent({
-        id: "evt-approval",
-        kind: EventKind.approvalRequest,
-        requestID: "req-1",
-        turnID: "turn-1",
-        payload: {
-          approval: { kind: "command", title: "Allow?", paths: [], options: [] },
-        },
-      }),
-    };
-
-    const reduced = reduceRuntimeEvent(
-      {
-        workspace: workspaceWithThread(),
-        activeTurnByThread: { "thread-1": "turn-1" },
-      },
-      envelope,
-    );
-
-    const thread = reduced.workspace!.projects[0].threads[0];
-    expect(thread.interactionRequests).toHaveLength(1);
-    expect(thread.interactionRequests[0].id).toBe("req-1");
-    expect(thread.interactionRequests[0].status).toBe("pending");
-    expect(thread.runtimeEvents).toHaveLength(1);
-    expect(threadActivity(thread, reduced.activeTurnByThread).status).toBe("waiting");
-  });
-
-  it("appends user-input requests the same way (waiting, not running)", () => {
-    const reduced = reduceRuntimeEvent(
-      {
-        workspace: workspaceWithThread(),
-        activeTurnByThread: { "thread-1": "turn-1" },
-      },
-      {
-        projectID: "project-1",
-        threadID: "thread-1",
-        event: runtimeEvent({
-          id: "evt-q",
-          kind: EventKind.userInputRequest,
-          requestID: "req-q",
-          payload: { userInput: { questions: [] } },
-        }),
-      },
-    );
-    const thread = reduced.workspace!.projects[0].threads[0];
-    expect(threadActivity(thread, reduced.activeTurnByThread)).toEqual({
-      status: "waiting",
-      turnID: "turn-1",
-    });
-  });
-
-  it("does not duplicate interaction records on replay of the same event id", () => {
-    const event = runtimeEvent({
-      id: "same",
-      kind: EventKind.approvalRequest,
-      requestID: "req-1",
-      payload: { approval: { kind: "x", title: "t", paths: [], options: [] } },
-    });
-    const first = reduceRuntimeEvent(
-      {
-        workspace: workspaceWithThread(),
-        activeTurnByThread: { "thread-1": "turn-1" },
-      },
-      { projectID: "project-1", threadID: "thread-1", event },
-    );
-    const second = reduceRuntimeEvent(first, {
-      projectID: "project-1",
-      threadID: "thread-1",
-      event,
-    });
-    expect(second.workspace!.projects[0].threads[0].interactionRequests).toHaveLength(1);
-    expect(second.workspace!.projects[0].threads[0].runtimeEvents).toHaveLength(1);
-  });
-
-  it("keeps busy through turn.terminal until the persisted finish event arrives", () => {
-    const reduced = reduceRuntimeEvent(
-      {
-        workspace: workspaceWithThread(),
-        activeTurnByThread: { "thread-1": "turn-1", "thread-2": "turn-2" },
-      },
-      {
-        projectID: "project-1",
-        threadID: "thread-1",
-        event: runtimeEvent({
-          id: "term",
-          kind: EventKind.turnTerminal,
-          turnID: "turn-1",
-          payload: { terminalState: "completed" },
-        }),
-      },
-    );
-    expect(reduced.activeTurnByThread).toEqual({
-      "thread-1": "turn-1",
-      "thread-2": "turn-2",
-    });
-  });
-
-  it("marks a thread busy from a live event for an unknown turn", () => {
-    // The follow-up responders of a multi-mention chain are started by the
-    // backend, so the first the store hears of them is their event stream.
-    const reduced = reduceRuntimeEvent(
-      { workspace: workspaceWithThread(), activeTurnByThread: {} },
-      {
-        projectID: "project-1",
-        threadID: "thread-1",
-        event: runtimeEvent({ id: "delta", turnID: "turn-2", payload: { text: "hi" } }),
-      },
-    );
-    expect(reduced.activeTurnByThread).toEqual({ "thread-1": "turn-2" });
-  });
-
-  it("moves busy state to a chained turn as its events arrive", () => {
-    const reduced = reduceRuntimeEvent(
-      {
-        workspace: workspaceWithThread(),
-        activeTurnByThread: { "thread-1": "turn-1" },
-      },
-      {
-        projectID: "project-1",
-        threadID: "thread-1",
-        event: runtimeEvent({ id: "delta", turnID: "turn-2", payload: { text: "hi" } }),
-      },
-    );
-    expect(reduced.activeTurnByThread).toEqual({ "thread-1": "turn-2" });
-  });
-
-  it("keeps running (not waiting) for plain streaming deltas", () => {
-    const reduced = reduceRuntimeEvent(
-      {
-        workspace: workspaceWithThread(),
-        activeTurnByThread: { "thread-1": "turn-1" },
-      },
-      {
-        projectID: "project-1",
-        threadID: "thread-1",
-        event: runtimeEvent({
-          id: "delta",
-          kind: EventKind.assistantTextDelta,
-          payload: { text: "hi" },
-        }),
-      },
-    );
-    const thread = reduced.workspace!.projects[0].threads[0];
-    expect(thread.interactionRequests).toHaveLength(0);
-    expect(threadActivity(thread, reduced.activeTurnByThread).status).toBe("running");
   });
 });

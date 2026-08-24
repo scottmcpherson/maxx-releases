@@ -100,6 +100,16 @@ describe("rendersRow", () => {
     expect(rendersRow(terminal, new Set())).toBe(false);
   });
 
+  it("never treats usage metadata as a painted row or byline anchor", () => {
+    const [usage] = buildTimeline([
+      event({ turnID: "turn-1", kind: EventKind.usage, payload: { usage: { inputTokens: 10 } } }),
+    ]);
+    expect(rendersRow(usage, new Set(), true)).toBe(false);
+    const rows = buildRows(thread([]), [usage]);
+    expect(rows).toEqual([]);
+    expect(bylineAnchors(rows, new Map([["turn-1", agent("Dana")]]), new Set()).size).toBe(0);
+  });
+
   it.each(["start_agent", "wait_for_agents"])(
     "hides the managed %s protocol call unless diagnostics are enabled",
     (name) => {
@@ -254,7 +264,6 @@ describe("buildRows", () => {
     expect(rows.map((row) => row.kind === "item" ? row.item.key : row.key)).toEqual([
       "message-request",
       expect.stringContaining("assistant"),
-      expect.stringContaining("launch"),
       "delegation-delegation-1",
       expect.stringContaining("assistant"),
     ]);

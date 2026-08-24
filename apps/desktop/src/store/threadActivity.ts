@@ -7,9 +7,7 @@ import {
   ChatThread,
   EventKind,
   ProviderRuntimeEvent,
-  RuntimeEventEnvelope,
   RuntimeInteractionRecord,
-  WorkspaceDocument,
 } from "../contract/types";
 
 export type { ActiveTurnRecord };
@@ -114,72 +112,4 @@ export function interactionRecordFromEvent(
     ...(expiresAt !== undefined ? { expiresAt } : {}),
     status: "pending",
   };
-}
-
-export interface ActivityStoreSlice {
-  workspace: WorkspaceDocument | null;
-  activeTurnByThread: Record<string, string>;
-}
-
-/**
- * Pure reducer for live runtime events. Shipped path used by appStore —
- * appends events and mirrors interaction records. Busy state remains until the
- * backend's turn-finished event, which is emitted only after the final
- * assistant message and workspace snapshot have been persisted.
- */
-export function reduceRuntimeEvent(
-  state: ActivityStoreSlice,
-  envelope: RuntimeEventEnvelope,
-): ActivityStoreSlice {
-  if (!state.workspace) return state;
-
-  let activeTurnByThread = state.activeTurnByThread;
-  if (
-    envelope.event.kind !== EventKind.turnTerminal
-    && activeTurnByThread[envelope.threadID] !== envelope.event.turnID
-  ) {
-    // A live event proves its turn is running. Backend-initiated turns (the
-    // follow-up responders of a multi-mention chain) never pass through
-    // sendPrompt, so this is how the stop button learns about them.
-    activeTurnByThread = setActiveTurn(activeTurnByThread, envelope.threadID, envelope.event.turnID);
-  }
-
-  const workspace: WorkspaceDocument = {
-    ...state.workspace,
-    projects: state.workspace.projects.map((project) => {
-      if (project.id !== envelope.projectID) return project;
-      return {
-        ...project,
-        threads: project.threads.map((thread) => {
-          if (thread.id !== envelope.threadID) return thread;
-          if (thread.runtimeEvents.some((e) => e.id === envelope.event.id)) return thread;
-
-          let next: ChatThread = {
-            ...thread,
-            runtimeEvents: [...thread.runtimeEvents, envelope.event],
-          };
-          if (envelope.event.kind === EventKind.sessionBinding) {
-            next = {
-              ...next,
-              providerSessionID:
-                envelope.event.payload.sessionBinding ?? next.providerSessionID,
-            };
-          }
-          const interaction = interactionRecordFromEvent(envelope.event);
-          if (
-            interaction &&
-            !next.interactionRequests.some((record) => record.id === interaction.id)
-          ) {
-            next = {
-              ...next,
-              interactionRequests: [...next.interactionRequests, interaction],
-            };
-          }
-          return next;
-        }),
-      };
-    }),
-  };
-
-  return { workspace, activeTurnByThread };
 }

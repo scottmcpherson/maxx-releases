@@ -329,6 +329,23 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
             }))
         }
         "workspace_snapshot" => value(crate::commands::workspace_snapshot(state.app.clone()).await),
+        "workspace_catalog" => value(crate::commands::workspace_catalog(state.app.clone()).await),
+        "thread_snapshot" => value(
+            crate::commands::thread_snapshot(
+                state.app.clone(),
+                required(&params, "projectId")?,
+                required(&params, "threadId")?,
+            )
+            .await,
+        ),
+        "thread_reconciliation" => value(
+            crate::commands::thread_reconciliation(
+                state.app.clone(),
+                required(&params, "projectId")?,
+                required(&params, "threadId")?,
+            )
+            .await,
+        ),
         "active_turns" => value(crate::commands::active_turns(state.app.clone()).await),
         "git_status" => value(
             crate::git::git_status(

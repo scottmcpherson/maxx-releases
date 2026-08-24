@@ -1,8 +1,8 @@
 import { useMemo, useRef, useState } from "react";
-import { buildTimeline } from "../contract/timeline";
 import type { ChatProject, ChatTextSelection, ChatThread } from "../contract/types";
 import { buildRows, ThreadTimeline } from "./ThreadView";
-import { useAppStore } from "../store/appStore";
+import { threadPresentationKey, useAppStore } from "../store/appStore";
+import { buildThreadPresentation } from "../store/threadPresentation";
 import { threadWorkingDirectory } from "../git";
 import { AttachFilesButton, PendingAttachmentStrip, useComposerAttachments } from "./ComposerAttachments";
 import { Icons } from "./Icons";
@@ -39,12 +39,22 @@ export function SideChatView({
   const cancelActiveTurn = useAppStore((state) => state.cancelActiveTurn);
   const resolveRequest = useAppStore((state) => state.resolveRequest);
   const updateThreadRuntime = useAppStore((state) => state.updateThreadRuntime);
-  const timeline = useMemo(() => buildTimeline(thread.runtimeEvents), [thread.runtimeEvents]);
+  const selectedPresentation = useAppStore((state) =>
+    state.threadPresentations[threadPresentationKey(hostID, thread.id)]);
+  const fallbackPresentation = useMemo(() => buildThreadPresentation(thread), [thread]);
+  const presentation = selectedPresentation ?? fallbackPresentation;
+  const presentedThread = useMemo(() => ({
+    ...thread,
+    runtimeEvents: presentation.events,
+    interactionRequests: presentation.interactionRequests,
+    providerSessionID: presentation.providerSessionID,
+  }), [presentation, thread]);
+  const timeline = presentation.timeline;
   const terminalTurnIDs = useMemo(
-    () => new Set(timeline.filter((item) => item.type === "terminal").map((item) => item.turnID)),
-    [timeline],
+    () => new Set(presentation.terminalTurnIDs),
+    [presentation],
   );
-  const rows = useMemo(() => buildRows(thread, timeline), [thread, timeline]);
+  const rows = useMemo(() => buildRows(presentedThread, timeline), [presentedThread, timeline]);
   const profiles = useMemo(() => {
     if (!hostID || hostID === "local") return workspace?.providerProfiles ?? [];
     return remoteSessions.find((session) => session.host.id === hostID)?.workspace.providerProfiles
@@ -61,7 +71,7 @@ export function SideChatView({
 
   const resolvedStatus = (requestID: string | undefined): string | null => {
     if (!requestID) return null;
-    const record = thread.interactionRequests.find((request) => request.id === requestID);
+    const record = presentedThread.interactionRequests.find((request) => request.id === requestID);
     return record && record.status !== "pending" ? record.status : null;
   };
 

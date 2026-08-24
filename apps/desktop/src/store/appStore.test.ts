@@ -1,17 +1,34 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CHATS_PROJECT_ID, DEFAULT_COMPUTER_USE_SETTINGS, type WorkspaceDocument } from "../contract/types";
+import { CHATS_PROJECT_ID, DEFAULT_COMPUTER_USE_SETTINGS, EventKind, type PromptAdmission, type WorkspaceDocument } from "../contract/types";
 import type { BrowserAnnotation } from "../browser";
 import { LOCAL_HOST_ID } from "../host/session";
 import { ipc } from "../ipc";
 import { DEFAULT_VOICE_SETTINGS } from "../voice/types";
-import { useAppStore } from "./appStore";
+import { mergeWorkspaceCatalog, useAppStore } from "./appStore";
+import { buildThreadPresentation } from "./threadPresentation";
 
 const originalRefresh = useAppStore.getState().refresh;
 const originalRefreshHostStatus = useAppStore.getState().refreshHostStatus;
 
+function promptAdmission(turnID: string, content = "canonical message"): PromptAdmission {
+  return {
+    turnID,
+    messages: [{
+      id: `${turnID}-message`,
+      role: "user",
+      content,
+      createdAt: 1,
+    }],
+    updatedAt: 1,
+  };
+}
+
 function seedThreadPanels(threadID: string | null = "thread-a") {
   useAppStore.setState({
     workspace: null,
+    threadPresentations: {},
+    hydratedThreadKeys: threadID ? { [`${LOCAL_HOST_ID}:${threadID}`]: true } : {},
+    hydratingThreadKeys: {},
     remoteSessions: [],
     hostStatus: null,
     selectedHostID: LOCAL_HOST_ID,
@@ -29,6 +46,9 @@ function seedThreadPanels(threadID: string | null = "thread-a") {
 afterEach(() => {
   useAppStore.setState({
     workspace: null,
+    threadPresentations: {},
+    hydratedThreadKeys: {},
+    hydratingThreadKeys: {},
     remoteSessions: [],
     selectedHostID: LOCAL_HOST_ID,
     selectedProjectID: null,
@@ -57,6 +77,183 @@ afterEach(() => {
     pendingVoiceConversationThreadID: null,
   });
   vi.restoreAllMocks();
+});
+
+describe("thread-scoped runtime presentation", () => {
+  it("keeps hydrated transcript bodies across metadata-only catalog refreshes", () => {
+    const workspace = sampleWorkspace("/tmp/project");
+    const catalog = structuredClone(workspace);
+    catalog.projects[0].threads[0].title = "Catalog title";
+    catalog.projects[0].threads[0].messages = [];
+    catalog.projects[0].threads[0].runtimeEvents = [];
+
+    const merged = mergeWorkspaceCatalog(
+      workspace,
+      catalog,
+      LOCAL_HOST_ID,
+      { [`${LOCAL_HOST_ID}:thread-a`]: true },
+    );
+
+    expect(merged.projects[0].threads[0].title).toBe("Catalog title");
+    expect(merged.projects[0].threads[0].messages).toEqual(workspace.projects[0].threads[0].messages);
+  });
+
+  it("hydrates one catalog thread without requesting the full workspace", async () => {
+    const full = sampleWorkspace("/tmp/project");
+    full.projects[0].threads[0].messages.push({
+      id: "hydrated-message",
+      role: "assistant",
+      content: "Loaded on demand",
+      createdAt: 1,
+    });
+    const catalog = structuredClone(full);
+    catalog.projects[0].threads[0].messages = [];
+    catalog.projects[0].threads[0].runtimeEvents = [];
+    useAppStore.setState({ workspace: catalog });
+    const threadSnapshot = vi.spyOn(ipc, "threadSnapshot").mockResolvedValue(full.projects[0].threads[0]);
+    const workspaceSnapshot = vi.spyOn(ipc, "workspaceSnapshot");
+
+    await Promise.all([
+      useAppStore.getState().hydrateThread("project", "thread-a", LOCAL_HOST_ID),
+      useAppStore.getState().hydrateThread("project", "thread-a", LOCAL_HOST_ID),
+    ]);
+
+    expect(threadSnapshot).toHaveBeenCalledOnce();
+    expect(workspaceSnapshot).not.toHaveBeenCalled();
+    expect(useAppStore.getState().workspace?.projects[0].threads[0].messages).toHaveLength(1);
+    expect(useAppStore.getState().threadPresentations[`${LOCAL_HOST_ID}:thread-a`]).toBeDefined();
+    expect(useAppStore.getState().hydratedThreadKeys[`${LOCAL_HOST_ID}:thread-a`]).toBe(true);
+  });
+
+  it("batches a live burst into one projection revision without replacing the workspace", () => {
+    vi.useFakeTimers();
+    try {
+      const workspace = sampleWorkspace("/tmp/project");
+      const sourceThread = workspace.projects[0].threads[0];
+      const key = `${LOCAL_HOST_ID}:${sourceThread.id}`;
+      useAppStore.setState({
+        workspace,
+        threadPresentations: { [key]: buildThreadPresentation(sourceThread) },
+        hydratedThreadKeys: { [key]: true },
+      });
+
+      for (let index = 0; index < 12; index += 1) {
+        useAppStore.getState().enqueueRuntimeEvent({
+          projectID: "project",
+          threadID: sourceThread.id,
+          event: {
+            schemaVersion: 1,
+            id: `delta-${index}`,
+            providerInstanceID: "provider",
+            threadID: sourceThread.id,
+            turnID: "turn",
+            sequence: index,
+            occurredAt: index,
+            kind: EventKind.assistantTextDelta,
+            payload: { text: "x" },
+          },
+        });
+      }
+
+      expect(useAppStore.getState().threadPresentations[key].events).toHaveLength(0);
+      vi.advanceTimersByTime(25);
+      const presentation = useAppStore.getState().threadPresentations[key];
+      expect(presentation.events).toHaveLength(12);
+      expect(presentation.revision).toBe(1);
+      expect(presentation.timeline).toMatchObject([{ type: "assistantText", text: "xxxxxxxxxxxx" }]);
+      expect(useAppStore.getState().workspace).toBe(workspace);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not invalidate the parent presentation for child-only streaming", () => {
+    const workspace = sampleWorkspace("/tmp/project");
+    const parent = workspace.projects[0].threads[0];
+    const child = { ...parent, id: "child", title: "Child" };
+    workspace.projects[0].threads.push(child);
+    const parentKey = `${LOCAL_HOST_ID}:${parent.id}`;
+    const childKey = `${LOCAL_HOST_ID}:${child.id}`;
+    useAppStore.setState({
+      workspace,
+      threadPresentations: {
+        [parentKey]: buildThreadPresentation(parent),
+        [childKey]: buildThreadPresentation(child),
+      },
+      hydratedThreadKeys: { [parentKey]: true, [childKey]: true },
+    });
+    const parentPresentation = useAppStore.getState().threadPresentations[parentKey];
+
+    useAppStore.getState().applyRuntimeEvent({
+      projectID: "project",
+      threadID: child.id,
+      event: {
+        schemaVersion: 1,
+        id: "child-delta",
+        providerInstanceID: "provider",
+        threadID: child.id,
+        turnID: "child-turn",
+        sequence: 1,
+        occurredAt: 1,
+        kind: EventKind.assistantTextDelta,
+        payload: { text: "child only" },
+      },
+    });
+
+    expect(useAppStore.getState().threadPresentations[parentKey]).toBe(parentPresentation);
+    expect(useAppStore.getState().threadPresentations[childKey].events).toHaveLength(1);
+    expect(useAppStore.getState().workspace).toBe(workspace);
+  });
+
+  it("does not retain audit deltas for a child transcript that has never been opened", () => {
+    const workspace = sampleWorkspace("/tmp/project");
+    const child = { ...workspace.projects[0].threads[0], id: "unopened-child", title: "Unopened child" };
+    workspace.projects[0].threads.push(child);
+
+    useAppStore.setState({ workspace, selectedThreadID: "thread-a" });
+    useAppStore.getState().applyRuntimeEvent({
+      projectID: "project",
+      threadID: child.id,
+      event: {
+        schemaVersion: 1,
+        id: "unopened-child-delta",
+        providerInstanceID: "provider",
+        threadID: child.id,
+        turnID: "child-turn",
+        sequence: 1,
+        occurredAt: 1,
+        kind: EventKind.assistantTextDelta,
+        payload: { text: "not retained until opened" },
+      },
+    });
+
+    expect(useAppStore.getState().threadPresentations[`${LOCAL_HOST_ID}:${child.id}`]).toBeUndefined();
+    expect(useAppStore.getState().activeTurnByThread[child.id]).toBe("child-turn");
+  });
+
+  it("applies delegation envelopes directly without requesting a workspace snapshot", () => {
+    const workspace = sampleWorkspace("/tmp/project");
+    useAppStore.setState({ workspace });
+    const snapshot = vi.spyOn(ipc, "workspaceSnapshot");
+
+    useAppStore.getState().applyDelegationUpdated({
+      projectID: "project",
+      parentThreadID: "thread-a",
+      delegation: {
+        id: "delegation",
+        agentID: "agent",
+        childThreadID: "child",
+        task: "Inspect",
+        status: "running",
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    });
+
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(useAppStore.getState().workspace?.projects[0].threads[0].delegations)
+      .toMatchObject([{ id: "delegation", status: "running" }]);
+  });
 });
 
 describe("automation surface", () => {
@@ -107,7 +304,7 @@ describe("terminal chat creation", () => {
     });
     const thread = { ...workspace.projects[0].threads[0], id: "terminal-thread", surface: "terminal" as const };
     const add = vi.spyOn(ipc, "addThreadWithRuntime").mockResolvedValue(thread);
-    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue("turn-terminal");
+    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue(promptAdmission("turn-terminal"));
     const upload = vi.spyOn(ipc, "uploadMedia");
 
     await expect(useAppStore.getState().createThreadAndSend(
@@ -168,7 +365,7 @@ describe("side chats", () => {
       selectedHostID: LOCAL_HOST_ID,
       refresh: vi.fn().mockResolvedValue(undefined),
     });
-    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue("side-turn");
+    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue(promptAdmission("side-turn"));
     const selections = [{ id: "selection", text: "quoted parent text" }];
 
     await expect(useAppStore.getState().sendSideChatPrompt(
@@ -213,7 +410,7 @@ describe("worktree chat creation", () => {
       workingDirectory: "/data/Maxx/worktrees/worktree-thread/repo",
     };
     const add = vi.spyOn(ipc, "addThreadWithRuntime").mockResolvedValue(thread);
-    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue("turn-worktree");
+    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue(promptAdmission("turn-worktree"));
 
     await expect(useAppStore.getState().createThreadAndSend(
       "remote-project",
@@ -388,7 +585,7 @@ describe("additive remote hosts", () => {
       lastEventCursor: 0,
       error: "",
     });
-    vi.spyOn(ipc, "workspaceSnapshot").mockImplementation(async (hostId) => {
+    vi.spyOn(ipc, "workspaceCatalog").mockImplementation(async (hostId) => {
       if (hostId === "mini") return sampleWorkspace("/Users/scott/mini", "remote-project");
       return local;
     });
@@ -444,7 +641,7 @@ describe("additive remote hosts", () => {
       }],
       pairedDevices: [],
     });
-    vi.spyOn(ipc, "workspaceSnapshot").mockResolvedValue(remote);
+    vi.spyOn(ipc, "workspaceCatalog").mockResolvedValue(remote);
 
     await useAppStore.getState().refreshHostStatus();
 
@@ -479,7 +676,7 @@ describe("additive remote hosts", () => {
       }],
       pairedDevices: [],
     });
-    vi.spyOn(ipc, "workspaceSnapshot").mockResolvedValue(cachedRemote);
+    vi.spyOn(ipc, "workspaceCatalog").mockResolvedValue(cachedRemote);
 
     await useAppStore.getState().refreshHostStatus();
 
@@ -518,7 +715,7 @@ describe("additive remote hosts", () => {
       }],
       pairedDevices: [],
     });
-    vi.spyOn(ipc, "workspaceSnapshot").mockResolvedValue(cachedRemote);
+    vi.spyOn(ipc, "workspaceCatalog").mockResolvedValue(cachedRemote);
 
     await useAppStore.getState().refreshHostStatus();
 
@@ -553,7 +750,7 @@ describe("additive remote hosts", () => {
       }],
       pairedDevices: [],
     });
-    vi.spyOn(ipc, "workspaceSnapshot").mockRejectedValue(new Error("offline"));
+    vi.spyOn(ipc, "workspaceCatalog").mockRejectedValue(new Error("offline"));
 
     await useAppStore.getState().refreshHostStatus();
 
@@ -874,7 +1071,7 @@ describe("optional project chats", () => {
       refresh: vi.fn().mockResolvedValue(undefined),
     });
     const add = vi.spyOn(ipc, "addChat").mockResolvedValue(thread);
-    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue("turn-projectless");
+    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue(promptAdmission("turn-projectless"));
 
     await expect(useAppStore.getState().createThreadAndSend(
       null,
@@ -953,11 +1150,13 @@ describe("browser annotations", () => {
       selectedThreadID: "thread-a",
       refresh,
     });
-    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue("turn-a");
+    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue(promptAdmission("turn-a", ""));
 
     await expect(useAppStore.getState().sendPrompt("", [], [selected])).resolves.toBe(true);
     expect(send).toHaveBeenCalledWith("project", "thread-a", "", [], LOCAL_HOST_ID, [], [selected], []);
-    expect(refresh).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(useAppStore.getState().workspace?.projects[0].threads[0].messages.at(-1)?.id)
+      .toBe("turn-a-message");
   });
 
   it("routes a local project's annotated prompt locally when the selected host is stale", async () => {
@@ -973,7 +1172,7 @@ describe("browser annotations", () => {
       selectedThreadID: "thread-a",
       refresh: vi.fn().mockResolvedValue(undefined),
     });
-    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue("turn-local");
+    const send = vi.spyOn(ipc, "sendPrompt").mockResolvedValue(promptAdmission("turn-local", "change this"));
 
     await expect(useAppStore.getState().sendPrompt("change this", [], [selected])).resolves.toBe(true);
     expect(send).toHaveBeenCalledWith(
@@ -999,6 +1198,13 @@ describe("browser annotations", () => {
 
 describe("message queue", () => {
   function seedBusyThread() {
+    vi.spyOn(ipc, "threadReconciliation").mockResolvedValue({
+      messages: [],
+      updatedAt: 1,
+      lastTurnID: null,
+      providerSessionID: null,
+      interactionRequests: [],
+    });
     useAppStore.setState({
       workspace: sampleWorkspace("/tmp/project"),
       remoteSessions: [],
@@ -1015,9 +1221,9 @@ describe("message queue", () => {
   it("sends queued messages FIFO one turn at a time", async () => {
     seedBusyThread();
     const send = vi.spyOn(ipc, "sendPrompt")
-      .mockResolvedValueOnce("turn-first")
-      .mockResolvedValueOnce("turn-second")
-      .mockResolvedValueOnce("turn-third");
+      .mockResolvedValueOnce(promptAdmission("turn-first", "first queued"))
+      .mockResolvedValueOnce(promptAdmission("turn-second", "second queued"))
+      .mockResolvedValueOnce(promptAdmission("turn-third", "third queued"));
 
     await expect(useAppStore.getState().sendPrompt("first queued", [])).resolves.toBe(true);
     await expect(useAppStore.getState().sendPrompt("second queued", [])).resolves.toBe(true);
@@ -1074,8 +1280,8 @@ describe("message queue", () => {
       sendingMessageByThread: {},
       refresh: vi.fn().mockResolvedValue(undefined),
     });
-    let admitFirst!: (turnID: string) => void;
-    const firstAdmission = new Promise<string>((resolve) => { admitFirst = resolve; });
+    let admitFirst!: (admission: PromptAdmission) => void;
+    const firstAdmission = new Promise<PromptAdmission>((resolve) => { admitFirst = resolve; });
     const send = vi.spyOn(ipc, "sendPrompt").mockReturnValueOnce(firstAdmission);
 
     const first = useAppStore.getState().sendPrompt("first", []);
@@ -1084,7 +1290,7 @@ describe("message queue", () => {
     expect(useAppStore.getState().queuedMessagesByThread["thread-a"].map((message) => message.prompt))
       .toEqual(["second", "third"]);
 
-    admitFirst("turn-first");
+    admitFirst(promptAdmission("turn-first", "first"));
     await expect(first).resolves.toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
     expect(useAppStore.getState().activeTurnByThread["thread-a"]).toBe("turn-first");
@@ -1113,7 +1319,7 @@ describe("message queue", () => {
     seedBusyThread();
     const send = vi.spyOn(ipc, "sendPrompt")
       .mockRejectedValueOnce(new Error("temporary failure"))
-      .mockResolvedValueOnce("turn-retry");
+      .mockResolvedValueOnce(promptAdmission("turn-retry", "retry me"));
     await useAppStore.getState().sendPrompt("retry me", []);
 
     useAppStore.getState().applyTurnFinished({

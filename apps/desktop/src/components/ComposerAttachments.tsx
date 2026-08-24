@@ -179,7 +179,7 @@ export function AttachFilesButton({ disabled = false, onChoose }: { disabled?: b
   );
 }
 
-export function PendingAttachmentStrip({ attachments, onRemove }: { attachments: ComposerAttachment[]; onRemove: (key: string) => void }) {
+export function PendingAttachmentStrip({ attachments, onRemove }: { attachments: ComposerAttachment[]; onRemove?: (key: string) => void }) {
   if (attachments.length === 0) return null;
   return (
     <AttachmentGroup className="gap-2 overflow-x-auto px-px pb-1" aria-label={`${attachments.length} attached ${attachments.length === 1 ? "file" : "files"}`}>
@@ -188,7 +188,7 @@ export function PendingAttachmentStrip({ attachments, onRemove }: { attachments:
   );
 }
 
-function PendingAttachment({ attachment, onRemove }: { attachment: ComposerAttachment; onRemove: (key: string) => void }) {
+function PendingAttachment({ attachment, onRemove }: { attachment: ComposerAttachment; onRemove?: (key: string) => void }) {
   const kind = attachmentKind(attachment.mimeType);
   const previewUrl = attachment.previewUrl ?? (attachment.path ? mediaURL(attachment.path) : undefined);
   const previewableImage = kind === "image" && !/image\/(?:heic|heif)/i.test(attachment.mimeType);
@@ -223,18 +223,20 @@ function PendingAttachment({ attachment, onRemove }: { attachment: ComposerAttac
           <AttachmentDescription>{attachmentTypeLabel(attachment.mimeType, attachment.name)}</AttachmentDescription>
         </AttachmentContent>
       )}
-      <AttachmentActions className={cn("absolute", previewableImage ? "top-1 right-1" : "right-1")}>
-        <AttachmentAction
-          variant="default"
-          size="icon-xs"
-          className="rounded-full"
-          aria-label={`Remove ${attachment.name}`}
-          title={`Remove ${attachment.name}`}
-          onClick={() => onRemove(attachment.key)}
-        >
-          <XIcon />
-        </AttachmentAction>
-      </AttachmentActions>
+      {onRemove && (
+        <AttachmentActions className={cn("absolute", previewableImage ? "top-1 right-1" : "right-1")}>
+          <AttachmentAction
+            variant="default"
+            size="icon-xs"
+            className="rounded-full"
+            aria-label={`Remove ${attachment.name}`}
+            title={`Remove ${attachment.name}`}
+            onClick={() => onRemove(attachment.key)}
+          >
+            <XIcon />
+          </AttachmentAction>
+        </AttachmentActions>
+      )}
     </Attachment>
   );
 }
