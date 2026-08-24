@@ -36,6 +36,7 @@ import { AgentHoverCard } from "./AgentHoverCard";
 import { DictationButton, DictationStatus } from "./DictationButton";
 import {
   composerPrimaryAction,
+  StopGenerationActionButton,
   VoiceConversationActionButton,
   VoiceConversationControls,
 } from "./VoiceConversationControls";
@@ -391,6 +392,7 @@ export function ThreadView({
     || browserAnnotations.length > 0;
   const primaryComposerAction = composerPrimaryAction({
     conversationActive: voiceConversation.isActive,
+    generationRunning: isRunning,
     hasContent: hasComposerContent,
     voiceEnabled,
   });
@@ -708,24 +710,8 @@ export function ThreadView({
                     active
                     onClick={voiceConversation.end}
                   />
-                ) : isRunning ? (
-                  <>
-                    <IconButton className="rounded-full" label="Stop generation" tooltip="Stop generation" variant="destructive" size="icon-sm" onClick={() => void cancelActiveTurn(thread.id)}>
-                      <Icons.stop />
-                    </IconButton>
-                    <IconButton
-                      label={submitting ? "Queueing message" : "Queue message"}
-                      tooltip={submitting ? "Queueing message" : "Queue message"}
-                      variant="default"
-                      size="icon-sm"
-                      className="rounded-full"
-                      title={submitting ? "Queueing message" : "Queue message"}
-                      disabled={submitting || (!draft.trim() && composerAttachments.attachments.length === 0 && browserAnnotations.length === 0)}
-                      onClick={() => void submit()}
-                    >
-                      <Icons.arrowUp />
-                    </IconButton>
-                  </>
+                ) : primaryComposerAction === "stop-generation" ? (
+                  <StopGenerationActionButton onClick={() => void cancelActiveTurn(thread.id)} />
                 ) : primaryComposerAction === "send" ? (
                   <IconButton className="rounded-full" label={submitting ? "Sending message" : "Send message"} tooltip={submitting ? "Sending message" : "Send message"} variant="default" size="icon-sm" disabled={submitting || !hasComposerContent} onClick={() => void submit()}>
                     <Icons.arrowUp />
@@ -903,7 +889,7 @@ export function ThreadTimeline({
           if (row.kind === "terminalArchive") {
             return (
               <details key={row.key} className="overflow-hidden rounded-lg border border-border bg-muted/50">
-                <summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 px-3 text-sm text-muted-foreground marker:hidden [&::-webkit-details-marker]:hidden"><Icons.terminal aria-hidden="true" />Terminal session</summary>
+                <summary className="flex min-h-9 cursor-default list-none items-center gap-2 px-3 text-sm text-muted-foreground marker:hidden [&::-webkit-details-marker]:hidden"><Icons.terminal aria-hidden="true" />Terminal session</summary>
                 <pre className="max-h-[26.25rem] overflow-auto border-t border-border p-3 font-mono text-xs leading-snug text-foreground select-text">{row.text}</pre>
               </details>
             );
@@ -1217,6 +1203,7 @@ function NewAgentView({
   const { draft, setDraft } = dictation;
   const primaryComposerAction = composerPrimaryAction({
     conversationActive: false,
+    generationRunning: false,
     hasContent: draft.trim().length > 0,
     voiceEnabled: voiceEnabled && surface === "gui",
   });

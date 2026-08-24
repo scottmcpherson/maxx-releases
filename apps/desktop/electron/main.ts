@@ -247,10 +247,10 @@ function popupNativeContextMenu(request: NativeContextMenuRequest): void {
   };
   const template: Electron.MenuItemConstructorOptions[] = request.kind === "thread"
     ? [
-        { label: request.pinned ? "Unpin chat" : "Pin chat", click: () => send("pin") },
-        { label: "Rename chat", click: () => send("rename") },
+        { label: request.pinned ? "Unpin chat" : "Pin chat", icon: nativeMenuIcon("pin"), click: () => send("pin") },
+        { label: "Rename chat", icon: nativeMenuIcon("pencil"), click: () => send("rename") },
         { type: "separator" },
-        { label: "Delete chat", click: () => send("delete") },
+        { label: "Delete chat", icon: nativeMenuIcon("trash"), click: () => send("delete") },
       ]
     : request.kind === "project"
       ? [{ label: "Remove project", click: () => send("remove_project") }]
@@ -268,8 +268,9 @@ function popupNativeContextMenu(request: NativeContextMenuRequest): void {
 }
 
 /** Small monochrome template images so native menus can follow the system theme. */
-function nativeMenuIcon(kind: "pencil" | "duplicate" | "trash") {
+function nativeMenuIcon(kind: "pin" | "pencil" | "duplicate" | "trash") {
   const data = {
+    pin: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAQ0lEQVR4nGNgGCrgPzUMoMiQ/2g02QaQZQg2DUQbgkshwTDBpwCv5v9EaCYIKNKMTTHZaeA/JfH/Hwsmy2aSbSfZNgBDDiXbvagTkwAAAABJRU5ErkJggg==",
     pencil: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAoElEQVR4AdXBsVHCYAAG0AfY0DECG+gKbEH5ZQMcwQlydnYJpVMwgjKBjGBJ9+vdz11sTNLynrsSfGDjj5V5gg5X7PGOq19L04IOF+ywwcnN0rigwzO+ccIWr25W/hd0aPCGNfZo0JsQFEQVFMQMQUFUQUHMEBREFRTETF9oVUFBjHgweMIWZ7Q4oEFvxMKgxUF1wQt6ExYGwSOO+HQ3fgA/6CUhiWN1OAAAAABJRU5ErkJggg==",
     duplicate: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAjElEQVR4Ac3BQQ2CUAAA0Cf+EB6JgAmgiRWIQAMrSAOvnqhABCLYQN1w++r/bGwe9D0/txEdUVnW4+RDIWpRyqtwkBG869FJDRYEeUe0UjezEXsPQV6FCb1UjcZTsGxCJ9Wh8VT4UuFdjQ6llYJoRIPGbLJCEO1Fg5WCZRUGqdKLrbwNdvKuOOPiL9wB9xkT9Z7uZO0AAAAASUVORK5CYII=",
     trash: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAvElEQVR4Ac3BsVHCUAAA0JdAYflLyoyQ0k5HcANCZwkTMAIyARnB1g0o09r9bBA6S3MX7wL54c5O3/PnMvMO2Lr1hp2JhVHAIwq84gFnRAQEfKJAhy+9zOiEyu/U2OhlRgEvOGGHxq0SB2zwjk4vN+pQGzRosEbEGtGgRufH0rzSoEKLCsGMXCoiSAVEE7lUdF80kZv3JPVsxkKqxApHrHBEMDjjw5Vc6oICW7So0CLgYmIp1WCPvVTj3/kGGFUmMI7SktIAAAAASUVORK5CYII=",

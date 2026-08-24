@@ -264,7 +264,7 @@ function OpenSlashCommandMenu({ menu }: { menu: SlashCommandMenuState }) {
           value={item.id}
           data-command-index={index}
           role="option"
-          className="grid min-h-12 cursor-pointer grid-cols-[1.625rem_minmax(0,1fr)_auto] gap-2 rounded-lg px-2 py-1 text-sm hover:bg-muted hover:text-foreground"
+          className="grid min-h-12 cursor-default grid-cols-[1.625rem_minmax(0,1fr)_auto] gap-2 rounded-lg px-2 py-1 text-sm hover:bg-muted hover:text-foreground"
           onMouseDown={(event) => {
             event.preventDefault();
             menu.complete(item);

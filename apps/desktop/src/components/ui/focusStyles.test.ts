@@ -25,4 +25,12 @@ describe("shared focus styles", () => {
     expect(styles).not.toContain(".runtime-popover button:focus-visible");
     expect(styles).not.toContain(".runtime-popover input:focus-visible");
   });
+
+  it("keeps application controls on the native desktop arrow cursor", () => {
+    const styles = readFileSync(stylesPath, "utf8");
+
+    expect(styles).toMatch(
+      /button:not\(:disabled\), select:not\(:disabled\), \[role="button"\]:not\(:disabled\) \{\s*cursor: default;/,
+    );
+  });
 });

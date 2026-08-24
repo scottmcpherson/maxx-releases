@@ -3,6 +3,7 @@ import { IDLE_CONVERSATION } from "../voice/conversationMachine";
 import type { VoiceConversation } from "../voice/useVoiceConversation";
 import {
   composerPrimaryAction,
+  StopGenerationActionButton,
   VoiceConversationActionButton,
   VoiceConversationControls,
 } from "./VoiceConversationControls";
@@ -34,15 +35,26 @@ function model(overrides: Partial<VoiceConversation> = {}): VoiceConversation {
 }
 
 describe("VoiceConversationControls", () => {
-  it("uses conversation when empty, send with content, and stop while active", () => {
-    expect(composerPrimaryAction({ conversationActive: false, hasContent: false, voiceEnabled: true }))
+  it("uses conversation when empty, send with content, and replaces send while running", () => {
+    expect(composerPrimaryAction({ conversationActive: false, generationRunning: false, hasContent: false, voiceEnabled: true }))
       .toBe("conversation");
-    expect(composerPrimaryAction({ conversationActive: false, hasContent: true, voiceEnabled: true }))
+    expect(composerPrimaryAction({ conversationActive: false, generationRunning: false, hasContent: true, voiceEnabled: true }))
       .toBe("send");
-    expect(composerPrimaryAction({ conversationActive: true, hasContent: true, voiceEnabled: true }))
+    expect(composerPrimaryAction({ conversationActive: false, generationRunning: true, hasContent: true, voiceEnabled: true }))
+      .toBe("stop-generation");
+    expect(composerPrimaryAction({ conversationActive: true, generationRunning: true, hasContent: true, voiceEnabled: true }))
       .toBe("stop-conversation");
-    expect(composerPrimaryAction({ conversationActive: false, hasContent: false, voiceEnabled: false }))
+    expect(composerPrimaryAction({ conversationActive: false, generationRunning: false, hasContent: false, voiceEnabled: false }))
       .toBe("send");
+  });
+
+  it("uses the primary send-button treatment for generation stop", () => {
+    const stop = StopGenerationActionButton({ onClick: vi.fn() });
+    expect(stop.props.label).toBe("Stop generation");
+    expect(stop.props.variant).toBe("default");
+    expect(stop.props.children.props.className).toBe("size-3");
+    expect(stop.props.children.props.fill).toBe("currentColor");
+    expect(stop.props.children.props.stroke).toBe("none");
   });
 
   it("switches the composer action between conversation and stop", () => {

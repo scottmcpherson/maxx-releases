@@ -18,7 +18,7 @@ export function TimelineDisclosure({
 }) {
   return (
     <Collapsible className="min-w-0 text-xs text-muted-foreground">
-      <CollapsibleTrigger className="group flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-sm text-left text-muted-foreground outline-none">
+      <CollapsibleTrigger className="group flex w-full min-w-0 cursor-default items-center gap-1.5 rounded-sm text-left text-muted-foreground outline-none">
         <ChevronRightIcon
           aria-hidden="true"
           size={14}

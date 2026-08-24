@@ -10,6 +10,7 @@ import { MentionTextarea } from "./MentionTextarea";
 import { QueuedMessages } from "./QueuedMessages";
 import { RuntimePicker } from "./RuntimePicker";
 import { TextSelectionPill } from "./TextSelectionPill";
+import { StopGenerationActionButton } from "./VoiceConversationControls";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { IconButton } from "@/components/ui/icon-button";
 import { Spinner } from "@/components/ui/spinner";
@@ -164,21 +165,20 @@ export function SideChatView({
               />
             </div>
             <div className="flex items-center gap-2.5">
-              {isRunning && (
-                <IconButton className="rounded-full" label="Stop generation" variant="destructive" size="icon-sm" onClick={() => void cancelActiveTurn(thread.id)}>
-                  <Icons.stop />
+              {isRunning ? (
+                <StopGenerationActionButton onClick={() => void cancelActiveTurn(thread.id)} />
+              ) : (
+                <IconButton
+                  label={submitting ? "Sending message" : "Send message"}
+                  variant="default"
+                  size="icon-sm"
+                  className="rounded-full"
+                  disabled={submitting || (!draft.trim() && composerAttachments.attachments.length === 0 && pendingSelections.length === 0)}
+                  onClick={() => void submit()}
+                >
+                  {submitting ? <Spinner /> : <Icons.arrowUp />}
                 </IconButton>
               )}
-              <IconButton
-                label={submitting ? "Sending message" : "Send message"}
-                variant="default"
-                size="icon-sm"
-                className="rounded-full"
-                disabled={submitting || (!draft.trim() && composerAttachments.attachments.length === 0 && pendingSelections.length === 0)}
-                onClick={() => void submit()}
-              >
-                {submitting ? <Spinner /> : <Icons.arrowUp />}
-              </IconButton>
             </div>
           </div>
         </div>

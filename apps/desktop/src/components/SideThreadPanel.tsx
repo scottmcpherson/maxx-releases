@@ -11,8 +11,8 @@ import { MentionMenu, useMentionMenu } from "./MentionMenu";
 import { MentionTextarea } from "./MentionTextarea";
 import { QueuedMessages } from "./QueuedMessages";
 import { ThreadTimeline, buildRows } from "./ThreadView";
+import { StopGenerationActionButton } from "./VoiceConversationControls";
 import { IconButton } from "@/components/ui/icon-button";
-import { Spinner } from "@/components/ui/spinner";
 
 /**
  * Slack-style reply panel for one side thread: agents answer here, and
@@ -219,27 +219,7 @@ export function SideThreadPanel({
                 pills. Unmentioned replies go to whoever spoke last. */}
             <AttachFilesButton disabled={false} onChoose={() => void composerAttachments.choose()} />
             {isRunning ? (
-              <div className="flex items-center gap-2.5">
-                <IconButton
-                  label="Stop generation"
-                  variant="destructive"
-                  size="icon-sm"
-                  className="rounded-full"
-                  onClick={() => void cancelActiveTurn(thread.id)}
-                >
-                  <Icons.stop />
-                </IconButton>
-                <IconButton
-                  label={submitting ? "Queueing reply" : "Queue reply"}
-                  variant="default"
-                  size="icon-sm"
-                  className="rounded-full"
-                  disabled={submitting || (!draft.trim() && composerAttachments.attachments.length === 0) || targetAgents.length === 0}
-                  onClick={() => void submit()}
-                >
-                  {submitting ? <Spinner /> : <Icons.arrowUp />}
-                </IconButton>
-              </div>
+              <StopGenerationActionButton onClick={() => void cancelActiveTurn(thread.id)} />
             ) : (
               <IconButton
                 label="Send reply"

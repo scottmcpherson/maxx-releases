@@ -1,25 +1,44 @@
 import type { VoiceConversation } from "../voice/useVoiceConversation";
 import { Button } from "./ui/button";
+import { IconButton } from "./ui/icon-button";
 import { Badge } from "./ui/badge";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { MicOffIcon, MicIcon, SquareIcon, AudioLinesIcon } from "lucide-react";
 import { cn } from "../lib/utils";
 
-export type ComposerPrimaryAction = "conversation" | "send" | "stop-conversation";
+export type ComposerPrimaryAction = "conversation" | "send" | "stop-conversation" | "stop-generation";
 
 export function composerPrimaryAction({
   conversationActive,
+  generationRunning,
   hasContent,
   voiceEnabled,
 }: {
   conversationActive: boolean;
+  generationRunning: boolean;
   hasContent: boolean;
   voiceEnabled: boolean;
 }): ComposerPrimaryAction {
   if (conversationActive) return "stop-conversation";
+  if (generationRunning) return "stop-generation";
   if (voiceEnabled && !hasContent) return "conversation";
   return "send";
+}
+
+export function StopGenerationActionButton({ onClick }: { onClick: () => void }) {
+  return (
+    <IconButton
+      className="rounded-full"
+      label="Stop generation"
+      tooltip="Stop generation"
+      variant="default"
+      size="icon-sm"
+      onClick={onClick}
+    >
+      <SquareIcon className="size-3" fill="currentColor" stroke="none" />
+    </IconButton>
+  );
 }
 
 export function VoiceConversationActionButton({

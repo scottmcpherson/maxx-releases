@@ -501,7 +501,7 @@ export function Sidebar({
             <div className="projects-reveal-inner">
               <div className="projects-list">
                 {visibleProjects.length === 0 && !attentionFilterOpen && (
-                  <Button variant="ghost" className="empty-project-cta" onClick={() => void pickFolder()}>
+                  <Button variant="secondary" className="h-8 w-full justify-start px-2" onClick={() => void pickFolder()}>
                     <Icons.folder data-icon="inline-start" />
                     <span>Open a project folder</span>
                   </Button>

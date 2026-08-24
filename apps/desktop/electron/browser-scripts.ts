@@ -122,7 +122,7 @@ export function annotationInstallScript(token: string): string {
   confirm.textContent = "✓";
   confirm.disabled = true;
   confirm.setAttribute("aria-label", "Add annotation");
-  confirm.style.cssText = "all:initial;width:36px;height:36px;display:grid;place-items:center;margin-left:8px;border-radius:50%;background:#fff;color:#333;font:600 23px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;opacity:.45";
+  confirm.style.cssText = "all:initial;width:36px;height:36px;display:grid;place-items:center;margin-left:8px;border-radius:50%;background:#fff;color:#333;font:600 23px/1 -apple-system,BlinkMacSystemFont,sans-serif;cursor:default;opacity:.45";
   const clearMarkers = () => { for (const marker of state.markers) marker.remove(); state.markers = []; };
   const elementFor = (selector) => { try { return document.querySelector(selector); } catch { return null; } };
   const hideTooltip = () => { tooltip.style.display="none"; state.hoveredInstruction=null; };

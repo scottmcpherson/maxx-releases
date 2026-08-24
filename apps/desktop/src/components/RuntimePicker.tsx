@@ -3,6 +3,7 @@ import {
   KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -43,6 +44,11 @@ import {
 import { visibleProviderModels } from "../providerSettings";
 import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
+import {
+  alignRuntimeOptionToTop,
+  nextRuntimeOptionIndex,
+  shouldConsumeRuntimePickerOutsidePointer,
+} from "./runtimePickerNavigation";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -68,6 +74,8 @@ interface RuntimePickerProps {
   inheritDescription?: string;
   inherited?: boolean;
   onUseInherited?: () => void;
+  guardParentDialogDismissal?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onChange: (next: RuntimePickerChange) => void;
 }
 
@@ -88,6 +96,7 @@ interface SearchResult {
 }
 
 type RuntimeRailSelection = ChatProvider | "recents";
+type RuntimeNavigationColumn = "providers" | "models" | "effort" | "inherit";
 
 const PROVIDER_RAIL_BASE_HEIGHT = 51;
 const PROVIDER_RAIL_ROW_HEIGHT = 35;
@@ -118,6 +127,8 @@ export function RuntimePicker({
   inheritDescription,
   inherited = false,
   onUseInherited,
+  guardParentDialogDismissal = false,
+  onOpenChange,
   onChange,
 }: RuntimePickerProps) {
   const committedSelection = useMemo<RuntimeSelection>(() => ({
@@ -162,6 +173,9 @@ export function RuntimePicker({
     maxHeight: 680,
   });
   const [popoverChromeHeight, setPopoverChromeHeight] = useState(POPOVER_FIXED_CHROME_HEIGHT);
+  const pickerId = useId();
+  const searchId = `${pickerId}-search`;
+  const keyboardHelpId = `${pickerId}-keyboard-help`;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -170,7 +184,47 @@ export function RuntimePicker({
   const inheritRef = useRef<HTMLDivElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const modelListRef = useRef<HTMLDivElement>(null);
+  const shouldRevealSelectedRef = useRef(false);
+  const outsideGestureCleanupRef = useRef<(() => void) | null>(null);
   const catalogEntries = catalogContext?.entries ?? cachedCatalogEntries;
+
+  const updateOpen = useCallback((nextOpen: boolean) => {
+    setOpen(nextOpen);
+    onOpenChange?.(nextOpen);
+  }, [onOpenChange]);
+
+  const guardParentDialogThroughOutsideClick = useCallback(() => {
+    outsideGestureCleanupRef.current?.();
+    let active = true;
+    let fallbackTimer = 0;
+    const cleanup = () => {
+      if (!active) return;
+      active = false;
+      window.clearTimeout(fallbackTimer);
+      window.removeEventListener("pointerup", consumeRemainder, true);
+      window.removeEventListener("pointercancel", consumeRemainder, true);
+      window.removeEventListener("click", consumeRemainder, true);
+      outsideGestureCleanupRef.current = null;
+    };
+    const release = () => {
+      if (!active) return;
+      cleanup();
+      onOpenChange?.(false);
+    };
+    function consumeRemainder(event: Event) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.type === "click" || event.type === "pointercancel") release();
+    }
+    window.addEventListener("pointerup", consumeRemainder, true);
+    window.addEventListener("pointercancel", consumeRemainder, true);
+    window.addEventListener("click", consumeRemainder, true);
+    fallbackTimer = window.setTimeout(release, 1_000);
+    outsideGestureCleanupRef.current = cleanup;
+  }, [onOpenChange]);
+
+  useEffect(() => () => outsideGestureCleanupRef.current?.(), []);
 
   useEffect(() => {
     setRecents(loadRecents(recentsContextKey));
@@ -274,6 +328,8 @@ export function RuntimePicker({
     unavailableProviders,
     query,
   );
+  const selectedCatalogEntry = catalogEntries[draft.provider];
+  const showingRecents = !query.trim() && railSelection === "recents";
 
   useEffect(() => {
     void prefetchCatalogs({
@@ -314,20 +370,36 @@ export function RuntimePicker({
 
   useEffect(() => {
     if (!disabled || !open) return;
-    setOpen(false);
-  }, [disabled, open]);
+    updateOpen(false);
+  }, [disabled, open, updateOpen]);
 
   useEffect(() => {
     if (!open) return;
     const closeOnOutsidePointer = (event: PointerEvent) => {
       const target = event.target as Node;
       if (!rootRef.current?.contains(target) && !popoverRef.current?.contains(target)) {
-        setOpen(false);
+        const targetInsideParentDialog = target instanceof Element
+          && Boolean(target.closest('[data-slot="dialog-content"]'));
+        if (shouldConsumeRuntimePickerOutsidePointer(
+          guardParentDialogDismissal,
+          targetInsideParentDialog,
+        )) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          guardParentDialogThroughOutsideClick();
+          setOpen(false);
+          return;
+        }
+        updateOpen(false);
       }
     };
-    window.addEventListener("pointerdown", closeOnOutsidePointer);
-    return () => window.removeEventListener("pointerdown", closeOnOutsidePointer);
-  }, [open]);
+    window.addEventListener("pointerdown", closeOnOutsidePointer, guardParentDialogDismissal);
+    return () => window.removeEventListener(
+      "pointerdown",
+      closeOnOutsidePointer,
+      guardParentDialogDismissal,
+    );
+  }, [guardParentDialogDismissal, guardParentDialogThroughOutsideClick, open, updateOpen]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -417,7 +489,7 @@ export function RuntimePicker({
   };
 
   const closeAndRestoreFocus = () => {
-    setOpen(false);
+    updateOpen(false);
     setQuery("");
     restoreTriggerFocus();
   };
@@ -428,13 +500,23 @@ export function RuntimePicker({
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      setOpen(false);
+      updateOpen(false);
       setQuery("");
       restoreTriggerFocus();
     };
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [open]);
+  }, [open, updateOpen]);
+
+  useLayoutEffect(() => {
+    if (!open || query.trim() || showingRecents || !shouldRevealSelectedRef.current) return;
+    const selected = modelListRef.current?.querySelector<HTMLElement>(
+      '[data-runtime-column="models"][aria-pressed="true"]',
+    );
+    if (!selected || !modelListRef.current) return;
+    alignRuntimeOptionToTop(modelListRef.current, selected);
+    shouldRevealSelectedRef.current = false;
+  }, [activeDraftModels, draft.model, open, query, showingRecents]);
 
   const openPicker = () => {
     const knownModels = resolveModels(provider, catalogEntries[provider]?.models);
@@ -445,7 +527,8 @@ export function RuntimePicker({
     setDraft({ ...committedSelection, source });
     setQuery("");
     setRailSelection(provider);
-    setOpen(true);
+    shouldRevealSelectedRef.current = true;
+    updateOpen(true);
     const selectedOption = knownModels.find(
       (option) => option.model === committedSelection.model,
     );
@@ -457,7 +540,7 @@ export function RuntimePicker({
 
   const togglePicker = () => {
     if (open) {
-      setOpen(false);
+      updateOpen(false);
       return;
     }
     openPicker();
@@ -568,23 +651,56 @@ export function RuntimePicker({
       closeAndRestoreFocus();
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const target = event.target as HTMLElement;
-    if (target.tagName === "INPUT" && target !== searchRef.current) return;
-    const navigable = Array.from(
-      popoverRef.current?.querySelectorAll<HTMLElement>("[data-runtime-navigable]:not(:disabled)") ?? [],
+    const targetButton = target.closest<HTMLElement>("[data-runtime-navigable]");
+    const targetColumn = targetButton?.dataset.runtimeColumn as RuntimeNavigationColumn | undefined;
+    const optionsInColumn = (column: RuntimeNavigationColumn) => Array.from(
+      popoverRef.current?.querySelectorAll<HTMLElement>(
+        `[data-runtime-navigable][data-runtime-column="${column}"]:not(:disabled)`,
+      ) ?? [],
     );
+    const preferredInColumn = (column: RuntimeNavigationColumn) => {
+      const options = optionsInColumn(column);
+      return options.find((option) => option.getAttribute("aria-pressed") === "true")
+        ?? options[0];
+    };
+
+    if (event.key === "Enter" && target === searchRef.current) {
+      const option = preferredInColumn("models");
+      if (!option) return;
+      event.preventDefault();
+      option.click();
+      return;
+    }
+
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const nextColumn: RuntimeNavigationColumn = event.key === "ArrowLeft"
+        ? "providers"
+        : "models";
+      if (targetColumn === nextColumn) return;
+      const option = preferredInColumn(nextColumn);
+      if (!option) return;
+      event.preventDefault();
+      option.focus();
+      return;
+    }
+
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (target.tagName === "INPUT" && target !== searchRef.current) return;
+    const column = targetColumn ?? "models";
+    const navigable = optionsInColumn(column);
     if (navigable.length === 0) return;
     event.preventDefault();
-    const currentIndex = navigable.indexOf(target);
-    const nextIndex = event.key === "ArrowDown"
-      ? currentIndex < 0 || currentIndex === navigable.length - 1 ? 0 : currentIndex + 1
-      : currentIndex <= 0 ? navigable.length - 1 : currentIndex - 1;
-    navigable[nextIndex]?.focus();
+    const currentIndex = targetButton ? navigable.indexOf(targetButton) : -1;
+    const nextIndex = target === searchRef.current
+      ? navigable.indexOf(preferredInColumn(column) ?? navigable[0])
+      : nextRuntimeOptionIndex(
+          navigable.length,
+          currentIndex,
+          event.key === "ArrowDown" ? "next" : "previous",
+        );
+    if (nextIndex !== null) navigable[nextIndex]?.focus();
   };
-
-  const selectedCatalogEntry = catalogEntries[draft.provider];
-  const showingRecents = !query.trim() && railSelection === "recents";
 
   return (
     <div className="runtime-picker" ref={rootRef}>
@@ -613,6 +729,7 @@ export function RuntimePicker({
           role="dialog"
           aria-modal="false"
           aria-label="Provider and model selection"
+          aria-describedby={keyboardHelpId}
           style={{
             left: popoverLayout.left,
             top: popoverLayout.top,
@@ -630,12 +747,16 @@ export function RuntimePicker({
           }}
         >
           <div ref={headerRef}>
+            <p id={keyboardHelpId} className="sr-only">
+              Use up and down arrow keys to move within a list, left and right arrow keys to move
+              between providers and models, Enter to select, and Escape to close.
+            </p>
             <Field>
-              <FieldLabel htmlFor="runtime-search" className="sr-only">Search models and providers</FieldLabel>
+              <FieldLabel htmlFor={searchId} className="sr-only">Search models and providers</FieldLabel>
               <div className="relative">
                 <Icons.search className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
                 <Input
-                  id="runtime-search"
+                  id={searchId}
                   variant="ghost"
                   className="pl-8"
                   ref={searchRef}
@@ -660,6 +781,7 @@ export function RuntimePicker({
                 className="h-auto w-full justify-start text-left"
                 aria-pressed={inherited}
                 data-runtime-navigable
+                data-runtime-column="inherit"
                 onClick={() => {
                   onUseInherited();
                 }}
@@ -692,6 +814,7 @@ export function RuntimePicker({
                   aria-label="Recent selections"
                   title={visibleRecents.length > 0 ? "Recent selections" : "No recent selections"}
                   data-runtime-navigable
+                  data-runtime-column="providers"
                   onClick={() => {
                     setRailSelection("recents");
                     setQuery("");
@@ -713,15 +836,13 @@ export function RuntimePicker({
                       aria-label={`${item.label}${item.enabled ? "" : " (disabled)"}`}
                       title={`${item.label}${item.enabled ? "" : " — Disabled"}`}
                       data-runtime-navigable
+                      data-runtime-column="providers"
                       onClick={() => chooseProvider(item.provider)}
                     >
                       <ProviderIcon provider={item.provider} size={20} />
                     </Button>
                   );
                 })}
-                {filtered.providers.length === 0 && (
-                  <div className="runtime-empty">No providers match.</div>
-                )}
               </div>
             </div>
 
@@ -729,18 +850,24 @@ export function RuntimePicker({
               <div className="runtime-section-label">
                 {query.trim() ? "Results" : showingRecents ? "Recent" : "Models"}
               </div>
-              <div className={`runtime-options runtime-model-list ${showingRecents ? "runtime-recent-list" : ""}`}>
+              <div
+                ref={modelListRef}
+                className={`runtime-options runtime-model-list ${showingRecents ? "runtime-recent-list" : ""}`}
+                role="group"
+                aria-label={query.trim() ? "Matching models" : showingRecents ? "Recent models" : "Models"}
+              >
                 {query.trim() ? searchResults.map((result) => {
                   const selected = result.provider === draft.provider && result.option.model === draft.model;
                   return (
                     <Button
                       type="button"
                       key={`${result.provider}:${result.option.model}`}
-                      variant={selected ? "secondary" : "ghost"}
-                      className="h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
+                      variant="ghost"
+                      className="runtime-model-option h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
                       aria-pressed={selected}
                       aria-label={`${result.providerLabel} · ${result.option.displayName}`}
                       data-runtime-navigable
+                      data-runtime-column="models"
                       title={[result.providerLabel, result.option.description]
                         .filter(Boolean).join(" · ")}
                       onClick={() => chooseModel(result.provider, result.option.model)}
@@ -766,11 +893,12 @@ export function RuntimePicker({
                     <Button
                       type="button"
                       key={`${recent.provider}-${recent.model}-${recent.effort ?? ""}-${recent.speed ?? ""}`}
-                      variant={selected ? "secondary" : "ghost"}
-                      className="h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
+                      variant="ghost"
+                      className="runtime-model-option h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
                       aria-pressed={selected}
                       aria-label={`${providerDisplayName(recent.provider)} · ${label}`}
                       data-runtime-navigable
+                      data-runtime-column="models"
                       onClick={() => chooseRecent(recent)}
                     >
                       <ProviderIcon provider={recent.provider} size={15} />
@@ -786,10 +914,11 @@ export function RuntimePicker({
                     <Button
                       type="button"
                       key={option.model}
-                      variant={selected ? "secondary" : "ghost"}
-                      className="h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
+                      variant="ghost"
+                      className="runtime-model-option h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
                       aria-pressed={selected}
                       data-runtime-navigable
+                      data-runtime-column="models"
                       title={option.description}
                       onClick={() => chooseModel(draft.provider, option.model)}
                     >
@@ -820,6 +949,7 @@ export function RuntimePicker({
                     variant={retryVariant}
                     size="sm"
                     data-runtime-navigable
+                    data-runtime-column="models"
                     onClick={() => void ensureModels(draft.provider, true)}
                   >
                     Retry
@@ -853,6 +983,7 @@ export function RuntimePicker({
                       aria-pressed={!draft.effort}
                       title={`Use the provider's default ${effortLabel.toLowerCase()}`}
                       data-runtime-navigable
+                      data-runtime-column="effort"
                       onClick={() => setEffort(null)}
                     >
                       Default
@@ -866,6 +997,7 @@ export function RuntimePicker({
                         className="min-w-0 flex-1 px-1.5"
                         aria-pressed={draft.effort === level}
                         data-runtime-navigable
+                        data-runtime-column="effort"
                         onClick={() => setEffort(level)}
                       >
                         {formatEffortLabel(level)}

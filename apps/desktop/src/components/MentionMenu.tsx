@@ -136,7 +136,7 @@ function OpenMentionMenu({ menu }: { menu: MentionMenuState }) {
               value={agent.id}
               data-mention-index={index}
               role="option"
-              className="min-h-8 cursor-pointer gap-2 rounded-lg px-2 py-1 text-sm hover:bg-muted hover:text-foreground"
+              className="min-h-8 cursor-default gap-2 rounded-lg px-2 py-1 text-sm hover:bg-muted hover:text-foreground"
               onMouseDown={(event) => {
                 // Keep focus in the textarea while completing.
                 event.preventDefault();

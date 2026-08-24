@@ -72,6 +72,7 @@ export function AgentsView() {
   const [selectedID, setSelectedID] = useState<string | null>(null);
   const [draft, setDraft] = useState<AgentDefinition | null>(null);
   const [isNew, setIsNew] = useState(false);
+  const [runtimePickerOpen, setRuntimePickerOpen] = useState(false);
 
   // Threads each agent has participated in (as current or past responder).
   const threadCounts = useMemo(() => {
@@ -142,6 +143,7 @@ export function AgentsView() {
   }, [saveAgents]);
 
   const backToGrid = () => {
+    setRuntimePickerOpen(false);
     setIsNew(false);
     setSelectedID(null);
     setDraft(null);
@@ -345,6 +347,7 @@ export function AgentsView() {
 
       <Dialog
         open={inDetail}
+        disablePointerDismissal={runtimePickerOpen}
         onOpenChange={(open) => {
           if (!open) backToGrid();
         }}
@@ -363,6 +366,7 @@ export function AgentsView() {
               onRemove={() => void remove()}
               onPickImage={() => void pickImage()}
               onClearImage={clearImage}
+              onRuntimePickerOpenChange={setRuntimePickerOpen}
             />
           )}
         </DialogContent>
@@ -380,6 +384,7 @@ function AgentEditor({
   onRemove,
   onPickImage,
   onClearImage,
+  onRuntimePickerOpenChange,
 }: {
   draft: AgentDefinition;
   setDraft: Dispatch<SetStateAction<AgentDefinition | null>>;
@@ -389,6 +394,7 @@ function AgentEditor({
   onRemove: () => void;
   onPickImage: () => void;
   onClearImage: () => void;
+  onRuntimePickerOpenChange: (open: boolean) => void;
 }) {
   const workspace = useAppStore((state) => state.workspace);
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false);
@@ -541,6 +547,8 @@ function AgentEditor({
               profiles={workspace?.providerProfiles ?? []}
               placement="top"
               triggerShowsProvider
+              guardParentDialogDismissal
+              onOpenChange={onRuntimePickerOpenChange}
               onChange={(next) =>
                 setDraft((current) => current
                   ? {

@@ -1,6 +1,7 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { countSubagents } from "../contract/agentActivity";
 import { ChatProject, ChatThread, EventKind, isChatsProject, projectName, providerDisplayName } from "../contract/types";
+import { ipc } from "../ipc";
 import { useAppStore } from "../store/appStore";
 import { summaryToggleAction, summaryToggleActive } from "../summary";
 import { beginWindowDrag } from "../windowDrag";
@@ -9,11 +10,18 @@ import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { IconButton } from "./ui/icon-button";
 import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "./ui/popover";
 import { Separator } from "./ui/separator";
 import { cn } from "../lib/utils";
 
 function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread: ChatThread; hostID?: string | null }) {
+  const [sessionIDCopied, setSessionIDCopied] = useState(false);
+  useEffect(() => {
+    if (!sessionIDCopied) return;
+    const timeout = window.setTimeout(() => setSessionIDCopied(false), 1400);
+    return () => window.clearTimeout(timeout);
+  }, [sessionIDCopied]);
   const commands = thread.runtimeEvents.filter((event) => event.kind === EventKind.command).length;
   const fileEvents = thread.runtimeEvents.filter((event) => event.kind === EventKind.fileChange);
   const changedFiles = new Set(fileEvents.flatMap((event) => event.payload.files?.map((file) => file.path) ?? [])).size;
@@ -28,6 +36,15 @@ function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread
   const rowClass = "grid min-h-7 min-w-0 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-2 text-xs";
   const valueClass = "max-w-24 truncate text-[0.65625rem] tabular-nums text-muted-foreground";
   const headingClass = "mb-1.5 text-[0.6875rem] font-medium text-muted-foreground";
+  const copySessionID = async () => {
+    if (!thread.providerSessionID) return;
+    try {
+      await ipc.writeClipboardText(thread.providerSessionID);
+      setSessionIDCopied(true);
+    } catch {
+      // Clipboard access may be denied; keep the session ID visible.
+    }
+  };
 
   return (
     <div>
@@ -81,7 +98,23 @@ function SummaryBody({ project, thread, hostID }: { project: ChatProject; thread
       )}
       <section className="py-2.5">
         <h3 className={headingClass}>Session</h3>
-        <p className="text-xs leading-snug text-muted-foreground">{thread.providerSessionID ? `Session ${thread.providerSessionID.slice(0, 18)}` : "A provider session starts with the first prompt."}</p>
+        {thread.providerSessionID ? (
+          <div className="flex min-w-0 items-center gap-1">
+            <p className="min-w-0 flex-1 truncate text-xs leading-snug text-muted-foreground" title={thread.providerSessionID}>
+              ID: {thread.providerSessionID}
+            </p>
+            <IconButton
+              label={`${sessionIDCopied ? "Copied" : "Copy"} session ID`}
+              tooltip={sessionIDCopied ? "Copied" : "Copy session ID"}
+              size="icon-xs"
+              onClick={() => void copySessionID()}
+            >
+              {sessionIDCopied ? <Icons.check /> : <Icons.copy />}
+            </IconButton>
+          </div>
+        ) : (
+          <p className="text-xs leading-snug text-muted-foreground">A provider session starts with the first prompt.</p>
+        )}
       </section>
     </div>
   );

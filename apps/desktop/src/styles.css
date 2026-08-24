@@ -291,7 +291,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   width: 100%; height: 30px; padding: 0 9px 0 6px;
   display: flex; align-items: center; gap: 9px;
   border: 0; border-radius: 6px; background: transparent;
-  color: var(--sidebar-text); text-align: left; cursor: pointer;
+  color: var(--sidebar-text); text-align: left; cursor: default;
   line-height: 1;
 }
 .nav-row svg { flex: 0 0 auto; display: block; }
@@ -315,7 +315,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .repositories-disclosure {
   min-width: 0; height: 26px; flex: 1; padding: 0;
   display: flex; align-items: center; gap: 6px;
-  border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer;
+  border: 0; background: transparent; color: inherit; text-align: left; cursor: default;
 }
 .repositories-disclosure:disabled,
 .project-disclosure:disabled { opacity: 1; color: inherit; cursor: default; }
@@ -428,11 +428,6 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .projects-list,
 .thread-list.chats-thread-list { padding-right: 7px; padding-left: 7px; min-width: 0; }
 .chats-header { margin-top: 7px; }
-.empty-project-cta {
-  width: 100%; border: 0; background: transparent; color: var(--text-faint);
-  display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 6px; cursor: pointer;
-}
-.empty-project-cta:hover { background: var(--bg-hover); color: var(--text-dim); }
 .project { margin-bottom: 1px; }
 .project-header {
   height: var(--sidebar-row-height); padding: 0 3px 0 0;
@@ -443,7 +438,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .project-disclosure {
   min-width: 0; height: 100%; flex: 1; padding: 0 2px 0 7px;
   display: flex; align-items: center; gap: 6px;
-  border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer;
+  border: 0; background: transparent; color: inherit; text-align: left; cursor: default;
 }
 .project-folder-icon {
   --project-folder-badge-background: var(--bg-sidebar);
@@ -507,7 +502,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .thread-row-select {
   min-width: 0; height: 100%; flex: 1; padding: 0 0 0 11px;
   display: flex; align-items: center; gap: 7px;
-  border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer;
+  border: 0; background: transparent; color: inherit; text-align: left; cursor: default;
 }
 .thread-state {
   font-size: 7px; width: 12px; height: 12px; flex: 0 0 12px;
@@ -772,7 +767,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   background: transparent;
   box-shadow: none;
   color: var(--text-faint);
-  cursor: pointer;
+  cursor: default;
   transition: color 0.12s ease, background 0.12s ease;
 }
 .markdown-body [data-streamdown="code-block-copy-button"]:hover,
@@ -805,7 +800,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   background: transparent;
   box-shadow: none;
   color: var(--text-dim);
-  cursor: pointer;
+  cursor: default;
   transition: color 0.12s ease, background 0.12s ease;
 }
 .markdown-body [data-streamdown="table-wrapper"] button.w-full:hover,
@@ -821,6 +816,12 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   padding: 7px; border: 1px solid var(--border); border-radius: 9px;
   display: flex; flex-direction: column;
   background: #232323; box-shadow: 0 14px 35px rgba(0,0,0,.42);
+}
+.runtime-model-option[aria-pressed="true"],
+.runtime-model-option:hover,
+.runtime-popover [data-runtime-navigable]:focus {
+  background: var(--secondary);
+  color: var(--secondary-foreground);
 }
 .runtime-inherit-option { flex: 0 0 45px; padding: 2px 0 5px; }
 .runtime-section-label { padding: 6px 7px 4px; color: #a3a3a3; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
@@ -998,7 +999,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .browser-tab-close {
   display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
   width: 24px; height: 24px; margin-right: -2px; padding: 0; border: 0; border-radius: 6px;
-  background: transparent; color: var(--text-faint); cursor: pointer;
+  background: transparent; color: var(--text-faint); cursor: default;
 }
 .browser-tab-close:hover { background: var(--bg-hover); color: var(--text); }
 .browser-agent-control {
@@ -1142,8 +1143,8 @@ body.is-resizing-sidebar .browser-resizer { transition: none; }
   body {
     @apply bg-background text-foreground;
   }
-  button:not(:disabled), [role="button"]:not(:disabled) {
-    cursor: pointer;
+  button:not(:disabled), select:not(:disabled), [role="button"]:not(:disabled) {
+    cursor: default;
   }
   html {
     @apply font-sans;
