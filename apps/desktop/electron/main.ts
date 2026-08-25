@@ -24,6 +24,7 @@ import { buildInstanceSettings } from "./build-instance.js";
 import { runChatRegressionSmoke } from "./chat-regression-smoke.js";
 import { ChromeImporter } from "./chrome-importer.js";
 import { ComputerUseHost, computerUseBinaryPath } from "./computer-use-host.js";
+import { createDiagnosticOutput } from "./diagnostic-output.js";
 import type {
   BrowserAnnotationSelection,
   BrowserEngineContext,
@@ -38,6 +39,9 @@ import { RendererRecoveryMonitor } from "./renderer-health.js";
 import { SidecarClient } from "./sidecar-client.js";
 import { MaxxUpdater } from "./updater.js";
 import { OpenProjectFolderQueue } from "./open-project-folders.js";
+
+const diagnosticStdout = createDiagnosticOutput(process.stdout);
+const diagnosticStderr = createDiagnosticOutput(process.stderr);
 
 const sourceDirectory = path.dirname(fileURLToPath(import.meta.url));
 const desktopDirectory = path.resolve(sourceDirectory, "..");
@@ -274,7 +278,7 @@ function recordRendererPerformance(rawEntries: unknown): void {
   });
   if (entries.length === 0) return;
   rendererPerformanceEntries += entries.length;
-  process.stderr.write(`MAXX_RENDERER_PERFORMANCE ${JSON.stringify({ entries })}\n`);
+  diagnosticStderr.write(`MAXX_RENDERER_PERFORMANCE ${JSON.stringify({ entries })}\n`);
 }
 
 async function loadApplicationRenderer(safeMode: boolean): Promise<void> {
@@ -462,7 +466,7 @@ async function createWindow(): Promise<void> {
   });
   mainWindow.webContents.on("did-finish-load", () => {
     const contextKey = rendererContextKey();
-    process.stderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
+    diagnosticStderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
       event: "loaded",
       safeMode: rendererSafeMode,
       loadMs: rendererLoadStartedAt > 0 ? Date.now() - rendererLoadStartedAt : undefined,
@@ -479,14 +483,14 @@ async function createWindow(): Promise<void> {
   mainWindow.on("unresponsive", () => {
     rendererUnresponsiveEvents += 1;
     rendererUnresponsiveAt = Date.now();
-    process.stderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
+    diagnosticStderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
       event: "unresponsive",
       safeMode: rendererSafeMode,
       ...rendererContext,
     })}\n`);
   });
   mainWindow.on("responsive", () => {
-    process.stderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
+    diagnosticStderr.write(`MAXX_RENDERER_HEALTH ${JSON.stringify({
       event: "responsive",
       unresponsiveMs: rendererUnresponsiveAt === null ? undefined : Date.now() - rendererUnresponsiveAt,
       safeMode: rendererSafeMode,
@@ -504,7 +508,7 @@ async function createWindow(): Promise<void> {
             : details.message;
         if (chatRegressionSmoke && reportedChatRegressionWarnings.has(message)) return;
         if (chatRegressionSmoke) reportedChatRegressionWarnings.add(message);
-        process.stderr.write(`${chatRegressionSmoke ? "MAXX_CHAT_REGRESSION_RENDERER" : "MAXX_APP_SMOKE_RENDERER"} ${message}\n`);
+        diagnosticStderr.write(`${chatRegressionSmoke ? "MAXX_CHAT_REGRESSION_RENDERER" : "MAXX_APP_SMOKE_RENDERER"} ${message}\n`);
       }
     });
   }
@@ -520,7 +524,7 @@ async function createWindow(): Promise<void> {
         )
       ) return;
       staleDevelopmentRendererRecoveryRequested = true;
-      process.stderr.write(`MAXX_STALE_DEVELOPMENT_RENDERER ${JSON.stringify({ message: details.message })}\n`);
+      diagnosticStderr.write(`MAXX_STALE_DEVELOPMENT_RENDERER ${JSON.stringify({ message: details.message })}\n`);
       quitting = true;
       browser?.shutdown();
       runtime?.shutdown();
@@ -548,7 +552,7 @@ async function createWindow(): Promise<void> {
       rendererStableTimer = null;
     }
     const decision = rendererRecovery.recordFailure(rendererContextKey());
-    process.stderr.write(`MAXX_RENDERER_FAILURE ${JSON.stringify({
+    diagnosticStderr.write(`MAXX_RENDERER_FAILURE ${JSON.stringify({
       reason: details.reason,
       exitCode: details.exitCode,
       safeMode: rendererSafeMode,
@@ -660,7 +664,7 @@ async function createWindow(): Promise<void> {
       }
       throw Object.assign(new Error(`Unknown host method ${method}`), { code: "host.unknown-method" });
     },
-    onLog: (line) => console.error(`[maxx-runtime] ${line}`),
+    onLog: (line) => diagnosticStderr.write(`[maxx-runtime] ${line}\n`),
   });
   await loadApplicationRenderer(false);
 }
@@ -711,7 +715,7 @@ async function runRendererRecoverySmoke(): Promise<void> {
   }
   if (!safeModeBanner) throw new Error("safe-mode renderer did not expose its recoverable transcript banner");
   if (unexpectedReload) throw new Error("safe-mode renderer failure restarted an automatic reload loop");
-  process.stdout.write(`MAXX_RENDERER_RECOVERY_SMOKE ${JSON.stringify({
+  diagnosticStdout.write(`MAXX_RENDERER_RECOVERY_SMOKE ${JSON.stringify({
     ok: true,
     observedSafeModes,
     safeModeBanner,
@@ -722,7 +726,7 @@ async function runRendererRecoverySmoke(): Promise<void> {
 
 async function runAppSmoke(): Promise<void> {
   const smokeStage = (stage: string): void => {
-    process.stderr.write(`MAXX_APP_SMOKE_STAGE ${stage}\n`);
+    diagnosticStderr.write(`MAXX_APP_SMOKE_STAGE ${stage}\n`);
   };
   smokeStage("start");
   registerMediaProtocol();
@@ -1113,14 +1117,14 @@ async function runAppSmoke(): Promise<void> {
     throw new Error(`projectless chat behaviors failed: ${JSON.stringify(projectlessUI)}`);
   }
   smokeStage("complete");
-  process.stdout.write(`MAXX_APP_SMOKE ${JSON.stringify({ ok: true, ...state, voicePlayback, voiceSettingsUI, computerUseSettingsUI: true, computerUseRuntime: true, runtimeAck: true, runtimeProvider: "hermes", runtimeModel: HERMES_SMOKE_MODEL, annotationPersisted, isolatedWorkspace: true, automation: true, emptyChatUI, gitUI, projectlessUI })}\n`);
+  diagnosticStdout.write(`MAXX_APP_SMOKE ${JSON.stringify({ ok: true, ...state, voicePlayback, voiceSettingsUI, computerUseSettingsUI: true, computerUseRuntime: true, runtimeAck: true, runtimeProvider: "hermes", runtimeModel: HERMES_SMOKE_MODEL, annotationPersisted, isolatedWorkspace: true, automation: true, emptyChatUI, gitUI, projectlessUI })}\n`);
 }
 
 async function runBrowserSmoke(): Promise<void> {
   let stage = "fixture server";
   const markStage = (next: string): void => {
     stage = next;
-    process.stderr.write(`MAXX_BROWSER_SMOKE_STAGE ${stage}\n`);
+    diagnosticStderr.write(`MAXX_BROWSER_SMOKE_STAGE ${stage}\n`);
   };
   const fixture = createServer((_request, response) => {
     response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -1382,7 +1386,7 @@ async function runBrowserSmoke(): Promise<void> {
     );
     const tabLifecycleRecovered = replacement.tabId === replacementTabId;
     if (!tabLifecycleRecovered) throw new Error("browser did not recover after the final tab closed during annotation cleanup");
-    process.stdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, parallelHiddenTabs, hiddenBrowserSurface, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
+    diagnosticStdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, parallelHiddenTabs, hiddenBrowserSurface, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
   } catch (error) {
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
     throw new Error(`${stage}: ${detail}`);
@@ -1455,7 +1459,7 @@ async function runHermesBrowserSmoke(): Promise<void> {
       }
       throw Object.assign(new Error(`Unknown host method ${method}`), { code: "host.unknown-method" });
     },
-    onLog: (line) => process.stderr.write(`[maxx-runtime] ${line}\n`),
+    onLog: (line) => diagnosticStderr.write(`[maxx-runtime] ${line}\n`),
   });
   let projectId: string | null = null;
   let threadId: string | null = null;
@@ -1528,7 +1532,7 @@ async function runHermesBrowserSmoke(): Promise<void> {
     if (hostTabIds.size !== 1) throw new Error(`Hermes used ${hostTabIds.size} Chromium tabs instead of one same-tab flow`);
     const messages = Array.isArray(finalThread.messages) ? finalThread.messages as Array<Record<string, JsonValue>> : [];
     const finalMessage = [...messages].reverse().find((message) => message.role === "assistant");
-    process.stdout.write(`MAXX_HERMES_BROWSER_SMOKE ${JSON.stringify({ ok: true, model: HERMES_SMOKE_MODEL, toolNames, hostOperations, visitedURLs, tabCount: hostTabIds.size, artifactCount: hostArtifactCount, timelineArtifactCount, response: String(finalMessage?.content ?? "").slice(0, 1_000) })}\n`);
+    diagnosticStdout.write(`MAXX_HERMES_BROWSER_SMOKE ${JSON.stringify({ ok: true, model: HERMES_SMOKE_MODEL, toolNames, hostOperations, visitedURLs, tabCount: hostTabIds.size, artifactCount: hostArtifactCount, timelineArtifactCount, response: String(finalMessage?.content ?? "").slice(0, 1_000) })}\n`);
   } finally {
     if (turnId) await client.request("cancel_turn", { turnId }, 10_000).catch(() => null);
     if (projectId && threadId) await client.request("remove_thread", { projectId, threadId }, 10_000).catch(() => null);
@@ -1745,7 +1749,7 @@ else {
       let exitCode = 0;
       try { await runRendererRecoverySmoke(); }
       catch (error) {
-        process.stderr.write(`MAXX_RENDERER_RECOVERY_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+        diagnosticStderr.write(`MAXX_RENDERER_RECOVERY_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
         exitCode = 1;
       }
       quitting = true;
@@ -1785,9 +1789,9 @@ else {
           rendererRuntimeSnapshot,
           emitRenderer,
         });
-        process.stdout.write(`MAXX_CHAT_REGRESSION ${JSON.stringify(report)}\n`);
+        diagnosticStdout.write(`MAXX_CHAT_REGRESSION ${JSON.stringify(report)}\n`);
       } catch (error) {
-        process.stderr.write(`MAXX_CHAT_REGRESSION_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+        diagnosticStderr.write(`MAXX_CHAT_REGRESSION_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
         exitCode = 1;
       }
       quitting = true;
@@ -1802,7 +1806,7 @@ else {
       stoppingRuntime?.shutdown();
       stoppingRuntime?.terminate();
       if (stoppingRuntime && !await stoppingRuntime.waitForExit()) {
-        process.stderr.write("MAXX_CHAT_REGRESSION_FAILED runtime did not exit after verification\n");
+        diagnosticStderr.write("MAXX_CHAT_REGRESSION_FAILED runtime did not exit after verification\n");
         exitCode = 1;
       }
       runtime = null;
@@ -1815,7 +1819,7 @@ else {
         await initializeUpdater();
         await runAppSmoke();
       }
-      catch (error) { process.stderr.write(`MAXX_APP_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
+      catch (error) { diagnosticStderr.write(`MAXX_APP_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
       quitting = true;
       browser?.shutdown();
       browser = null;
@@ -1828,7 +1832,7 @@ else {
       stoppingRuntime?.shutdown();
       stoppingRuntime?.terminate();
       if (stoppingRuntime && !await stoppingRuntime.waitForExit()) {
-        process.stderr.write("MAXX_APP_SMOKE_FAILED runtime did not exit after verification\n");
+        diagnosticStderr.write("MAXX_APP_SMOKE_FAILED runtime did not exit after verification\n");
         exitCode = 1;
       }
       runtime = null;
@@ -1838,14 +1842,14 @@ else {
     if (browserSmoke) {
       let exitCode = 0;
       try { await runBrowserSmoke(); }
-      catch (error) { process.stderr.write(`MAXX_BROWSER_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
+      catch (error) { diagnosticStderr.write(`MAXX_BROWSER_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
       app.exit(exitCode);
       return;
     }
     if (hermesBrowserSmoke) {
       let exitCode = 0;
       try { await runHermesBrowserSmoke(); }
-      catch (error) { process.stderr.write(`MAXX_HERMES_BROWSER_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
+      catch (error) { diagnosticStderr.write(`MAXX_HERMES_BROWSER_SMOKE_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`); exitCode = 1; }
       app.exit(exitCode);
       return;
     }
@@ -1895,7 +1899,7 @@ else {
     });
   }).catch((error) => {
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
-    process.stderr.write(`MAXX_STARTUP_FAILED ${detail}\n`);
+    diagnosticStderr.write(`MAXX_STARTUP_FAILED ${detail}\n`);
     if (smokeMode) {
       app.exit(1);
       return;

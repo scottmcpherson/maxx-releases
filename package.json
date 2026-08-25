@@ -6,6 +6,7 @@
     "dev:label": "node script/dev_label.mjs",
     "dev:list": "node script/dev_list.mjs",
     "dev:status": "node script/dev_status.mjs",
+    "dev:stop": "node script/dev_stop.mjs",
     "dev:renderer": "pnpm --dir apps/desktop dev:renderer",
     "dev:desktop": "pnpm --dir apps/desktop dev:desktop",
     "build": "pnpm --dir apps/desktop build",

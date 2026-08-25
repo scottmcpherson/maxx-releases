@@ -6,7 +6,7 @@ import { code } from "@streamdown/code";
 import { delegationAgentStatus } from "../contract/agentActivity";
 import { bylineAnchors, buildRows, rendersRow, TimelineRow } from "../contract/timelineRows";
 import type { BrowserAnnotation } from "../browser";
-import { sentMessageSpacerHeight } from "../chatScroll";
+import { pinnedScrollFloorCompensation, sentMessageSpacerHeight } from "../chatScroll";
 import {
   boundedTimelineRange,
   estimateTimelineRowHeight,
@@ -1290,9 +1290,23 @@ export function ThreadTimeline({
       // Capture the pinned intent when ResizeObserver fires. A content-size
       // change can dispatch a scroll event before this frame and make the
       // newly positive bottom distance look like a user scroll.
+      const previousScrollTop = viewport.scrollTop;
       const anchorTop = updateSentMessageSpacer();
-      const spacerHeight = sendSpacerRef.current?.getBoundingClientRect().height ?? 0;
-      viewport.scrollTop = anchorTop !== null && spacerHeight > 0
+      const spacer = sendSpacerRef.current;
+      let spacerHeight = spacer?.getBoundingClientRect().height ?? 0;
+      const anchoringSentMessage = anchorTop !== null && spacerHeight > 0;
+      if (sentMessageAnchorActiveRef.current && !anchoringSentMessage && spacer) {
+        const compensation = pinnedScrollFloorCompensation(
+          viewport.clientHeight,
+          viewport.scrollHeight,
+          previousScrollTop,
+        );
+        if (compensation > 0) {
+          spacerHeight += compensation;
+          spacer.style.height = `${spacerHeight}px`;
+        }
+      }
+      viewport.scrollTop = anchoringSentMessage
         ? anchorTop
         : viewport.scrollHeight;
       updateAtBottom(true);

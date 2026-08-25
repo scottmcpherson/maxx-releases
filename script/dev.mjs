@@ -2,8 +2,10 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { devInstanceEnvironment, loadDevInstance } from "./dev_instance.mjs";
 import { stageDevelopmentElectronApp } from "./dev_app.mjs";
+import { devInstanceEnvironment, loadDevInstance } from "./dev_instance.mjs";
+import { processAlive, reclaimStaleServices } from "./dev_process.mjs";
+import { createSafeOutput } from "./safe_output.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const desktopRoot = path.join(root, "apps", "desktop");
@@ -12,8 +14,11 @@ const statePath = path.join(stateDirectory, "state.json");
 const electronBinary = path.join(desktopRoot, "node_modules", ".bin", "electron");
 const tscBinary = path.join(desktopRoot, "node_modules", ".bin", "tsc");
 const viteBinary = path.join(desktopRoot, "node_modules", ".bin", "vite");
+const serviceWrapper = path.join(root, "script", "dev_service.mjs");
 const instance = loadDevInstance(root);
 const developmentEnvironment = devInstanceEnvironment(instance);
+const stdout = createSafeOutput(process.stdout);
+const stderr = createSafeOutput(process.stderr);
 const mobileEnabled = !process.argv.includes("--no-mobile");
 const services = new Map();
 const expectedExits = new WeakSet();
@@ -30,16 +35,6 @@ let recoveringStaleRenderer = false;
 let developmentElectronBinary = electronBinary;
 
 mkdirSync(stateDirectory, { recursive: true });
-
-function processAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === "EPERM";
-  }
-}
 
 function writeState() {
   const state = {
@@ -62,7 +57,7 @@ function writeState() {
 
 function run(command, args, label, cwd = root) {
   return new Promise((resolve, reject) => {
-    process.stdout.write(`[dev] ${label}\n`);
+    stdout.write(`[dev] ${label}\n`);
     const child = spawn(command, args, { cwd, stdio: "inherit", env: developmentEnvironment });
     child.once("error", reject);
     child.once("close", (code, signal) => {
@@ -72,14 +67,19 @@ function run(command, args, label, cwd = root) {
   });
 }
 
-function signalProcessGroup(child, signal) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+function signalProcessGroupID(pid, signal) {
+  if (!pid) return;
   try {
-    if (process.platform === "win32") child.kill(signal);
-    else process.kill(-child.pid, signal);
+    if (process.platform === "win32") process.kill(pid, signal);
+    else process.kill(-pid, signal);
   } catch (error) {
     if (error?.code !== "ESRCH") throw error;
   }
+}
+
+function signalProcessGroup(child, signal) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  signalProcessGroupID(child.pid, signal);
 }
 
 function stopService(name) {
@@ -102,7 +102,7 @@ function stopService(name) {
 
 function scheduleServiceRestart(name, start, delay = 1_000) {
   if (shuttingDown || restartTimers.has(name)) return;
-  process.stderr.write(`[dev] ${name} stopped; restarting\n`);
+  stderr.write(`[dev] ${name} stopped; restarting\n`);
   const timer = setTimeout(() => {
     restartTimers.delete(name);
     if (!shuttingDown && !services.has(name)) start();
@@ -112,19 +112,33 @@ function scheduleServiceRestart(name, start, delay = 1_000) {
 
 function startService(name, command, args, restartDelay = 1_000, cwd = root) {
   if (shuttingDown || services.has(name)) return;
-  const child = spawn(command, args, {
-    cwd,
-    stdio: ["ignore", "inherit", "inherit"],
+  const child = spawn(process.execPath, [
+    serviceWrapper,
+    "--supervisor-pid", String(process.pid),
+    "--service", name,
+    "--root", root,
+    "--cwd", cwd,
+    "--log", path.join(stateDirectory, `${name}.log`),
+    "--",
+    command,
+    ...args,
+  ], {
+    cwd: root,
+    stdio: ["ignore", "inherit", "inherit", "pipe"],
     env: developmentEnvironment,
     detached: process.platform !== "win32",
   });
   services.set(name, child);
   writeState();
-  child.once("error", (error) => process.stderr.write(`[dev] ${name} failed to start: ${error.message}\n`));
+  child.once("error", (error) => stderr.write(`[dev] ${name} failed to start: ${error.message}\n`));
   child.once("close", (code) => {
     if (services.get(name) === child) services.delete(name);
     writeState();
     if (expectedExits.has(child)) return;
+    // The wrapper normally exits only after its complete service group has
+    // stopped. If the wrapper itself was killed, terminate anything that still
+    // occupies its verified process group before scheduling a replacement.
+    signalProcessGroupID(child.pid, "SIGTERM");
     if (name === "electron" && code === staleDevelopmentRendererExitCode) {
       void recoverStaleRenderer();
       return;
@@ -142,14 +156,14 @@ function startRenderer(force = false) {
 async function recoverStaleRenderer() {
   if (shuttingDown || recoveringStaleRenderer) return;
   recoveringStaleRenderer = true;
-  process.stderr.write("[dev] Rebuilding the stale renderer dependency cache before restarting Electron\n");
+  stderr.write("[dev] Rebuilding the stale renderer dependency cache before restarting Electron\n");
   try {
     await stopService("renderer");
     startRenderer(true);
     await waitForHTTP(instance.rendererURL, 30_000);
     serviceStarters.electron();
   } catch (error) {
-    process.stderr.write(`[dev] Renderer recovery failed: ${error instanceof Error ? error.message : String(error)}\n`);
+    stderr.write(`[dev] Renderer recovery failed: ${error instanceof Error ? error.message : String(error)}\n`);
     scheduleServiceRestart("electron", serviceStarters.electron, 1_000);
   } finally {
     recoveringStaleRenderer = false;
@@ -197,9 +211,9 @@ async function applyPendingChange() {
     await run(tscBinary, ["-p", "electron/tsconfig.json"], "Compiling Electron main process", desktopRoot);
     await stopService("electron");
     serviceStarters.electron();
-    process.stdout.write(`[dev] ${kind === "runtime" ? "Rust sidecar" : "Electron"} changes applied\n`);
+    stdout.write(`[dev] ${kind === "runtime" ? "Rust sidecar" : "Electron"} changes applied\n`);
   } catch (error) {
-    process.stderr.write(`[dev] ${error instanceof Error ? error.message : String(error)}; keeping the last working desktop session\n`);
+    stderr.write(`[dev] ${error instanceof Error ? error.message : String(error)}; keeping the last working desktop session\n`);
   } finally {
     applyingChange = false;
     if (pendingChange) void applyPendingChange();
@@ -223,12 +237,17 @@ function shutdown(signal) {
   if (shutdownPromise) return shutdownPromise;
   shuttingDown = true;
   shutdownPromise = (async () => {
-    process.stdout.write(`[dev] Stopping after ${signal}\n`);
     if (changeTimer) clearTimeout(changeTimer);
     for (const timer of restartTimers.values()) clearTimeout(timer);
     for (const watcher of watchers) watcher.close();
-    await Promise.all([...services.keys()].map(stopService));
-    rmSync(statePath, { force: true });
+    const results = await Promise.allSettled([...services.keys()].map(stopService));
+    try {
+      rmSync(statePath, { force: true });
+    } finally {
+      stdout.write(`[dev] Stopped after ${signal}\n`);
+    }
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
   })();
   return shutdownPromise;
 }
@@ -238,8 +257,10 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 }
 
 process.on("uncaughtException", (error) => {
-  process.stderr.write(`[dev] Supervisor failed: ${error.stack || error.message}\n`);
-  void shutdown("uncaughtException").finally(() => process.exit(1));
+  void shutdown("uncaughtException").finally(() => {
+    stderr.write(`[dev] Supervisor failed: ${error.stack || error.message}\n`);
+    process.exit(1);
+  });
 });
 
 async function main() {
@@ -253,6 +274,14 @@ async function main() {
     if (existing && processAlive(existing.supervisorPid)) {
       throw new Error(`${instance.label} is already running (PID ${existing.supervisorPid}); use pnpm dev:status`);
     }
+    if (existing) {
+      await reclaimStaleServices({
+        root,
+        state: existing,
+        onStatus: (message) => stdout.write(`[dev] ${message}\n`),
+      });
+    }
+    rmSync(statePath, { force: true });
   }
   writeState();
   await run("node", ["script/stage_cua_driver.mjs"], "Staging computer-use driver", desktopRoot);
@@ -284,12 +313,15 @@ async function main() {
   watchFile(path.join(desktopRoot, "src-tauri", "Cargo.toml"), "runtime");
 
   const mobileSummary = mobileEnabled ? `Metro ${instance.metroPort}` : "mobile disabled";
-  process.stdout.write(`[dev] Ready: ${instance.label} (${instance.id}), Vite ${instance.rendererPort}, ${mobileSummary}, Maxx ${instance.listenPort}.\n`);
-  process.stdout.write(`[dev] ${mobileEnabled ? "Desktop and mobile use" : "Desktop uses"} Fast Refresh; native-process changes restart automatically.\n`);
-  process.stdout.write(`[dev] Run \`pnpm dev:status\` from another terminal for a health snapshot.\n`);
+  stdout.write(`[dev] Ready: ${instance.label} (${instance.id}), Vite ${instance.rendererPort}, ${mobileSummary}, Maxx ${instance.listenPort}.\n`);
+  stdout.write(`[dev] ${mobileEnabled ? "Desktop and mobile use" : "Desktop uses"} Fast Refresh; native-process changes restart automatically.\n`);
+  stdout.write(`[dev] Service logs are stored in ${stateDirectory}.\n`);
+  stdout.write(`[dev] Run \`pnpm dev:status\` from another terminal for a health snapshot.\n`);
 }
 
 main().catch((error) => {
-  process.stderr.write(`[dev] ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
-  void shutdown("startup failure").finally(() => process.exit(1));
+  void shutdown("startup failure").finally(() => {
+    stderr.write(`[dev] ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
+    process.exit(1);
+  });
 });

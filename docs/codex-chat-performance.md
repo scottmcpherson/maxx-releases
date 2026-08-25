@@ -1261,3 +1261,32 @@ smallest architectural surface:
 Once this slice works under the target event burst, add bounded image loading
 and virtualized or sliding-window history paging, then remove the monolithic
 workspace persistence boundary.
+
+## Development lifecycle reliability follow-up (2026-08-25)
+
+The performance telemetry added in Phase 4 exposed a separate development-only
+crash path. If the terminal or PTY that launched `pnpm dev` disappeared, the
+detached Vite and Electron services could outlive their supervisor while still
+holding the dead terminal as stdout and stderr. A later telemetry write from
+the Electron main process then failed with `EIO`; because that diagnostic write
+was unguarded, Electron treated it as an uncaught main-process exception.
+
+The development lifecycle now has two independent protections:
+
+- Main-process diagnostics use failure-tolerant writers. A synchronous `EIO`,
+  an asynchronous write error, or a stream error disables only the affected
+  diagnostic sink; it cannot crash the application.
+- Each long-lived development service runs beneath a checkout-specific wrapper.
+  The wrapper owns a parent-control pipe, captures stable service logs under
+  `.maxx-dev`, and terminates its complete process group when the supervisor
+  closes the pipe, exits, or is killed. Startup and `pnpm dev:stop` can reclaim
+  a stale group only after verifying the recorded checkout path, wrapper path,
+  service name, supervisor PID, and process-group identity.
+
+Lifecycle tests cover disconnected terminal output, strict stale-process
+identity checks, forced supervisor death, and control-pipe cleanup. Live
+verification also covered graceful `SIGHUP`, `SIGKILL` of the supervisor,
+automatic stale-state recovery, and explicit `pnpm dev:stop`; in every case the
+Vite, Electron, and sidecar descendants exited and their ports closed. This
+cleanup removes only development process state and never transcript or chat
+data.
