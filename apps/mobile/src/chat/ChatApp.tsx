@@ -582,6 +582,8 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
   const [optimisticMessage, setOptimisticMessage] = useState<OptimisticMessage | null>(null);
   const [uploading, setUploading] = useState(false);
   const [runtimeUpdating, setRuntimeUpdating] = useState(false);
+  const runtimeUpdateQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const runtimeUpdateCountRef = useRef(0);
   const [composerHeight, setComposerHeight] = useState(insets.bottom + 66);
   const [keyboardOffset, setKeyboardOffset] = useState(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
@@ -1098,26 +1100,31 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
     }
   };
 
-  const updateRuntime = async (next: MobileRuntimeSelection) => {
-    if (!client || runtimeUpdating) return;
+  const updateRuntime = (next: MobileRuntimeSelection) => {
+    if (!client) return;
+    runtimeUpdateCountRef.current += 1;
     setRuntimeUpdating(true);
-    try {
-      await client.request("update_thread", {
-        projectId: project.id,
-        threadId: thread.id,
-        provider: next.provider,
-        model: next.model,
-        effort: next.effort || "",
-        speed: next.speed || "",
-        updateRuntimeKnobs: true,
-      });
-      await refreshWorkspace();
-      void Haptics.selectionAsync();
-    } catch (cause) {
-      Alert.alert("Couldn’t change harness or model", message(cause));
-    } finally {
-      setRuntimeUpdating(false);
-    }
+    const apply = async () => {
+      try {
+        await client.request("update_thread", {
+          projectId: project.id,
+          threadId: thread.id,
+          provider: next.provider,
+          model: next.model,
+          effort: next.effort || "",
+          speed: next.speed || "",
+          updateRuntimeKnobs: true,
+        });
+        await refreshWorkspace();
+        void Haptics.selectionAsync();
+      } catch (cause) {
+        Alert.alert("Couldn’t change harness, model, or effort", message(cause));
+      } finally {
+        runtimeUpdateCountRef.current -= 1;
+        if (runtimeUpdateCountRef.current === 0) setRuntimeUpdating(false);
+      }
+    };
+    runtimeUpdateQueueRef.current = runtimeUpdateQueueRef.current.then(apply, apply);
   };
 
   return (

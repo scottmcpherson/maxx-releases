@@ -23,14 +23,15 @@ import type {
   ProviderProfile,
 } from "../types";
 import { horizontalOverflow, type HorizontalOverflow } from "./horizontalOverflow";
+import {
+  mobileEffortLabel,
+  selectMobileEffort,
+  selectMobileModel,
+  type MobileRuntimeSelection,
+} from "./mobileRuntimeSelection";
 import { MobileProviderIcon } from "./MobileProviderIcon";
 
-export type MobileRuntimeSelection = {
-  provider: ChatProvider;
-  model: string;
-  effort: string | null;
-  speed: string | null;
-};
+export type { MobileRuntimeSelection } from "./mobileRuntimeSelection";
 
 type Props = MobileRuntimeSelection & {
   client: MaxxHostClient;
@@ -57,7 +58,7 @@ export function MobileRuntimePicker({
     () => profiles.filter((profile) => profile.isEnabled || profile.provider === provider),
     [profiles, provider],
   );
-  const [draftProvider, setDraftProvider] = useState(provider);
+  const [draft, setDraft] = useState<MobileRuntimeSelection>({ provider, model, effort, speed });
   const [catalogs, setCatalogs] = useState<Partial<Record<ChatProvider, ProviderModelCatalog["models"]>>>({});
   const [loadingProvider, setLoadingProvider] = useState<ChatProvider | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -71,8 +72,6 @@ export function MobileRuntimePicker({
       current.left === next.left && current.right === next.right ? current : next
     ));
   }, []);
-
-  const dismissSheet = useCallback(() => sheetRef.current?.dismiss(), []);
 
   const profileFor = useCallback(
     (candidate: ChatProvider) => profiles.find((profile) => profile.provider === candidate),
@@ -99,35 +98,45 @@ export function MobileRuntimePicker({
   }, [catalogs, client, profileFor, workingDirectory]);
 
   const presentSheet = () => {
-    setDraftProvider(provider);
+    setDraft({ provider, model, effort, speed });
     setCatalogError(null);
     void loadModels(provider);
     sheetRef.current?.present();
   };
 
   const currentProfile = profileFor(provider);
-  const draftModels = catalogs[draftProvider] || [];
-  const modelOptions = draftProvider === provider && !draftModels.some((option) => option.model === model)
+  const draftModels = catalogs[draft.provider] || [];
+  const modelOptions = draft.provider === provider && !draftModels.some((option) => option.model === model)
     ? [{ model, displayName: model }, ...draftModels]
     : draftModels;
-  const triggerLabel = [currentProfile?.displayName || provider, model, effort].filter(Boolean).join(" · ");
+  const selectedDraftModel = modelOptions.find((option) => option.model === draft.model);
+  const effortLevels = Array.from(new Set([
+    ...(selectedDraftModel?.effortLevels ?? []),
+    ...(draft.effort ? [draft.effort] : []),
+  ]));
+  const triggerLabel = [
+    currentProfile?.displayName || provider,
+    model,
+    effort ? mobileEffortLabel(effort) : null,
+  ].filter(Boolean).join(" · ");
 
   const chooseProvider = (nextProvider: ChatProvider) => {
-    setDraftProvider(nextProvider);
+    setDraft({ provider: nextProvider, model: "", effort: null, speed: null });
     setCatalogError(null);
     void loadModels(nextProvider);
   };
 
   const chooseModel = (option: ProviderModelCatalog["models"][number]) => {
-    const sameRuntime = draftProvider === provider && option.model === model;
-    const nextEffort = sameRuntime || (!!effort && option.effortLevels?.includes(effort)) ? effort : null;
-    onChange({
-      provider: draftProvider,
-      model: option.model,
-      effort: nextEffort,
-      speed: sameRuntime ? speed : null,
-    });
-    dismissSheet();
+    const next = selectMobileModel(draft, draft.provider, option);
+    setDraft(next);
+    onChange(next);
+  };
+
+  const chooseEffort = (nextEffort: string | null) => {
+    if (!draft.model) return;
+    const next = selectMobileEffort(draft, nextEffort);
+    setDraft(next);
+    onChange(next);
   };
 
   return (
@@ -193,7 +202,7 @@ export function MobileRuntimePicker({
               contentContainerStyle={styles.providerRail}
             >
               {enabledProfiles.map((profile) => {
-                const selected = profile.provider === draftProvider;
+                const selected = profile.provider === draft.provider;
                 return (
                   <Pressable
                     key={profile.id}
@@ -212,13 +221,13 @@ export function MobileRuntimePicker({
 
           <Text style={styles.sectionLabel}>MODEL</Text>
           <BottomSheetScrollView style={styles.modelList} contentContainerStyle={styles.modelListContent}>
-            {loadingProvider === draftProvider ? (
+            {loadingProvider === draft.provider ? (
               <View style={styles.loadingRow}><ActivityIndicator color={colors.accent} /><Text style={styles.loadingText}>Loading models…</Text></View>
             ) : null}
-            {loadingProvider !== draftProvider && catalogError ? <Text style={styles.errorText}>{catalogError}</Text> : null}
-            {loadingProvider !== draftProvider && !catalogError && modelOptions.length === 0 ? <Text style={styles.emptyText}>No models were reported by this harness.</Text> : null}
+            {loadingProvider !== draft.provider && catalogError ? <Text style={styles.errorText}>{catalogError}</Text> : null}
+            {loadingProvider !== draft.provider && !catalogError && modelOptions.length === 0 ? <Text style={styles.emptyText}>No models were reported by this harness.</Text> : null}
             {modelOptions.map((option) => {
-              const selected = draftProvider === provider && option.model === model;
+              const selected = option.model === draft.model;
               return (
                 <Pressable
                   key={option.model}
@@ -238,6 +247,46 @@ export function MobileRuntimePicker({
               );
             })}
           </BottomSheetScrollView>
+
+          <View style={styles.effortFooter}>
+            <Text style={styles.effortLabel}>EFFORT</Text>
+            {draft.model ? (
+              <ScrollView
+                horizontal
+                alwaysBounceVertical={false}
+                directionalLockEnabled
+                showsHorizontalScrollIndicator={false}
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={styles.effortRail}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Use provider default effort"
+                  accessibilityState={{ selected: !draft.effort }}
+                  onPress={() => chooseEffort(null)}
+                  style={({ pressed }) => [styles.effortChip, !draft.effort && styles.effortChipSelected, pressed && styles.pressed]}
+                >
+                  <Text style={[styles.effortText, !draft.effort && styles.effortTextSelected]}>Default</Text>
+                </Pressable>
+                {effortLevels.map((level) => {
+                  const selected = draft.effort === level;
+                  return (
+                    <Pressable
+                      key={level}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${mobileEffortLabel(level)} effort`}
+                      accessibilityState={{ selected }}
+                      onPress={() => chooseEffort(level)}
+                      style={({ pressed }) => [styles.effortChip, selected && styles.effortChipSelected, pressed && styles.pressed]}
+                    >
+                      <Text style={[styles.effortText, selected && styles.effortTextSelected]}>{mobileEffortLabel(level)}</Text>
+                    </Pressable>
+                  );
+                })}
+                {effortLevels.length === 0 ? <Text style={styles.effortHint}>Provider controlled</Text> : null}
+              </ScrollView>
+            ) : <Text style={styles.effortHint}>Choose a model</Text>}
+          </View>
         </BottomSheetView>
       </BottomSheet>
     </>
@@ -275,4 +324,12 @@ const styles = StyleSheet.create({
   loadingText: { color: colors.secondary, fontSize: 14 },
   errorText: { color: colors.danger, fontSize: 13, lineHeight: 18, padding: 12 },
   emptyText: { color: colors.secondary, fontSize: 13, textAlign: "center", paddingVertical: 34 },
+  effortFooter: { flexShrink: 0, minHeight: 76, paddingTop: 9, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
+  effortLabel: { color: colors.tertiary, fontSize: 11, fontWeight: "800", letterSpacing: 1.1, marginBottom: 7, marginLeft: 5 },
+  effortRail: { minHeight: 38, gap: 7, paddingHorizontal: 2, paddingRight: 12, alignItems: "center" },
+  effortChip: { height: 34, minWidth: 64, borderRadius: 17, paddingHorizontal: 12, alignItems: "center", justifyContent: "center", backgroundColor: colors.elevatedSoft, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
+  effortChipSelected: { backgroundColor: "rgba(79,143,247,0.20)", borderColor: "rgba(120,169,255,0.46)" },
+  effortText: { color: colors.secondary, fontSize: 13, fontWeight: "600" },
+  effortTextSelected: { color: colors.text },
+  effortHint: { color: colors.tertiary, fontSize: 12, marginLeft: 4 },
 });
