@@ -215,7 +215,7 @@ export function NewThreadContextBar({
                     >
                       <Icons.folder data-icon="inline-start" />
                       <span className="flex min-w-0 flex-1 flex-col text-left">
-                        <b className="truncate">{projectName(item.project)}</b>
+                        <span className="truncate">{projectName(item.project)}</span>
                         {item.hostId !== "local" && <small className="truncate text-muted-foreground">{item.hostName}</small>}
                       </span>
                       {checked && <Icons.check aria-hidden="true" />}
@@ -228,12 +228,12 @@ export function NewThreadContextBar({
               {remoteHosts.map((host) => (
                 <Button type="button" variant="ghost" className={compactRichMenuItemClassName} role="menuitem" key={host.id} onClick={() => { onAddRemoteProject(host); setOpenMenu(null); }}>
                   <Icons.globe data-icon="inline-start" />
-                  <span className="flex flex-col text-left"><b>New remote project</b><small className="text-muted-foreground">{host.name}</small></span>
+                  <span className="flex flex-col text-left"><span>New remote project</span><small className="text-muted-foreground">{host.name}</small></span>
                 </Button>
               ))}
               <Button type="button" variant="ghost" size="sm" className={compactMenuItemClassName} role="menuitem" onClick={() => { onAddLocalProject(); setOpenMenu(null); }}>
                 <Icons.plus data-icon="inline-start" />
-                <span><b>New project</b></span>
+                <span>New project</span>
               </Button>
             </PopoverContent>
           </Popover>
@@ -260,7 +260,7 @@ export function NewThreadContextBar({
                   onClick={() => { onEnvironmentChange("current"); setOpenMenu(null); }}
                 >
                   {remote ? <Icons.globe data-icon="inline-start" /> : <Icons.computer data-icon="inline-start" />}
-                  <span className="flex-1 text-left"><b>{remote ? "Remote" : "Local"}</b></span>
+                  <span className="flex-1 text-left">{remote ? "Remote" : "Local"}</span>
                   {environment === "current" && <Icons.check aria-hidden="true" />}
                 </Button>
                 <Button
@@ -273,7 +273,7 @@ export function NewThreadContextBar({
                   onClick={() => { onEnvironmentChange("worktree"); setOpenMenu(null); }}
                 >
                   <Icons.environment data-icon="inline-start" />
-                  <span className="flex-1 text-left"><b>{remote ? "New remote worktree" : "New worktree"}</b></span>
+                  <span className="flex-1 text-left">{remote ? "New remote worktree" : "New worktree"}</span>
                   {environment === "worktree" && <Icons.check aria-hidden="true" />}
                 </Button>
               </div>
@@ -316,7 +316,7 @@ export function NewThreadContextBar({
                       onClick={() => void chooseBranch(branch)}
                     >
                       <Icons.branch data-icon="inline-start" />
-                      <span className="flex-1 truncate text-left"><b>{branch}</b></span>
+                      <span className="flex-1 truncate text-left">{branch}</span>
                       {branch === branches.current && <Icons.check aria-hidden="true" />}
                     </Button>
                   ))}
@@ -339,7 +339,7 @@ export function NewThreadContextBar({
                 ) : (
                   <Button type="button" variant="ghost" size="sm" className={compactMenuItemClassName} role="menuitem" onClick={() => setCreatingBranch(true)}>
                     <Icons.plus data-icon="inline-start" />
-                    <span><b>Create and checkout new branch…</b></span>
+                    <span>Create and checkout new branch…</span>
                   </Button>
                 )}
             </PopoverContent>
