@@ -94,6 +94,11 @@ import { observedUnreadRevision } from "./readReceipt";
 import { MobileRuntimePicker, type MobileRuntimeSelection } from "./MobileRuntimePicker";
 import { AssistantMarkdown, StreamingAssistantMarkdown } from "./MarkdownMessage";
 import {
+  MobileComposerSuggestions,
+  useMobileComposerSuggestions,
+} from "./MobileComposerSuggestions";
+import { parseAgentChatCommand } from "./composerSuggestions";
+import {
   buildSubagentRuns,
   isSubagentActive,
   subagentStatusText,
@@ -390,6 +395,7 @@ export function ChatApp() {
                 threadID: current.thread.id,
                 runID,
               })}
+              onOpenThread={select}
             />
           ) : (
             <EmptyChat onNew={() => void createChat()} />
@@ -524,12 +530,13 @@ function ChatHeaderActions({ project, thread, pinned, onPin, onRename, onDelete,
   );
 }
 
-function Conversation({ project, thread, headerHeight, showProviderDiagnostics, onOpenSubagent }: {
+function Conversation({ project, thread, headerHeight, showProviderDiagnostics, onOpenSubagent, onOpenThread }: {
   project: ChatProject;
   thread: ChatThread;
   headerHeight: number;
   showProviderDiagnostics: boolean;
   onOpenSubagent: (runID: string) => void;
+  onOpenThread: (projectID: string, threadID: string) => void;
 }) {
   const presentation = useThreadPresentation(project.id, thread.id);
   const hydratedThread = useMemo(() => presentation ? {
@@ -550,22 +557,25 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics, 
       headerHeight={headerHeight}
       showProviderDiagnostics={showProviderDiagnostics}
       onOpenSubagent={onOpenSubagent}
+      onOpenThread={onOpenThread}
     />
   );
 }
 
-function LoadedConversation({ project, thread, presentation, headerHeight, showProviderDiagnostics, onOpenSubagent }: {
+function LoadedConversation({ project, thread, presentation, headerHeight, showProviderDiagnostics, onOpenSubagent, onOpenThread }: {
   project: ChatProject;
   thread: ChatThread;
   presentation: MobileThreadPresentation;
   headerHeight: number;
   showProviderDiagnostics: boolean;
   onOpenSubagent: (runID: string) => void;
+  onOpenThread: (projectID: string, threadID: string) => void;
 }) {
   const { client, workspace, refreshWorkspace, applyPromptAdmission } = useConnection();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const [draft, setDraft] = useState("");
+  const [composerSelection, setComposerSelection] = useState({ start: 0, end: 0 });
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
@@ -654,8 +664,10 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
       return;
     }
     const spacer = dictatedBaseRef.current.trim() ? " " : "";
-    setDraft(`${dictatedBaseRef.current}${spacer}${text}`);
-    if (final) dictatedBaseRef.current = `${dictatedBaseRef.current}${spacer}${text}`;
+    const nextDraft = `${dictatedBaseRef.current}${spacer}${text}`;
+    setDraft(nextDraft);
+    setComposerSelection({ start: nextDraft.length, end: nextDraft.length });
+    if (final) dictatedBaseRef.current = nextDraft;
   });
 
   const setConversationPhase = useCallback((phase: "idle" | "listening" | "waiting" | "speaking") => {
@@ -732,6 +744,7 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
 
   useEffect(() => {
     setDraft("");
+    setComposerSelection({ start: 0, end: 0 });
     setAttachments([]);
     setOptimisticMessage(null);
     clearTurnAnchor();
@@ -854,7 +867,14 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
 
   const send = async () => {
     if (!client || sending || (!draft.trim() && !attachments.length)) return;
-    const prompt = draft.trim();
+    const originalDraft = draft;
+    const prompt = originalDraft.trim();
+    const agentChat = parseAgentChatCommand(originalDraft, workspace?.agents ?? []);
+    if (agentChat && agentChat.agentIDs.length === 0) {
+      Alert.alert("Choose an agent", "Use /chat @Agent followed by the message for that agent.");
+      return;
+    }
+    const displayedPrompt = agentChat?.prompt.trim() || prompt;
     const ids = attachmentsRef.current.map((item) => item.id);
     if (voice.recording) await voice.stop().catch(() => undefined);
     prepareTurnAnchor();
@@ -862,12 +882,13 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
     Keyboard.dismiss();
     dictatedBaseRef.current = "";
     setDraft("");
+    setComposerSelection({ start: 0, end: 0 });
     const optimisticID = `mobile-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     setOptimisticMessage({
       message: {
         id: optimisticID,
         role: "user",
-        content: prompt,
+        content: displayedPrompt,
         attachments: [...attachmentsRef.current],
         createdAt: Math.max(
           thread.updatedAt,
@@ -880,16 +901,30 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
     });
     setSending(true);
     try {
-      const admission = await client.request<PromptAdmission>("send_prompt", {
-        projectId: project.id,
-        threadId: thread.id,
-        prompt,
-        attachmentPaths: [],
-        attachmentIds: ids,
-        annotations: [],
-        textSelections: [],
-      });
-      applyPromptAdmission(project.id, thread.id, admission);
+      if (agentChat) {
+        const sideThread = await client.request<ChatThread>("start_side_thread", {
+          projectId: project.id,
+          parentThreadId: thread.id,
+          agentIds: agentChat.agentIDs,
+          prompt: agentChat.prompt.trim(),
+          attachmentPaths: [],
+          attachmentIds: ids,
+          annotations: [],
+        });
+        await refreshWorkspace();
+        onOpenThread(project.id, sideThread.id);
+      } else {
+        const admission = await client.request<PromptAdmission>("send_prompt", {
+          projectId: project.id,
+          threadId: thread.id,
+          prompt,
+          attachmentPaths: [],
+          attachmentIds: ids,
+          annotations: [],
+          textSelections: [],
+        });
+        applyPromptAdmission(project.id, thread.id, admission);
+      }
       attachmentsRef.current = [];
       setAttachments([]);
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -897,7 +932,8 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
       setOptimisticMessage((current) => current?.message.id === optimisticID ? null : current);
       clearTurnAnchor();
       scrollToBottom(false);
-      setDraft(prompt);
+      setDraft(originalDraft);
+      setComposerSelection({ start: originalDraft.length, end: originalDraft.length });
       Alert.alert("Message not sent", message(cause));
     } finally {
       setSending(false);
@@ -1035,6 +1071,16 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
 
   const hasComposerContent = draft.trim().length > 0 || attachments.length > 0;
   const conversationActive = conversationPhase !== "idle";
+  const composerSuggestions = useMobileComposerSuggestions({
+    client,
+    provider: thread.provider,
+    profiles: workspace?.providerProfiles ?? [],
+    workingDirectory: project.folderPath,
+    agents: workspace?.agents ?? [],
+    text: draft,
+    selection: composerSelection,
+    enabled: !conversationActive && !sending,
+  });
   const primaryAction = composerPrimaryAction({
     conversationActive,
     hasContent: hasComposerContent,
@@ -1234,6 +1280,26 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
         {conversationActive ? <Text style={styles.voiceStatus}>{conversationStatus(conversationPhase)}</Text> : null}
         {voice.error ? <Text style={styles.voiceError}>{voice.error}</Text> : null}
         <View style={styles.composerRow}>
+          {composerSuggestions.open ? (
+            <View style={styles.composerSuggestions}>
+              <MobileComposerSuggestions
+                mode={composerSuggestions.mode}
+                provider={thread.provider}
+                suggestions={composerSuggestions.suggestions}
+                loading={composerSuggestions.loading}
+                error={composerSuggestions.error}
+                maxHeight={Math.min(330, windowHeight * 0.42)}
+                onRetry={composerSuggestions.retry}
+                onChoose={(suggestion) => {
+                  const completion = composerSuggestions.complete(suggestion);
+                  if (!completion) return;
+                  setDraft(completion.text);
+                  setComposerSelection(completion.selection);
+                  requestAnimationFrame(() => composerInputRef.current?.focus());
+                }}
+              />
+            </View>
+          ) : null}
           <GlassSurface
             isInteractive
             tintColor={voice.recording || conversationActive ? "rgba(50,77,124,0.42)" : "rgba(20,25,34,0.44)"}
@@ -1260,13 +1326,16 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
             <TextInput
               ref={composerInputRef}
               accessibilityLabel="Message"
+              accessibilityHint="Type slash for commands and skills, or at sign for saved agents"
               multiline
               editable={!conversationActive}
-              placeholder={conversationActive ? conversationStatus(conversationPhase) : voice.recording ? "Listening…" : "Message Maxx"}
+              placeholder={conversationActive ? conversationStatus(conversationPhase) : voice.recording ? "Listening…" : "Message Maxx · / commands · @ agents"}
               placeholderTextColor={colors.tertiary}
               style={styles.composerInput}
               value={draft}
               onChangeText={setDraft}
+              selection={composerSelection}
+              onSelectionChange={(event) => setComposerSelection(event.nativeEvent.selection)}
               maxLength={40_000}
             />
             <View style={styles.composerControls}>
@@ -2584,6 +2653,7 @@ const styles = StyleSheet.create({
   voiceStatus: { color: colors.accent, fontSize: 11, fontWeight: "700", paddingHorizontal: 18, paddingBottom: 4 },
   composerOverlay: { position: "absolute", left: 0, right: 0, bottom: 0, zIndex: 20 },
   composerRow: { paddingHorizontal: 10, paddingTop: 7 },
+  composerSuggestions: { position: "absolute", left: 10, right: 10, bottom: "100%", marginBottom: 7, zIndex: 32, elevation: 32 },
   composer: { width: "100%", minHeight: 92, maxHeight: 244, borderRadius: 25, overflow: "hidden", paddingHorizontal: 4, paddingTop: 4, paddingBottom: 4 },
   composerFallback: { backgroundColor: "rgba(23,28,37,0.94)" },
   composerRecording: { backgroundColor: "rgba(88,31,40,0.94)" },

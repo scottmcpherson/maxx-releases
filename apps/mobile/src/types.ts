@@ -256,6 +256,27 @@ export type ProviderModelCatalog = {
   error?: string;
 };
 
+export type ProviderCommandKind = "command" | "skill" | "prompt";
+
+export type ProviderCommandOption = {
+  id: string;
+  name: string;
+  invocation: string;
+  displayName: string;
+  description?: string;
+  kind: ProviderCommandKind;
+  source: string;
+  scope?: string;
+  argumentHint?: string;
+  provider: ChatProvider;
+};
+
+export type ProviderCommandCatalog = {
+  items: ProviderCommandOption[];
+  source: "live" | "unavailable";
+  error?: string;
+};
+
 export type VoiceEvent =
   | { kind: "state"; session: number; state: "connecting" | "listening" | "stopped" }
   | { kind: "interim" | "final"; session: number; text: string }
