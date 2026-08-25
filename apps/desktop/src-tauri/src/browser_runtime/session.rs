@@ -352,6 +352,16 @@ impl BrowserSessionRegistry {
         before - records.len()
     }
 
+    pub fn revoke_all_sessions(&self) -> usize {
+        let mut records = self
+            .records
+            .lock()
+            .expect("browser session registry mutex poisoned");
+        let count = records.len();
+        records.clear();
+        count
+    }
+
     pub fn remove_expired(&self) -> usize {
         let now = Instant::now();
         let mut records = self
@@ -537,6 +547,29 @@ mod tests {
         assert_eq!(
             registry.tabs_for_thread(second_thread),
             [second_tab].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn revoking_all_sessions_invalidates_tokens_but_preserves_user_tabs() {
+        let registry = BrowserSessionRegistry::default();
+        let scope = scope();
+        let thread_id = scope.thread_id;
+        let credential = registry.issue(scope);
+        let tab_id = Uuid::new_v4();
+        registry.assign_tab_to_thread(thread_id, tab_id);
+
+        assert_eq!(registry.revoke_all_sessions(), 1);
+        assert_eq!(
+            registry.tabs_for_thread(thread_id),
+            [tab_id].into_iter().collect()
+        );
+        assert_eq!(
+            registry
+                .authenticate_any(&format!("Bearer {}", credential.bearer_token))
+                .expect_err("revoked token")
+                .code,
+            "browser.unauthorized"
         );
     }
 }

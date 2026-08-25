@@ -225,6 +225,9 @@ impl Runtime {
         )
         .await;
 
+        request
+            .host_tools
+            .retain(|tool| tool.name != "maxx_browser");
         if let Some(browser) = &self.browser {
             let mut scope = BrowserSessionScope::full_access(
                 project_id,
@@ -235,11 +238,9 @@ impl Runtime {
             scope.provider_session_id = request.session_id.clone();
             scope.agent_id = request.agent_id;
             scope.file_roots = vec![request.working_directory.clone().into()];
-            let access = browser.access_for_scope(scope);
-            request
-                .host_tools
-                .retain(|tool| tool.name != "maxx_browser");
-            request.host_tools.push(Arc::new(access.as_host_tool()));
+            if let Some(access) = browser.access_for_scope(scope) {
+                request.host_tools.push(Arc::new(access.as_host_tool()));
+            }
         }
         request
             .host_tools
@@ -411,7 +412,7 @@ impl Runtime {
     }
 
     /// Provider processes cache their MCP configuration. Restart idle
-    /// processes after a global Computer Use change; active turns finish first.
+    /// processes after a global host-tool change; active turns finish first.
     pub async fn reload_host_tools(&self) {
         if self.live_turns.lock().await.is_empty() {
             self.shutdown_engines().await;

@@ -48,6 +48,7 @@ import {
   ChatTextSelection,
   ChatThread,
   ChatSurface,
+  BrowserSettings,
   ComputerUseSettings,
   ComputerUseStatus,
   ProviderHealth,
@@ -512,6 +513,8 @@ export const ipc = {
   computerUseStatus: () => invoke<ComputerUseStatus>("computer_use_status"),
   updateComputerUseSettings: (settings: ComputerUseSettings) =>
     invoke<ComputerUseSettings>("update_computer_use_settings", { settings }),
+  updateBrowserSettings: (settings: BrowserSettings) =>
+    invoke<BrowserSettings>("update_browser_settings", { settings }),
   computerUseOpenSettings: () => invoke<ComputerUseStatus>("computer_use_open_settings"),
   voiceTestStt: (settings?: VoiceSettings, hostId?: string | null) =>
     invokeOnHost<VoiceProviderTestResult>(hostId, "voice_test_stt", settings ? { settings } : {}),

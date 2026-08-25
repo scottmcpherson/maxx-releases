@@ -504,6 +504,14 @@ export interface ComputerUseStatus {
   message?: string;
 }
 
+export interface BrowserSettings {
+  enabled: boolean;
+}
+
+export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = {
+  enabled: true,
+};
+
 export interface WorkspaceDocument {
   schemaVersion: number;
   projects: ChatProject[];
@@ -512,6 +520,7 @@ export interface WorkspaceDocument {
   /** Null/absent means generated titles inherit the runtime used by the chat. */
   titleGenerationRuntime?: TitleGenerationRuntime | null;
   computerUse: ComputerUseSettings;
+  browser?: BrowserSettings;
   voice: VoiceSettings;
 }
 

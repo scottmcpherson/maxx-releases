@@ -188,6 +188,7 @@ impl AppState {
         browser: Arc<BrowserRuntime>,
         events: Arc<dyn EventSink>,
     ) -> Self {
+        browser.set_initial_agent_access_enabled(document.browser.enabled);
         Self {
             workspace: Arc::new(Mutex::new(document)),
             persistence,

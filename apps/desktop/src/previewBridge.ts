@@ -7,7 +7,7 @@ import type {
   ProviderProfile,
   WorkspaceDocument,
 } from "./contract/types";
-import { DEFAULT_COMPUTER_USE_SETTINGS } from "./contract/types";
+import { DEFAULT_BROWSER_SETTINGS, DEFAULT_COMPUTER_USE_SETTINGS } from "./contract/types";
 import type { HostStatus, RemoteHostStatus, TailscaleDiscovery } from "./host/types";
 import { DEFAULT_VOICE_SETTINGS } from "./voice/types";
 
@@ -240,6 +240,7 @@ let localWorkspace: WorkspaceDocument = {
   providerProfiles: profiles,
   agents,
   computerUse: DEFAULT_COMPUTER_USE_SETTINGS,
+  browser: DEFAULT_BROWSER_SETTINGS,
   voice: DEFAULT_VOICE_SETTINGS,
 };
 
@@ -522,6 +523,10 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "update_computer_use_settings":
       localWorkspace = { ...localWorkspace, computerUse: params.settings as WorkspaceDocument["computerUse"] };
       result = localWorkspace.computerUse;
+      break;
+    case "update_browser_settings":
+      localWorkspace = { ...localWorkspace, browser: params.settings as WorkspaceDocument["browser"] };
+      result = localWorkspace.browser;
       break;
     case "update_voice_settings":
       localWorkspace = { ...localWorkspace, voice: params.settings as WorkspaceDocument["voice"] };

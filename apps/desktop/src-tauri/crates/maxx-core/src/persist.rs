@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub const CURRENT_WORKSPACE_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_WORKSPACE_SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -599,6 +599,18 @@ impl RuntimeRetentionPolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSettings {
+    pub enabled: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceDocument {
     #[serde(rename = "schemaVersion", default = "default_schema_version")]
@@ -620,6 +632,8 @@ pub struct WorkspaceDocument {
     pub title_generation_runtime: Option<TitleGenerationRuntime>,
     #[serde(rename = "computerUse", default)]
     pub computer_use: crate::computer_use::ComputerUseSettings,
+    #[serde(default)]
+    pub browser: BrowserSettings,
     #[serde(rename = "concurrencyPolicy", default)]
     pub concurrency_policy: ProviderConcurrencyPolicy,
     #[serde(rename = "retentionPolicy", default)]
@@ -643,6 +657,7 @@ impl Default for WorkspaceDocument {
             agents: Vec::new(),
             title_generation_runtime: None,
             computer_use: crate::computer_use::ComputerUseSettings::default(),
+            browser: BrowserSettings::default(),
             concurrency_policy: ProviderConcurrencyPolicy::default(),
             retention_policy: RuntimeRetentionPolicy::default(),
             voice: crate::voice::VoiceSettings::default(),
@@ -675,6 +690,7 @@ impl WorkspaceDocument {
             agents: self.agents.clone(),
             title_generation_runtime: self.title_generation_runtime.clone(),
             computer_use: self.computer_use.clone(),
+            browser: self.browser.clone(),
             concurrency_policy: self.concurrency_policy.clone(),
             retention_policy: self.retention_policy.clone(),
             voice: self.voice.clone(),
@@ -959,6 +975,22 @@ mod provider_profile_tests {
     fn empty_hidden_models_are_explicit_in_json_contract() {
         let json = serde_json::to_value(ProviderProfile::default_for(ChatProvider::Codex)).unwrap();
         assert_eq!(json.get("hiddenModels").unwrap(), &serde_json::json!([]));
+    }
+
+    #[test]
+    fn browser_agent_access_is_enabled_by_default_and_survives_catalog_snapshots() {
+        let defaulted: WorkspaceDocument = serde_json::from_value(serde_json::json!({}))
+            .expect("workspace defaults");
+        assert!(defaulted.browser.enabled);
+
+        let mut document = WorkspaceDocument::default();
+        document.browser.enabled = false;
+        let catalog = document.catalog_snapshot();
+        assert!(!catalog.browser.enabled);
+        assert_eq!(
+            serde_json::to_value(catalog).expect("browser settings JSON")["browser"],
+            serde_json::json!({"enabled": false})
+        );
     }
 
     #[test]

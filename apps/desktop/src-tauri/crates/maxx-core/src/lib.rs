@@ -26,4 +26,5 @@ pub use handoff::{
 };
 pub use linebuf::StreamingJsonLineBuffer;
 pub use normalize::{normalize, NormalizerState, ProviderEventDraft};
+pub use persist::BrowserSettings;
 pub use stamp::TurnStamper;

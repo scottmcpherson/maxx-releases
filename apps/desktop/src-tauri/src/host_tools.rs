@@ -8,13 +8,20 @@
 use std::fmt;
 
 pub const MAXX_COMPUTER_POLICY: &str = "maxx_computer is Maxx's native desktop-control surface. Use it for macOS applications and system UI, and use maxx_browser instead for websites. Observe the current desktop before acting and verify the resulting state after each action.";
+pub const MAXX_COMPUTER_WITHOUT_BROWSER_POLICY: &str = "maxx_computer is Maxx's native desktop-control surface. Use it for macOS applications and system UI. Built-in browser control is unavailable in this session, so do not attempt website interaction. Observe the current desktop before acting and verify the resulting state after each action.";
 pub const MAXX_AGENT_COORDINATION_POLICY: &str = "maxx_agents is Maxx's saved-Agent delegation surface. When the user explicitly asks this coordinator to delegate to or communicate with a saved @Agent, use maxx_agents: list the saved Agents, start the selected Agent with the exact task you decide to pass, repeat bounded waits until it is terminal, independently verify its work, and send concrete follow-up fixes when needed. Do not load the `maxx-agent` skill or use the `maxx-agent` CLI or Maxx Control API for this request; those manage visible terminal tabs and are a different feature. A bare @mention identifies an Agent but does not by itself authorize delegation.";
 
 pub fn computer_policy(host_tools: &[std::sync::Arc<HostToolAccess>]) -> Option<&'static str> {
-    host_tools
-        .iter()
-        .any(|tool| tool.name == "maxx_computer")
-        .then_some(MAXX_COMPUTER_POLICY)
+    if !host_tools.iter().any(|tool| tool.name == "maxx_computer") {
+        return None;
+    }
+    Some(
+        if host_tools.iter().any(|tool| tool.name == "maxx_browser") {
+            MAXX_COMPUTER_POLICY
+        } else {
+            MAXX_COMPUTER_WITHOUT_BROWSER_POLICY
+        },
+    )
 }
 
 pub fn agent_coordination_policy(
@@ -113,5 +120,27 @@ mod tests {
         assert!(policy.contains("exact task you decide to pass"));
         assert!(policy.contains("Do not load the `maxx-agent` skill"));
         assert!(agent_coordination_policy(&[]).is_none());
+    }
+
+    #[test]
+    fn computer_policy_never_advertises_an_unavailable_browser() {
+        let computer = std::sync::Arc::new(HostToolAccess::new(
+            "maxx_computer",
+            "http://127.0.0.1:43126/mcp",
+            "computer-secret",
+        ));
+        let browser = std::sync::Arc::new(HostToolAccess::new(
+            "maxx_browser",
+            "http://127.0.0.1:43123/mcp",
+            "browser-secret",
+        ));
+
+        let without_browser = computer_policy(&[computer.clone()]).unwrap();
+        assert!(without_browser.contains("browser control is unavailable"));
+        assert!(!without_browser.contains("use maxx_browser"));
+
+        let with_browser = computer_policy(&[computer, browser]).unwrap();
+        assert!(with_browser.contains("use maxx_browser"));
+        assert!(computer_policy(&[]).is_none());
     }
 }

@@ -35,7 +35,9 @@ import type {
 import {
   AgentDefinition,
   AgentDelegationUpdatedEnvelope,
+  BrowserSettings,
   CHATS_PROJECT_ID,
+  DEFAULT_BROWSER_SETTINGS,
   DEFAULT_COMPUTER_USE_SETTINGS,
   ChatProvider,
   ChatTextSelection,
@@ -405,6 +407,7 @@ export interface AppStoreState {
   saveAgents: (agents: AgentDefinition[]) => Promise<void>;
   saveVoiceSettings: (settings: VoiceSettings) => Promise<void>;
   saveComputerUseSettings: (settings: ComputerUseSettings) => Promise<void>;
+  saveBrowserSettings: (settings: BrowserSettings) => Promise<void>;
   startSideThread: (
     projectID: string,
     parentThreadID: string,
@@ -1737,6 +1740,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
   },
 
+  saveBrowserSettings: async (settings) => {
+    try {
+      await ipc.updateBrowserSettings(settings);
+      await get().refresh();
+      if (!settings.enabled) {
+        set({ pendingBrowserReveal: null });
+      }
+    } catch (error) {
+      set({ error: String(error) });
+      throw error;
+    }
+  },
+
   startSideThread: async (projectID, parentThreadID, agentIDs, prompt, attachmentPaths, annotations = [], attachmentIds = []) => {
     if ((!prompt.trim() && attachmentPaths.length === 0 && attachmentIds.length === 0 && annotations.length === 0) || agentIDs.length === 0) return false;
     const hostID = hostForProject(get().remoteSessions, get().workspace, projectID, get().selectedHostID);
@@ -1853,7 +1869,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   })),
   toggleBrowser: () => get().setBrowserOpen(!get().browserOpen),
   revealBrowserTab: (reveal) => set((state) => (
-    state.selectedThreadID === reveal.threadId
+    (state.workspace?.browser ?? DEFAULT_BROWSER_SETTINGS).enabled
+      && state.selectedThreadID === reveal.threadId
       ? { browserOpen: true, pendingBrowserReveal: reveal }
       : {}
   )),

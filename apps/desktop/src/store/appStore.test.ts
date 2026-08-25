@@ -1000,6 +1000,19 @@ describe("thread-scoped panels", () => {
     expect(useAppStore.getState().pendingBrowserReveal).toBeNull();
   });
 
+  it("ignores agent browser reveal events while agent browser access is disabled", () => {
+    seedThreadPanels();
+    useAppStore.setState({
+      browserOpen: false,
+      workspace: { ...sampleWorkspace("/tmp/project"), browser: { enabled: false } },
+    });
+
+    useAppStore.getState().revealBrowserTab({ threadId: "thread-a", tabId: "tab-a" });
+
+    expect(useAppStore.getState().browserOpen).toBe(false);
+    expect(useAppStore.getState().pendingBrowserReveal).toBeNull();
+  });
+
   it("reveals subagent activity only for the selected thread", () => {
     seedThreadPanels();
     useAppStore.setState({ browserOpen: false, summaryPopoverOpen: true });

@@ -3,6 +3,7 @@ pub mod attachments;
 pub mod automation;
 pub mod automation_service;
 pub mod browser_runtime;
+pub mod browser_settings;
 pub mod commands;
 pub mod computer_use;
 pub mod engine;

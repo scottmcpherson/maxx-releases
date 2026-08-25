@@ -29,6 +29,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
@@ -75,6 +76,7 @@ pub struct BrowserRuntime {
     provider_access: Mutex<HashMap<(Uuid, Uuid), Arc<BrowserProviderAccess>>>,
     human_session: AsyncMutex<AuthenticatedBrowserSession>,
     ui_reveals: broadcast::Sender<BrowserUiReveal>,
+    agent_access_enabled: Arc<AtomicBool>,
     gateway: BrowserGateway,
 }
 
@@ -87,11 +89,13 @@ impl BrowserRuntime {
         let artifacts = Arc::new(BrowserArtifactStore::new(artifact_root)?);
         let broker = Arc::new(BrowserBroker::new(engine, artifacts.clone()));
         let (ui_reveals, _) = broadcast::channel(32);
+        let agent_access_enabled = Arc::new(AtomicBool::new(true));
         let gateway = BrowserGateway::start(
             sessions.clone(),
             broker.clone(),
             artifacts.clone(),
             ui_reveals.clone(),
+            agent_access_enabled.clone(),
         )
         .await?;
         Ok(Arc::new(Self {
@@ -109,36 +113,78 @@ impl BrowserRuntime {
                 ),
             }),
             ui_reveals,
+            agent_access_enabled,
             gateway,
         }))
     }
 
-    pub fn issue_provider_access(&self, scope: BrowserSessionScope) -> BrowserProviderAccess {
+    pub fn is_agent_access_enabled(&self) -> bool {
+        self.agent_access_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_initial_agent_access_enabled(&self, enabled: bool) {
+        self.agent_access_enabled.store(enabled, Ordering::Release);
+    }
+
+    pub async fn configure_agent_access(&self, enabled: bool) {
+        let previous = self.agent_access_enabled.swap(enabled, Ordering::AcqRel);
+        if previous == enabled || enabled {
+            return;
+        }
+
+        self.provider_access
+            .lock()
+            .expect("browser provider access mutex poisoned")
+            .clear();
+        self.sessions.revoke_all_sessions();
+        for tab in self.broker.tab_summaries().await {
+            let _ = self.broker.human_input(tab.id).await;
+        }
+    }
+
+    pub fn issue_provider_access(
+        &self,
+        scope: BrowserSessionScope,
+    ) -> Option<BrowserProviderAccess> {
+        if !self.is_agent_access_enabled() {
+            return None;
+        }
         let BrowserCredential {
             session_id,
             bearer_token,
         } = self.sessions.issue(scope);
-        BrowserProviderAccess {
+        Some(BrowserProviderAccess {
             session_id,
             endpoint: self.gateway.endpoint().to_string(),
             bearer_token,
-        }
+        })
     }
 
     /// Returns the one in-memory credential owned by a provider-native
     /// `(instance, thread)` session. The secret is never serialized, logged, or
     /// persisted; provider adapters pass it to their child through environment
     /// or protocol-native headers.
-    pub fn access_for_scope(&self, scope: BrowserSessionScope) -> Arc<BrowserProviderAccess> {
+    pub fn access_for_scope(
+        &self,
+        scope: BrowserSessionScope,
+    ) -> Option<Arc<BrowserProviderAccess>> {
+        if !self.is_agent_access_enabled() {
+            return None;
+        }
         let key = (scope.provider_instance_id, scope.thread_id);
         let mut access = self
             .provider_access
             .lock()
             .expect("browser provider access mutex poisoned");
-        access
-            .entry(key)
-            .or_insert_with(|| Arc::new(self.issue_provider_access(scope)))
-            .clone()
+        if !self.is_agent_access_enabled() {
+            return None;
+        }
+        if let Some(existing) = access.get(&key) {
+            return Some(existing.clone());
+        }
+        let issued = Arc::new(self.issue_provider_access(scope)?);
+        access.insert(key, issued.clone());
+        Some(issued)
     }
 
     pub fn bind_provider_session(
@@ -274,6 +320,7 @@ impl BrowserGateway {
         broker: Arc<BrowserBroker>,
         artifacts: Arc<BrowserArtifactStore>,
         ui_reveals: broadcast::Sender<BrowserUiReveal>,
+        agent_access_enabled: Arc<AtomicBool>,
     ) -> Result<Self, BrowserRuntimeError> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -317,6 +364,7 @@ impl BrowserGateway {
             allowed_hosts: [address.to_string(), format!("localhost:{}", address.port())]
                 .into_iter()
                 .collect(),
+            agent_access_enabled,
         };
         let router = Router::new()
             .nest_service(MCP_PATH, mcp_service)
@@ -352,6 +400,7 @@ impl Drop for BrowserGateway {
 struct GatewayAuthState {
     sessions: Arc<BrowserSessionRegistry>,
     allowed_hosts: HashSet<String>,
+    agent_access_enabled: Arc<AtomicBool>,
 }
 
 async fn authorize_request(
@@ -359,6 +408,13 @@ async fn authorize_request(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
+    if !state.agent_access_enabled.load(Ordering::Acquire) {
+        return (
+            StatusCode::FORBIDDEN,
+            "agent access to the built-in browser is disabled in Settings",
+        )
+            .into_response();
+    }
     let host = request
         .headers()
         .get(HOST)
@@ -1615,7 +1671,9 @@ mod tests {
         let runtime = BrowserRuntime::start(Arc::new(FakeBrowserEngine::default()), root.clone())
             .await
             .expect("runtime");
-        let access = runtime.issue_provider_access(scope());
+        let access = runtime
+            .issue_provider_access(scope())
+            .expect("browser access enabled");
         let client = reqwest::Client::new();
         let initialize = json!({
             "jsonrpc": "2.0",
@@ -1685,6 +1743,34 @@ mod tests {
         assert!(body.contains("browser_act"), "{body}");
         assert!(!body.contains("browser_exec"), "{body}");
         assert!(!body.contains("browser_network_get"), "{body}");
+
+        runtime.configure_agent_access(false).await;
+        assert!(runtime.issue_provider_access(scope()).is_none());
+        let revoked = client
+            .post(runtime.endpoint())
+            .bearer_auth(&access.bearer_token)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&initialize)
+            .send()
+            .await
+            .expect("revoked response");
+        assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+
+        let user_thread_id = Uuid::new_v4();
+        let user_tab = runtime
+            .human_open_tab(user_thread_id, Some("https://example.com".into()))
+            .await
+            .expect("the user can still open the built-in browser")
+            .tab_id
+            .expect("user tab id");
+        assert!(runtime
+            .sessions
+            .tabs_for_thread(user_thread_id)
+            .contains(&user_tab));
+        runtime
+            .human_execute(BrowserOperation::Reload { tab_id: user_tab })
+            .await
+            .expect("the user can still control the built-in browser");
 
         drop(runtime);
         std::fs::remove_dir_all(root).expect("cleanup");

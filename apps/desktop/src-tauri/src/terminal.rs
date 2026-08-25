@@ -232,8 +232,8 @@ impl TerminalBroker {
         }
     }
 
-    pub fn support(provider: ChatProvider) -> TerminalSupport {
-        let browser_available = matches!(
+    pub fn support(provider: ChatProvider, browser_enabled: bool) -> TerminalSupport {
+        let provider_browser_available = matches!(
             provider,
             ChatProvider::Codex
                 | ChatProvider::Claude
@@ -244,14 +244,19 @@ impl TerminalBroker {
                 | ChatProvider::Omp
                 | ChatProvider::Hermes
         );
+        let browser_available = browser_enabled && provider_browser_available;
         TerminalSupport {
             supported: true,
             browser_available,
             reason: (!browser_available).then(|| {
-                format!(
-                    "{} terminal mode cannot receive Maxx Browser authority yet.",
-                    provider.display_name()
-                )
+                if browser_enabled {
+                    format!(
+                        "{} terminal mode cannot receive Maxx Browser authority yet.",
+                        provider.display_name()
+                    )
+                } else {
+                    "Agent browser access is disabled in Settings.".into()
+                }
             }),
         }
     }
@@ -310,7 +315,7 @@ impl TerminalBroker {
             .provider_session_id
             .clone()
             .ok_or("Finish the first GUI turn before terminal mode can resume this session.")?;
-        let support = Self::support(thread.provider);
+        let support = Self::support(thread.provider, self.browser.is_agent_access_enabled());
         if !support.supported {
             return Err(support
                 .reason
@@ -324,11 +329,15 @@ impl TerminalBroker {
         );
         scope.provider_session_id = Some(session_id.clone());
         scope.file_roots = vec![folder_path.clone().into()];
-        let mut host_tools = support
-            .browser_available
-            .then(|| Arc::new(self.browser.access_for_scope(scope).as_host_tool()))
-            .into_iter()
-            .collect::<Vec<_>>();
+        let mut host_tools = if support.browser_available {
+            self.browser
+                .access_for_scope(scope)
+                .map(|access| Arc::new(access.as_host_tool()))
+                .into_iter()
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if let Some(access) = state.runtime.automation_access_for(
             project_id,
             thread.id,
@@ -388,7 +397,7 @@ impl TerminalBroker {
             thread_id,
             &folder_path,
             thread.provider.display_name(),
-            support.browser_available,
+            host_tools.iter().any(|tool| tool.name == "maxx_browser"),
             baseline_turn_ids,
             launch,
             temporary_removal_paths,
@@ -618,7 +627,10 @@ impl TerminalBroker {
             .as_ref()
             .and_then(|session| session.baseline_turn_ids.as_ref())
         {
-            let support = Self::support(thread_snapshot.provider);
+            let support = Self::support(
+                thread_snapshot.provider,
+                self.browser.is_agent_access_enabled(),
+            );
             let mut scope = BrowserSessionScope::full_access(
                 project_id,
                 thread_snapshot.id,
@@ -627,11 +639,15 @@ impl TerminalBroker {
             );
             scope.provider_session_id = thread_snapshot.provider_session_id.clone();
             scope.file_roots = vec![folder_path.clone().into()];
-            let mut host_tools = support
-                .browser_available
-                .then(|| Arc::new(self.browser.access_for_scope(scope).as_host_tool()))
-                .into_iter()
-                .collect::<Vec<_>>();
+            let mut host_tools = if support.browser_available {
+                self.browser
+                    .access_for_scope(scope)
+                    .map(|access| Arc::new(access.as_host_tool()))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             if let Some(access) = state.runtime.automation_access_for(
                 project_id,
                 thread_snapshot.id,
@@ -1806,10 +1822,11 @@ mod tests {
 
     #[test]
     fn support_is_explicit_about_browser_authority() {
-        assert!(TerminalBroker::support(ChatProvider::Codex).browser_available);
-        assert!(TerminalBroker::support(ChatProvider::Grok).browser_available);
-        assert!(TerminalBroker::support(ChatProvider::Hermes).browser_available);
-        assert!(TerminalBroker::support(ChatProvider::Cursor).browser_available);
+        assert!(TerminalBroker::support(ChatProvider::Codex, true).browser_available);
+        assert!(TerminalBroker::support(ChatProvider::Grok, true).browser_available);
+        assert!(TerminalBroker::support(ChatProvider::Hermes, true).browser_available);
+        assert!(TerminalBroker::support(ChatProvider::Cursor, true).browser_available);
+        assert!(!TerminalBroker::support(ChatProvider::Codex, false).browser_available);
     }
 
     #[test]

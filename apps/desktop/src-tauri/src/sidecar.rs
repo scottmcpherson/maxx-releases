@@ -456,9 +456,10 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
             )
             .await,
         ),
-        "terminal_support" => value(Ok(crate::terminal::TerminalBroker::support(required(
-            &params, "provider",
-        )?))),
+        "terminal_support" => value(Ok(crate::terminal::TerminalBroker::support(
+            required(&params, "provider")?,
+            state.browser.is_agent_access_enabled(),
+        ))),
         "terminal_start" => value(
             state
                 .app
@@ -747,6 +748,13 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
         }
         "update_computer_use_settings" => value(
             crate::computer_use::update_computer_use_settings(
+                state.app.clone(),
+                required(&params, "settings")?,
+            )
+            .await,
+        ),
+        "update_browser_settings" => value(
+            crate::browser_settings::update_browser_settings(
                 state.app.clone(),
                 required(&params, "settings")?,
             )

@@ -125,6 +125,7 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         | "import_agent_image"
         | "computer_use_status"
         | "update_computer_use_settings"
+        | "update_browser_settings"
         | "computer_use_open_settings" => Some(Capability::SettingsManage),
         "voice_status"
         | "voice_test_stt"

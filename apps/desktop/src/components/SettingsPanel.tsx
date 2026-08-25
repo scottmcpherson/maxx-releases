@@ -2,8 +2,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { REGEXP_ONLY_DIGITS_AND_CHARS } from "input-otp";
 import { ipc } from "../ipc";
-import { ALL_PROVIDERS, DEFAULT_COMPUTER_USE_SETTINGS, providerDisplayName } from "../contract/types";
-import type { ComputerUseSettings, ComputerUseStatus, ProviderHealth, ProviderProfile } from "../contract/types";
+import { ALL_PROVIDERS, DEFAULT_BROWSER_SETTINGS, DEFAULT_COMPUTER_USE_SETTINGS, providerDisplayName } from "../contract/types";
+import type { BrowserSettings, ComputerUseSettings, ComputerUseStatus, ProviderHealth, ProviderProfile } from "../contract/types";
 import {
   disableUnavailableProfiles,
   providerCanBeEnabled,
@@ -359,6 +359,8 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
         return <VoiceSettingsSection />;
       case "computerUse":
         return <ComputerUseSettingsSection />;
+      case "browser":
+        return <BrowserSettingsSection />;
       case "connections":
         return <ConnectionsSettingsSection />;
       case "experimental":
@@ -403,6 +405,71 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
         {sectionBody()}
       </div>
     </main>
+  );
+}
+
+function BrowserSettingsSection() {
+  const workspace = useAppStore((state) => state.workspace);
+  const saveSettings = useAppStore((state) => state.saveBrowserSettings);
+  const stored = workspace?.browser ?? DEFAULT_BROWSER_SETTINGS;
+  const [settings, setSettings] = useState<BrowserSettings>(stored);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => setSettings(stored), [stored]);
+
+  const update = async (enabled: boolean) => {
+    const previous = settings;
+    const next = { enabled };
+    setSettings(next);
+    setBusy(true);
+    setActionError(null);
+    try {
+      await saveSettings(next);
+    } catch (error) {
+      setSettings(previous);
+      setActionError(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+        <div>
+          <h1 className={settingsPageTitleClass}>Browser</h1>
+          <p className={settingsPageDescriptionClass}>Manage agent access to the built-in browser.</p>
+        </div>
+      </header>
+
+      <Card className={settingsCardClass} aria-label="Browser settings">
+        <CardContent className="p-3">
+          <Field orientation="horizontal" className="items-center">
+            <FieldContent>
+              <FieldLabel htmlFor="browser-enabled">Browser</FieldLabel>
+              <FieldDescription>
+                Let agents and subagents control the built-in browser. Turning this off removes
+                their browser tools and revokes active agent access without disabling the browser for you.
+              </FieldDescription>
+            </FieldContent>
+            <Switch
+              id="browser-enabled"
+              checked={settings.enabled}
+              disabled={busy}
+              aria-label="Allow agents to control the built-in browser"
+              onCheckedChange={(enabled) => void update(enabled)}
+            />
+          </Field>
+        </CardContent>
+      </Card>
+
+      {actionError && (
+        <Alert variant="destructive">
+          <AlertDescription>{actionError}</AlertDescription>
+        </Alert>
+      )}
+    </>
   );
 }
 

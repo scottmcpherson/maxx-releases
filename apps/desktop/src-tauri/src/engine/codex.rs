@@ -46,7 +46,7 @@ struct CollabChild {
 }
 
 const MAXX_BROWSER_DEVELOPER_INSTRUCTIONS: &str = "The maxx_browser MCP tools are the only browser controls available in Maxx. Use them directly instead of loading any browser-control skill or client. Reuse known tabs. To open a requested URL, call browser_open_tab directly; it selects and reveals the new tab, so do not precede it with status/list calls or follow it with select unless the task specifically requires those operations.";
-const ORDINARY_THREAD_DEVELOPER_INSTRUCTIONS: &str = "The maxx_browser MCP tools are the only browser controls available in Maxx. Use them directly instead of loading any browser-control skill or client. Reuse known tabs. To open a requested URL, call browser_open_tab directly; it selects and reveals the new tab, so do not precede it with status/list calls or follow it with select unless the task specifically requires those operations. This is an ordinary Maxx chat, not a preconfigured agent turn. Do not adopt or prefix replies with a named persona solely because of the working directory, project files, prior messages, or remembered context. A named persona is active only when Maxx supplies it separately as developer instructions.";
+const ORDINARY_THREAD_DEVELOPER_INSTRUCTIONS: &str = "This is an ordinary Maxx chat, not a preconfigured agent turn. Do not adopt or prefix replies with a named persona solely because of the working directory, project files, prior messages, or remembered context. A named persona is active only when Maxx supplies it separately as developer instructions.";
 const ORDINARY_THREAD_CONTEXT: &str = "No named Maxx agent persona is active for this turn. Do not adopt a persona or prefix the response with a person's name based on prior messages, the working directory, project files, or external memory. Named-agent identity is supplied separately by Maxx and is absent here.";
 
 #[derive(Default)]
@@ -964,21 +964,27 @@ fn codex_answers(decision: &RuntimeInteractionDecision) -> Value {
 }
 
 fn codex_developer_instructions(request: &TurnRequest) -> String {
-    let mut instructions = match request.agent_instructions.as_deref() {
-        Some(instructions) => {
-            format!("{MAXX_BROWSER_DEVELOPER_INSTRUCTIONS}\n\n{instructions}")
-        }
-        None => ORDINARY_THREAD_DEVELOPER_INSTRUCTIONS.to_string(),
-    };
+    let mut sections = Vec::new();
+    if request
+        .host_tools
+        .iter()
+        .any(|tool| tool.name == "maxx_browser")
+    {
+        sections.push(MAXX_BROWSER_DEVELOPER_INSTRUCTIONS.to_string());
+    }
+    sections.push(
+        request
+            .agent_instructions
+            .clone()
+            .unwrap_or_else(|| ORDINARY_THREAD_DEVELOPER_INSTRUCTIONS.to_string()),
+    );
     if let Some(policy) = crate::host_tools::computer_policy(&request.host_tools) {
-        instructions.push_str("\n\n");
-        instructions.push_str(policy);
+        sections.push(policy.to_string());
     }
     if let Some(policy) = crate::host_tools::agent_coordination_policy(&request.host_tools) {
-        instructions.push_str("\n\n");
-        instructions.push_str(policy);
+        sections.push(policy.to_string());
     }
-    instructions
+    sections.join("\n\n")
 }
 
 fn codex_thread_start_params(request: &TurnRequest) -> Value {
@@ -1179,9 +1185,26 @@ mod browser_mcp_tests {
         request.agent_instructions = Some("You are Dana. Reply exactly with hi.".into());
 
         let developer = codex_developer_instructions(&request);
-        assert!(developer.contains(MAXX_BROWSER_DEVELOPER_INSTRUCTIONS));
+        assert!(!developer.contains(MAXX_BROWSER_DEVELOPER_INSTRUCTIONS));
         assert!(developer.contains("You are Dana. Reply exactly with hi."));
         assert_eq!(request.prompt, "user prompt");
+    }
+
+    #[test]
+    fn browser_instructions_follow_browser_tool_authority() {
+        let mut request = crate::engine::test_request(ChatProvider::Codex);
+        assert!(
+            !codex_developer_instructions(&request).contains(MAXX_BROWSER_DEVELOPER_INSTRUCTIONS)
+        );
+
+        request.host_tools.push(Arc::new(HostToolAccess::new(
+            "maxx_browser",
+            "http://127.0.0.1:43123/mcp",
+            "browser-secret",
+        )));
+        assert!(
+            codex_developer_instructions(&request).contains(MAXX_BROWSER_DEVELOPER_INSTRUCTIONS)
+        );
     }
 
     #[test]
