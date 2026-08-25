@@ -686,6 +686,9 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "voice_stop":
       result = undefined;
       break;
+    case "take_open_project_folders":
+      result = [];
+      break;
     default:
       throw new Error(`Browser preview does not implement ${method}`);
   }

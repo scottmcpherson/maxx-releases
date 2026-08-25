@@ -1079,6 +1079,39 @@ describe("thread-scoped panels", () => {
 });
 
 describe("optional project chats", () => {
+  it("opens a dropped folder as a local project on the new-chat surface", async () => {
+    const project = {
+      ...sampleWorkspace("/tmp/dropped-project").projects[0],
+      id: "dropped-project",
+      threads: [],
+    };
+    useAppStore.setState({
+      selectedHostID: "mini",
+      selectedProjectID: "old-project",
+      selectedThreadID: "old-thread",
+      settingsOpen: true,
+      agentsOpen: true,
+      automationsOpen: true,
+      refresh: vi.fn().mockResolvedValue(undefined),
+    });
+    const add = vi.spyOn(ipc, "addProject").mockResolvedValue(project);
+
+    await useAppStore.getState().addProject("/tmp/dropped-project", LOCAL_HOST_ID);
+
+    expect(add).toHaveBeenCalledWith("/tmp/dropped-project", LOCAL_HOST_ID);
+    expect(useAppStore.getState()).toMatchObject({
+      selectedHostID: LOCAL_HOST_ID,
+      selectedProjectID: "dropped-project",
+      selectedThreadID: null,
+      newThreadSurface: "gui",
+      settingsOpen: false,
+      agentsOpen: false,
+      automationsOpen: false,
+      searchOpen: false,
+      renamingThread: null,
+    });
+  });
+
   it("starts without a project when explicitly requested from the top-level button", () => {
     useAppStore.setState({
       workspace: sampleWorkspace("/tmp/project"),

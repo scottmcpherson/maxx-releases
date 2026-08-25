@@ -41,6 +41,20 @@ describe("host status IPC", () => {
     expect(listen).toHaveBeenCalledWith("workspace://catalog-changed", handler);
   });
 
+  it("drains and subscribes to project folders opened by macOS", async () => {
+    const listen = vi.fn(() => () => {});
+    invoke.mockReset();
+    invoke.mockResolvedValue(["/tmp/project"]);
+    vi.stubGlobal("window", { maxx: { invoke, listen } });
+    const handler = vi.fn();
+
+    await expect(ipc.takeOpenProjectFolders()).resolves.toEqual(["/tmp/project"]);
+    await ipc.onOpenProjectFolders(handler);
+
+    expect(invoke).toHaveBeenCalledWith("take_open_project_folders", {});
+    expect(listen).toHaveBeenCalledWith("app://open-project-folders", handler);
+  });
+
   it("subscribes to synchronized thread read-state changes", async () => {
     const listen = vi.fn(() => () => {});
     vi.stubGlobal("window", { maxx: { invoke, listen } });

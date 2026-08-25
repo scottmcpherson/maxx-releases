@@ -546,6 +546,18 @@ function hostActionError(
 
 export const useAppStore = create<AppStoreState>((set, get) => {
   const pendingThreadHydrations = new Map<string, Promise<void>>();
+  let openProjectFolderDrain = Promise.resolve();
+  const drainOpenProjectFolders = (): Promise<void> => {
+    openProjectFolderDrain = openProjectFolderDrain
+      .catch(() => undefined)
+      .then(async () => {
+        const folderPaths = await ipc.takeOpenProjectFolders();
+        for (const folderPath of folderPaths) {
+          await get().addProject(folderPath, LOCAL_HOST_ID);
+        }
+      });
+    return openProjectFolderDrain;
+  };
   const commitPromptAdmission = (
     hostID: string,
     projectID: string,
@@ -796,6 +808,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         await ipc.onDelegationUpdated((envelope) => get().applyDelegationUpdated(envelope));
         await ipc.onUpdateStatus((status) => get().setUpdateStatus(status));
         await ipc.onBrowserReveal((event) => get().revealBrowserTab(event));
+        await ipc.onOpenProjectFolders(() => { void drainOpenProjectFolders(); });
         await ipc.onHostEvent((message) => {
           if (message.event === "runtime://event") {
             get().enqueueRuntimeEvent(message.payload as RuntimeEventEnvelope, message.hostId);
@@ -830,6 +843,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         set({ error: String(error) });
       }
     }
+    await drainOpenProjectFolders();
     const workspace = get().workspace;
     const firstProject = workspace?.projects[0];
     if (firstProject && !get().selectedProjectID) {
@@ -1273,6 +1287,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         newThreadRuntime: { ...get().defaultRuntime },
         newThreadSurface: "gui",
         newThreadEnvironment: "current",
+        settingsOpen: false,
+        agentsOpen: false,
+        automationsOpen: false,
+        searchOpen: false,
+        renamingThread: null,
         openSideThreadID: null,
         browserOpen: false,
         summaryPopoverOpen: false,

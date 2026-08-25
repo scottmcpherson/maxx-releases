@@ -73,7 +73,18 @@
       "hardenedRuntime": true,
       "notarize": true,
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "Maxx uses the microphone for reviewed dictation and voice conversations. Audio is captured only while voice input is active."
+        "NSMicrophoneUsageDescription": "Maxx uses the microphone for reviewed dictation and voice conversations. Audio is captured only while voice input is active.",
+        "CFBundleDocumentTypes": [
+          {
+            "CFBundleTypeName": "Project Folder",
+            "CFBundleTypeRole": "Editor",
+            "LSHandlerRank": "Owner",
+            "LSItemContentTypes": [
+              "public.folder"
+            ]
+          }
+        ],
+        "LSSupportsOpeningDocumentsInPlace": true
       }
     },
     "publish": {

@@ -198,6 +198,7 @@ export const ipc = {
     invokeOnHost<GitRepositoryStatus>(hostId, "git_push", { projectId, threadId: threadId || null }),
   addProject: (folderPath: string, hostId?: string | null) =>
     invokeOnHost<ChatProject>(hostId, "add_project", { folderPath }),
+  takeOpenProjectFolders: () => invoke<string[]>("take_open_project_folders"),
   removeProject: (projectId: string, hostId?: string | null) =>
     invokeOnHost<void>(hostId, "remove_project", { projectId }),
   addThread: (
@@ -589,6 +590,8 @@ export const ipc = {
     listen<MenuActionPayload>("menu://action", (payload) => {
       if (isMenuActionID(payload.id)) handler(payload.id);
     }),
+  onOpenProjectFolders: (handler: () => void): Promise<UnlistenFn> =>
+    listen<null>("app://open-project-folders", handler),
   onContextMenuAction: (handler: (payload: NativeContextMenuPayload) => void): Promise<UnlistenFn> =>
     listen<unknown>("context-menu://action", (payload) => {
       if (!payload || typeof payload !== "object") return;

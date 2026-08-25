@@ -37,6 +37,7 @@ import type {
 import { RendererRecoveryMonitor } from "./renderer-health.js";
 import { SidecarClient } from "./sidecar-client.js";
 import { MaxxUpdater } from "./updater.js";
+import { OpenProjectFolderQueue } from "./open-project-folders.js";
 
 const sourceDirectory = path.dirname(fileURLToPath(import.meta.url));
 const desktopDirectory = path.resolve(sourceDirectory, "..");
@@ -142,6 +143,7 @@ const rendererRuntimeRequests = new Map<string, { calls: number; totalBytes: num
 let rendererContext: { threadID?: string; presentationRevision?: number } = {};
 const authorizedMedia = new Set<string>();
 const reportedChatRegressionWarnings = new Set<string>();
+const openProjectFolders = new OpenProjectFolderQueue();
 // Keep this list aligned with the renderer and Rust validators.
 const supportedAttachmentExtensions = [
   "pdf", "docx", "xlsx", "txt", "md", "markdown", "csv", "json", "zip",
@@ -201,6 +203,23 @@ function emitRenderer(event: string, payload: JsonValue): void {
   } catch (error) {
     if (!contents.isDestroyed() && !contents.mainFrame.isDestroyed()) throw error;
   }
+}
+
+function receiveOpenProjectFolder(folderPath: string): void {
+  if (!openProjectFolders.add(folderPath)) return;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  emitRenderer("app://open-project-folders", null);
+}
+
+if (process.platform === "darwin") {
+  app.on("open-file", (event, folderPath) => {
+    event.preventDefault();
+    receiveOpenProjectFolder(folderPath);
+  });
 }
 
 function rendererContextKey(): string {
@@ -1533,6 +1552,8 @@ function registerIPC(): void {
         rendererRecovery.reset();
         setTimeout(() => { void loadApplicationRenderer(false); }, 0);
         return null;
+      case "take_open_project_folders":
+        return openProjectFolders.take();
       case "browser_view_bounds":
         browser?.setBounds(params.bounds as BrowserViewBounds);
         return null;
