@@ -24,6 +24,19 @@ export type RuntimeItemState =
   | "cancelled"
   | "failed";
 
+export type RuntimeAgentStatus = RuntimeItemState | "idle";
+
+export type RuntimeAgentActivity = {
+  id: string;
+  parentID?: string;
+  title: string;
+  role?: string;
+  model?: string;
+  status: RuntimeAgentStatus;
+  detail?: string;
+  output?: string;
+};
+
 export type RuntimeFileChange = {
   path: string;
   changeType: string;
@@ -66,6 +79,7 @@ export type RuntimeEvent = {
     diff?: string;
     tool?: RuntimeToolCall;
     plan?: RuntimePlanStep[];
+    agent?: RuntimeAgentActivity;
     terminalState?: "completed" | "cancelled" | "interrupted" | "failed";
     error?: {
       code: string;
@@ -87,6 +101,40 @@ export type ChatInteractionRequest = {
   status: string;
 };
 
+export type AgentDefinition = {
+  id: string;
+  name: string;
+  instructions: string;
+  provider: ChatProvider;
+  model: string;
+  effort?: string | null;
+  speed?: string | null;
+  colorHex: string;
+  emoji?: string | null;
+  imagePath?: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type AgentDelegation = {
+  id: string;
+  agentID: string;
+  childThreadID: string;
+  task: string;
+  status: RuntimeAgentStatus | "needs_attention";
+  output?: string;
+  detail?: string;
+  provider?: ChatProvider;
+  model?: string;
+  agentName?: string;
+  terminalState?: "completed" | "cancelled" | "interrupted" | "failed";
+  needsAttention?: string;
+  attempt?: number;
+  parentTurnID?: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
 export type ChatThread = {
   id: string;
   title: string;
@@ -100,6 +148,7 @@ export type ChatThread = {
   lastTurnID?: string | null;
   providerSessionID?: string | null;
   parentThreadID?: string;
+  delegations?: AgentDelegation[];
   attentionRevision?: number;
   readRevision?: number;
   createdAt: number;
@@ -130,6 +179,12 @@ export type RuntimeEventEnvelope = {
   projectID: string;
   threadID: string;
   event: RuntimeEvent;
+};
+
+export type AgentDelegationUpdatedEnvelope = {
+  projectID: string;
+  parentThreadID: string;
+  delegation: AgentDelegation;
 };
 
 export type TurnFinishedEnvelope = {
@@ -184,6 +239,7 @@ export type WorkspaceDocument = {
   schemaVersion: number;
   projects: ChatProject[];
   providerProfiles: ProviderProfile[];
+  agents?: AgentDefinition[];
   voice: VoiceSettings;
   [key: string]: unknown;
 };

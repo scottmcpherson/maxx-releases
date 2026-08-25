@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import type {
+  AgentDelegationUpdatedEnvelope,
   ChatThread,
   PromptAdmission,
   RuntimeEventEnvelope,
@@ -177,6 +178,17 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         if (isNewTurn || needsInteractionSnapshot) {
           scheduleReconciliation(envelope.projectID, envelope.threadID, 80);
         }
+        return;
+      }
+      if (event.event === "delegation://updated") {
+        const envelope = event.payload as AgentDelegationUpdatedEnvelope;
+        if (!envelope?.projectID || !envelope.parentThreadID || !envelope.delegation?.id) return;
+        threadStore.applyDelegation(
+          envelope.projectID,
+          envelope.parentThreadID,
+          envelope.delegation,
+        );
+        setWorkspace((current) => applyDelegationUpdate(current, envelope));
         return;
       }
       if (event.event === "turn://finished") {
@@ -498,4 +510,29 @@ export function useConnection() {
 
 function errorMessage(error: unknown) {
   return error instanceof Error && error.message ? error.message : String(error);
+}
+
+function applyDelegationUpdate(
+  workspace: WorkspaceDocument | null,
+  envelope: AgentDelegationUpdatedEnvelope,
+) {
+  if (!workspace) return workspace;
+  return {
+    ...workspace,
+    projects: workspace.projects.map((project) => project.id !== envelope.projectID ? project : {
+      ...project,
+      threads: project.threads.map((thread) => {
+        if (thread.id !== envelope.parentThreadID) return thread;
+        const delegations = thread.delegations ?? [];
+        const existing = delegations.findIndex((candidate) => candidate.id === envelope.delegation.id);
+        return {
+          ...thread,
+          delegations: existing < 0
+            ? [...delegations, envelope.delegation]
+            : delegations.map((candidate, index) => index === existing ? envelope.delegation : candidate),
+          updatedAt: Math.max(thread.updatedAt, envelope.delegation.updatedAt),
+        };
+      }),
+    }),
+  };
 }

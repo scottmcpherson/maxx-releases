@@ -5,6 +5,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Animated,
+  BackHandler,
   Easing,
   FlatList,
   Image,
@@ -63,6 +64,7 @@ import {
   activityPresentation,
   cleanAssistantText,
   mobileTimeline,
+  shouldRenderLiveTurnFooter,
   shouldRenderLiveTurn,
   type MobileActivity,
 } from "./runtime";
@@ -91,8 +93,15 @@ import { chatCreationRequest } from "./chatCreation";
 import { observedUnreadRevision } from "./readReceipt";
 import { MobileRuntimePicker, type MobileRuntimeSelection } from "./MobileRuntimePicker";
 import { AssistantMarkdown, StreamingAssistantMarkdown } from "./MarkdownMessage";
+import {
+  buildSubagentRuns,
+  isSubagentActive,
+  subagentStatusText,
+  type MobileSubagentRun,
+} from "./subagents";
 
 type Selection = { projectID: string; threadID: string };
+type SubagentSelection = Selection & { runID: string };
 type OptimisticMessage = {
   message: ChatMessage;
   baselineUserMessageIDs: ReadonlySet<string>;
@@ -160,6 +169,8 @@ export function ChatApp() {
   const [showProviderDiagnostics, setShowProviderDiagnostics] = useState(false);
   const [activeTurnByThread, setActiveTurnByThread] = useState<Record<string, string>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [subagentSelection, setSubagentSelection] = useState<SubagentSelection | null>(null);
+  const closeSubagent = useCallback(() => setSubagentSelection(null), []);
   const selectionRef = useRef(selection);
   const selectionRequestRef = useRef(0);
 
@@ -264,6 +275,7 @@ export function ChatApp() {
     void hydrateThread(projectID, threadID).then((hydratedThread) => {
       if (selectionRequestRef.current !== request) return;
       setSelection({ projectID, threadID });
+      setSubagentSelection(null);
       const observedRevision = observedUnreadRevision(catalogThread, hydratedThread);
       if (observedRevision !== null) {
         void markThreadRead(projectID, threadID, observedRevision).catch(() => undefined);
@@ -359,7 +371,12 @@ export function ChatApp() {
 
   return (
     <View style={styles.root}>
-      <View style={styles.main}>
+      <View
+        style={styles.main}
+        pointerEvents={subagentSelection ? "none" : "auto"}
+        accessibilityElementsHidden={Boolean(subagentSelection)}
+        importantForAccessibility={subagentSelection ? "no-hide-descendants" : "auto"}
+      >
         <View style={styles.chatScene}>
           {current && client ? (
             <Conversation
@@ -368,6 +385,11 @@ export function ChatApp() {
               thread={current.thread}
               headerHeight={chatHeaderHeight}
               showProviderDiagnostics={showProviderDiagnostics}
+              onOpenSubagent={(runID) => setSubagentSelection({
+                projectID: current.project.id,
+                threadID: current.thread.id,
+                runID,
+              })}
             />
           ) : (
             <EmptyChat onNew={() => void createChat()} />
@@ -405,6 +427,13 @@ export function ChatApp() {
           </View>
         </View>
       </View>
+
+      {subagentSelection ? (
+        <MobileSubagentDetailScreen
+          selection={subagentSelection}
+          onBack={closeSubagent}
+        />
+      ) : null}
 
       <Animated.View
         accessibilityViewIsModal={drawerOpen}
@@ -495,11 +524,12 @@ function ChatHeaderActions({ project, thread, pinned, onPin, onRename, onDelete,
   );
 }
 
-function Conversation({ project, thread, headerHeight, showProviderDiagnostics }: {
+function Conversation({ project, thread, headerHeight, showProviderDiagnostics, onOpenSubagent }: {
   project: ChatProject;
   thread: ChatThread;
   headerHeight: number;
   showProviderDiagnostics: boolean;
+  onOpenSubagent: (runID: string) => void;
 }) {
   const presentation = useThreadPresentation(project.id, thread.id);
   const hydratedThread = useMemo(() => presentation ? {
@@ -519,16 +549,18 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
       presentation={presentation}
       headerHeight={headerHeight}
       showProviderDiagnostics={showProviderDiagnostics}
+      onOpenSubagent={onOpenSubagent}
     />
   );
 }
 
-function LoadedConversation({ project, thread, presentation, headerHeight, showProviderDiagnostics }: {
+function LoadedConversation({ project, thread, presentation, headerHeight, showProviderDiagnostics, onOpenSubagent }: {
   project: ChatProject;
   thread: ChatThread;
   presentation: MobileThreadPresentation;
   headerHeight: number;
   showProviderDiagnostics: boolean;
+  onOpenSubagent: (runID: string) => void;
 }) {
   const { client, workspace, refreshWorkspace, applyPromptAdmission } = useConnection();
   const insets = useSafeAreaInsets();
@@ -588,7 +620,10 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
   const timelineItems = useMemo(
     () => {
       const canonical = showProviderDiagnostics
-        ? mobileTimeline(messages, thread.runtimeEvents, true)
+        ? mobileTimeline(messages, thread.runtimeEvents, true, {
+          provider: thread.provider,
+          delegations: thread.delegations,
+        })
         : presentation.timeline;
       if (!pendingOptimisticMessage) return canonical;
       return [...canonical, {
@@ -607,6 +642,11 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
     liveTurn,
     sending,
     waitingForSubmittedMessage,
+  );
+  const showLiveTurnFooter = shouldRenderLiveTurnFooter(
+    timelineItems,
+    liveTurn,
+    showLiveTurn,
   );
   const voice = useVoiceDictation(client, (text, final) => {
     if (conversationPhaseRef.current !== "idle") {
@@ -1133,12 +1173,23 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
         scrollEventThrottle={16}
         renderItem={({ item }) => item.type === "message"
           ? <MessageBubble message={item.message} />
-          : <ActivityDisclosure activity={item.activity} />}
+          : item.type === "assistantText"
+            ? (
+              <AssistantTimelineText
+                text={item.text}
+                streaming={liveTurn.active && liveTurn.turnID === item.turnID}
+              />
+            )
+            : item.type === "status"
+              ? <Text style={styles.turnStatus}>{item.text}</Text>
+          : item.type === "subagent"
+            ? <SubagentStatusRow run={item.run} onOpen={() => onOpenSubagent(item.run.displayID)} />
+            : <ActivityDisclosure activity={item.activity} />}
         ListEmptyComponent={<EmptyTranscript />}
         ListFooterComponent={(
           <View style={styles.transcriptFooter}>
-            {showLiveTurn
-              ? <LiveBubble text={liveTurn.error || liveTurn.text || "Working…"} error={!!liveTurn.error} />
+            {showLiveTurnFooter
+              ? <LiveBubble text={liveTurn.error} error={!!liveTurn.error} />
               : null}
             <View style={{ height: composerHeight + keyboardOffset + 14 }} />
             {anchorSpacerHeight > 0 ? <View style={{ height: anchorSpacerHeight }} /> : null}
@@ -1258,6 +1309,222 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
 
     </View>
   );
+}
+
+function SubagentStatusRow({ run, onOpen }: {
+  run: MobileSubagentRun;
+  onOpen: () => void;
+}) {
+  const status = subagentStatusText(run.status, run.needsAttention);
+  const alert = run.status === "failed" || Boolean(run.needsAttention);
+  return (
+    <View style={styles.subagentStatusRow}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`Open ${run.title} subagent details, ${status}`}
+        onPress={onOpen}
+        style={({ pressed }) => [styles.subagentChip, pressed && styles.subagentChipPressed]}
+      >
+        <SubagentAvatar run={run} size={18} />
+        <Text numberOfLines={1} style={styles.subagentChipName}>{run.title}</Text>
+      </Pressable>
+      <Text accessibilityRole="text" style={[styles.subagentRowStatus, alert && styles.subagentAlertStatus]}>
+        {status}
+      </Text>
+    </View>
+  );
+}
+
+function SubagentAvatar({ run, size }: { run: MobileSubagentRun; size: number }) {
+  if (run.source === "native") {
+    return (
+      <View style={[styles.nativeSubagentAvatar, { width: size, height: size, borderRadius: size / 2 }]}>
+        <SymbolView name="sparkles" size={Math.max(10, size - 5)} tintColor={colors.accent} />
+      </View>
+    );
+  }
+  return (
+    <View
+      style={[
+        styles.managedSubagentAvatar,
+        {
+          width: size,
+          height: size,
+          borderRadius: size / 2,
+          backgroundColor: run.agent?.colorHex || subagentColor(run.title),
+        },
+      ]}
+    >
+      <Text style={[styles.subagentAvatarText, { fontSize: Math.max(9, size * 0.46) }]}>
+        {run.agent?.emoji || run.title.trim().charAt(0).toUpperCase() || "A"}
+      </Text>
+    </View>
+  );
+}
+
+function MobileSubagentDetailScreen({ selection, onBack }: {
+  selection: SubagentSelection;
+  onBack: () => void;
+}) {
+  const { workspace } = useConnection();
+  const { width: windowWidth } = useWindowDimensions();
+  const transition = useRef(new Animated.Value(0)).current;
+  const closingRef = useRef(false);
+  const presentation = useThreadPresentation(selection.projectID, selection.threadID);
+  const project = workspace?.projects.find((candidate) => candidate.id === selection.projectID);
+  const catalogThread = project?.threads.find((candidate) => candidate.id === selection.threadID);
+  const thread = presentation?.thread ?? catalogThread;
+  const runs = useMemo(
+    () => thread ? buildSubagentRuns(thread, workspace?.agents ?? []) : [],
+    [thread, workspace?.agents],
+  );
+  const run = runs.find((candidate) => candidate.displayID === selection.runID);
+
+  useEffect(() => {
+    Animated.timing(transition, {
+      toValue: 1,
+      duration: 360,
+      easing: Easing.bezier(0.2, 0.8, 0.2, 1),
+      useNativeDriver: true,
+    }).start();
+    return () => transition.stopAnimation();
+  }, [transition]);
+
+  const close = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    Animated.timing(transition, {
+      toValue: 0,
+      duration: 300,
+      easing: Easing.bezier(0.4, 0, 0.6, 1),
+      useNativeDriver: true,
+    }).start(() => onBack());
+  }, [onBack, transition]);
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      close();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [close]);
+
+  const translateX = transition.interpolate({
+    inputRange: [0, 1],
+    outputRange: [windowWidth, 0],
+  });
+
+  return (
+    <Animated.View
+      style={[styles.subagentDetailScreen, { transform: [{ translateX }] }]}
+    >
+      <SafeAreaView
+        style={styles.subagentDetailSafeArea}
+        accessibilityViewIsModal
+        importantForAccessibility="yes"
+      >
+        <View style={styles.subagentDetailHeader}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Back to chat"
+            hitSlop={8}
+            onPress={close}
+            style={({ pressed }) => [styles.subagentBackButton, pressed && styles.headerActionPressed]}
+          >
+            <SymbolView name="chevron.left" size={20} weight="semibold" tintColor={colors.text} />
+          </Pressable>
+          {run ? <SubagentAvatar run={run} size={34} /> : null}
+          <View style={styles.subagentDetailTitleBlock}>
+            <Text numberOfLines={1} style={styles.subagentDetailTitle}>{run?.title || "Subagent"}</Text>
+            <Text numberOfLines={1} style={styles.subagentDetailMetadata}>
+              {run ? subagentMetadata(run) : "Loading details…"}
+            </Text>
+          </View>
+          {run ? (
+            <View style={[
+              styles.subagentDetailStatusBadge,
+              isSubagentActive(run.status) && styles.subagentActiveBadge,
+              (run.status === "failed" || run.needsAttention) && styles.subagentAlertBadge,
+            ]}>
+              <Text style={styles.subagentDetailStatusText}>
+                {subagentStatusText(run.status, run.needsAttention)}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.subagentDetailDivider} />
+        <ScrollView contentContainerStyle={styles.subagentDetailContent}>
+          {!run ? <Text style={styles.subagentEmptyText}>Loading subagent details…</Text> : (
+            <>
+              {run.task ? <Text selectable style={styles.subagentTask}>{run.task}</Text> : null}
+              {run.needsAttention ? (
+                <View style={styles.subagentAttentionCard}>
+                  <Text selectable style={styles.subagentAttentionText}>Needs attention: {run.needsAttention}</Text>
+                </View>
+              ) : null}
+              {run.attempt && run.attempt > 1 ? (
+                <Text style={styles.subagentAttempt}>Attempt {run.attempt}</Text>
+              ) : null}
+              {run.detail && run.detail !== run.task && run.detail !== run.needsAttention ? (
+                <Text selectable style={styles.subagentDetailText}>{run.detail}</Text>
+              ) : null}
+              {run.output ? <Text selectable style={styles.subagentOutput}>{run.output}</Text> : null}
+              {!run.detail && !run.output && isSubagentActive(run.status) ? (
+                <Text style={styles.subagentEmptyText}>This subagent has not produced output yet.</Text>
+              ) : null}
+              {!run.detail && !run.output && !isSubagentActive(run.status) ? (
+                <Text style={styles.subagentEmptyText}>No output was reported.</Text>
+              ) : null}
+              {run.childThreadID ? (
+                <MobileSubagentTranscript
+                  projectID={selection.projectID}
+                  threadID={run.childThreadID}
+                />
+              ) : null}
+            </>
+          )}
+        </ScrollView>
+      </SafeAreaView>
+    </Animated.View>
+  );
+}
+
+function MobileSubagentTranscript({ projectID, threadID }: Selection) {
+  const presentation = useThreadPresentation(projectID, threadID);
+  const messages = presentation?.thread.messages.filter((message) => message.role !== "system") ?? [];
+  if (!messages.length) return null;
+  return (
+    <View style={styles.subagentTranscript}>
+      <Text style={styles.subagentTranscriptLabel}>AGENT CHAT</Text>
+      {messages.map((item) => (
+        <View key={item.id} style={styles.subagentTranscriptMessage}>
+          <Text style={styles.subagentTranscriptRole}>{item.role}</Text>
+          <Text selectable style={styles.subagentTranscriptText}>{cleanAssistantText(item.content)}</Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function subagentMetadata(run: MobileSubagentRun) {
+  const source = run.source === "maxx"
+    ? `Maxx agent · ${providerLabel(run.provider)}`
+    : `Native ${providerLabel(run.provider)}`;
+  return [source, run.source === "native" ? run.role : null, run.model].filter(Boolean).join(" · ");
+}
+
+function providerLabel(provider: string) {
+  if (provider === "opencode") return "OpenCode";
+  if (provider === "openclaw") return "OpenClaw";
+  if (provider === "omp") return "OMP";
+  return `${provider.charAt(0).toUpperCase()}${provider.slice(1)}`;
+}
+
+function subagentColor(value: string) {
+  const palette = ["#4878C8", "#B05E75", "#8B65B6", "#3E8F83", "#B4763C"];
+  let hash = 0;
+  for (const character of value) hash = ((hash << 5) - hash + character.charCodeAt(0)) | 0;
+  return palette[Math.abs(hash) % palette.length];
 }
 
 function ComposerAttachmentChip({ attachment, disabled, onRemove }: {
@@ -1941,6 +2208,21 @@ const MessageBubble = memo(function MessageBubble({ message: item }: { message: 
   );
 });
 
+const AssistantTimelineText = memo(function AssistantTimelineText({ text, streaming }: {
+  text: string;
+  streaming: boolean;
+}) {
+  return (
+    <View style={[styles.messageWrap, styles.assistantWrap]}>
+      <View style={styles.assistantMessage}>
+        {streaming
+          ? <StreamingAssistantMarkdown markdown={text} />
+          : <AssistantMarkdown markdown={text} />}
+      </View>
+    </View>
+  );
+});
+
 function MessageAttachment({ attachment }: { attachment: ChatAttachment }) {
   const localPreview = (attachment as ComposerAttachment).previewUri;
   if (localPreview && attachment.mimeType.startsWith("image/")) {
@@ -2056,9 +2338,9 @@ function LiveBubble({ text, error = false }: { text: string; error?: boolean }) 
         </Text>
         {error ? (
           <Text selectable style={styles.messageText}>{text}</Text>
-        ) : (
+        ) : text ? (
           <StreamingAssistantMarkdown markdown={text} />
-        )}
+        ) : null}
       </View>
     </View>
   );
@@ -2234,6 +2516,7 @@ const styles = StyleSheet.create({
   assistantMessage: { width: "100%", paddingVertical: 4, gap: 9 },
   messageText: { color: colors.text, fontSize: 16, lineHeight: 23 },
   liveLabel: { color: colors.accent, fontSize: 10, fontWeight: "800", letterSpacing: 1 },
+  turnStatus: { color: colors.tertiary, fontSize: 12, lineHeight: 18, paddingHorizontal: 2 },
   errorLabel: { color: colors.danger },
   activityDisclosure: { width: "100%", paddingHorizontal: 2 },
   activitySummary: { minHeight: 26, flexDirection: "row", alignItems: "center", gap: 6 },
@@ -2249,6 +2532,40 @@ const styles = StyleSheet.create({
   activityFile: { minHeight: 26, flexDirection: "row", alignItems: "center", gap: 8 },
   activityFilePath: { flex: 1, color: colors.secondary, fontSize: 12, fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }) },
   activityFileKind: { color: colors.accent, fontSize: 10, textTransform: "lowercase" },
+  subagentStatusRow: { minHeight: 30, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 2 },
+  subagentChip: { maxWidth: "72%", minHeight: 28, flexDirection: "row", alignItems: "center", gap: 6, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.borderStrong, backgroundColor: "rgba(23,28,37,0.58)", paddingLeft: 5, paddingRight: 10 },
+  subagentChipPressed: { backgroundColor: colors.elevatedSoft, opacity: 0.78 },
+  subagentChipName: { color: colors.secondary, fontSize: 12, fontWeight: "600", flexShrink: 1 },
+  subagentRowStatus: { color: colors.tertiary, fontSize: 11, flexShrink: 0 },
+  subagentAlertStatus: { color: colors.danger },
+  nativeSubagentAvatar: { alignItems: "center", justifyContent: "center", backgroundColor: "rgba(120,169,255,0.12)" },
+  managedSubagentAvatar: { alignItems: "center", justifyContent: "center", overflow: "hidden" },
+  subagentAvatarText: { color: colors.text, fontWeight: "700", lineHeight: 18 },
+  subagentDetailScreen: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0, zIndex: 120, backgroundColor: colors.background, shadowColor: "#000000", shadowOpacity: 0.34, shadowRadius: 18, shadowOffset: { width: -8, height: 0 }, elevation: 24 },
+  subagentDetailSafeArea: { flex: 1, backgroundColor: colors.background },
+  subagentDetailHeader: { minHeight: 62, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12 },
+  subagentBackButton: { width: 42, height: 42, borderRadius: 21, alignItems: "center", justifyContent: "center", backgroundColor: colors.elevatedSoft, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.borderStrong },
+  subagentDetailTitleBlock: { flex: 1, minWidth: 0 },
+  subagentDetailTitle: { color: colors.text, fontSize: 16, fontWeight: "700" },
+  subagentDetailMetadata: { color: colors.tertiary, fontSize: 11, marginTop: 2 },
+  subagentDetailStatusBadge: { maxWidth: 112, minHeight: 26, borderRadius: 13, justifyContent: "center", paddingHorizontal: 9, backgroundColor: colors.elevatedSoft },
+  subagentActiveBadge: { backgroundColor: "rgba(79,143,247,0.22)" },
+  subagentAlertBadge: { backgroundColor: "rgba(255,107,115,0.16)" },
+  subagentDetailStatusText: { color: colors.secondary, fontSize: 10, fontWeight: "700", textTransform: "capitalize" },
+  subagentDetailDivider: { height: StyleSheet.hairlineWidth, backgroundColor: colors.border },
+  subagentDetailContent: { padding: 18, paddingBottom: 40, gap: 16 },
+  subagentTask: { color: colors.secondary, fontSize: 15, lineHeight: 22 },
+  subagentAttentionCard: { borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: "rgba(255,184,92,0.44)", backgroundColor: "rgba(255,184,92,0.10)", padding: 12 },
+  subagentAttentionText: { color: colors.text, fontSize: 14, lineHeight: 20 },
+  subagentAttempt: { color: colors.tertiary, fontSize: 11 },
+  subagentDetailText: { color: colors.secondary, fontSize: 14, lineHeight: 21 },
+  subagentOutput: { color: colors.text, fontSize: 15, lineHeight: 22, fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }) },
+  subagentEmptyText: { color: colors.tertiary, fontSize: 14, lineHeight: 20 },
+  subagentTranscript: { gap: 9, marginTop: 4 },
+  subagentTranscriptLabel: { color: colors.tertiary, fontSize: 10, fontWeight: "800", letterSpacing: 1 },
+  subagentTranscriptMessage: { borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, backgroundColor: "rgba(23,28,37,0.56)", padding: 11, gap: 5 },
+  subagentTranscriptRole: { color: colors.tertiary, fontSize: 10, fontWeight: "700", textTransform: "capitalize" },
+  subagentTranscriptText: { color: colors.text, fontSize: 14, lineHeight: 20 },
   bubbleImage: { width: 245, height: 180, borderRadius: 13, backgroundColor: colors.elevatedSoft },
   imagePlaceholder: { alignItems: "center", justifyContent: "center" },
   fileCard: { flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 12, padding: 10, backgroundColor: "rgba(0,0,0,0.18)" },

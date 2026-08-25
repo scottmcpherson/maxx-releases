@@ -135,4 +135,40 @@ describe("MobileThreadPresentationStore", () => {
       before.timeline.find((item) => item.type === "activity"),
     );
   });
+
+  it("continues the parent live turn while managed subagent detail updates", () => {
+    const { store } = controlledStore();
+    store.install("project", thread());
+    store.applyDelegation("project", "thread", {
+      id: "delegation",
+      agentID: "oxe",
+      childThreadID: "child",
+      task: "Inspect the app",
+      status: "running",
+      agentName: "Oxe",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+
+    store.enqueue(envelope(runtimeEvent("Still streaming", 2)));
+    store.flush();
+    store.applyDelegation("project", "thread", {
+      id: "delegation",
+      agentID: "oxe",
+      childThreadID: "child",
+      task: "Inspect the app",
+      status: "completed",
+      terminalState: "completed",
+      output: "Subagent finished",
+      agentName: "Oxe",
+      createdAt: 1,
+      updatedAt: 3,
+    });
+
+    const presentation = store.get("project", "thread");
+    expect(presentation?.liveTurn).toMatchObject({ active: true, text: "Still streaming" });
+    expect(presentation?.timeline.find((item) => item.type === "subagent")).toMatchObject({
+      run: { status: "completed", output: "Subagent finished" },
+    });
+  });
 });

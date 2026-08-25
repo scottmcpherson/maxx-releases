@@ -6,6 +6,7 @@ import {
   latestTurn,
   mobileTimeline,
   shouldRenderLiveTurn,
+  shouldRenderLiveTurnFooter,
 } from "./runtime";
 
 function event(kind: string, payload: RuntimeEvent["payload"], id = kind): RuntimeEvent {
@@ -114,6 +115,81 @@ describe("cleanAssistantText", () => {
 });
 
 describe("mobileTimeline", () => {
+  it("preserves status, text, tool, managed subagent, and later text order", () => {
+    const status = event("session.state", { detail: "Codex is working…" }, "status");
+    status.occurredAt = 1;
+    const firstText = event("assistant.text.delta", { text: "I’ll delegate to Charlie." }, "first-text");
+    firstText.occurredAt = 2;
+    const listAgents = event("tool", {
+      tool: { name: "list_agents", output: "Charlie", state: "completed" },
+    }, "list-agents");
+    listAgents.itemID = "list-agents";
+    listAgents.occurredAt = 3;
+    const startAgent = event("tool", {
+      tool: {
+        name: "start_agent",
+        input: JSON.stringify({ agentID: "charlie" }),
+        output: JSON.stringify({ id: "delegation-charlie" }),
+        state: "completed",
+      },
+    }, "start-agent");
+    startAgent.itemID = "start-agent";
+    startAgent.occurredAt = 4;
+    const laterText = event("assistant.text.delta", { text: "More text" }, "later-text");
+    laterText.occurredAt = 5;
+
+    const items = mobileTimeline([], [status, firstText, listAgents, startAgent, laterText], false, {
+      provider: "codex",
+      delegations: [{
+        id: "delegation-charlie",
+        agentID: "charlie",
+        childThreadID: "child-charlie",
+        task: "Review the codebase",
+        status: "running",
+        agentName: "Charlie",
+        parentTurnID: "turn",
+        createdAt: 40,
+        updatedAt: 40,
+      }],
+    });
+
+    expect(items.map((item) => {
+      if (item.type === "status") return `status:${item.text}`;
+      if (item.type === "assistantText") return `text:${item.text}`;
+      if (item.type === "activity") return `tool:${item.activity.event.payload.tool?.name}`;
+      if (item.type === "subagent") return `subagent:${item.run.title}`;
+      return item.id;
+    })).toEqual([
+      "status:Codex is working…",
+      "text:I’ll delegate to Charlie.",
+      "tool:list_agents",
+      "subagent:Charlie",
+      "text:More text",
+    ]);
+    expect(shouldRenderLiveTurnFooter(
+      items,
+      latestTurn([status, firstText, listAgents, startAgent, laterText]),
+      true,
+    )).toBe(false);
+  });
+
+  it("uses runtime assistant text instead of duplicating its persisted message", () => {
+    const assistantText = event("assistant.text", { text: "Canonical reply" }, "assistant-event");
+    assistantText.occurredAt = 2;
+    const items = mobileTimeline([{
+      id: "assistant-message",
+      role: "assistant",
+      content: "Canonical reply",
+      sourceEventID: "assistant-event",
+      createdAt: 3,
+    }], [assistantText]);
+
+    expect(items).toMatchObject([{
+      type: "assistantText",
+      text: "Canonical reply",
+    }]);
+  });
+
   it("interleaves tool activity between user and assistant messages", () => {
     const messages = [
       { id: "user", role: "user" as const, content: "inspect it", createdAt: 1 },
@@ -162,6 +238,67 @@ describe("mobileTimeline", () => {
       eventType: "mcpServer/startupStatus/updated",
     };
     expect(mobileTimeline([], [actionable])).toHaveLength(1);
+  });
+
+  it("keeps one live native subagent row at its launch position", () => {
+    const started = event("agent.activity", {
+      agent: { id: "explorer", title: "explore_codebase", role: "explorer", status: "running" },
+    }, "agent-started");
+    started.occurredAt = 2;
+    const warning = event("warning", { title: "Keep checking" }, "warning");
+    warning.occurredAt = 3;
+    const completed = event("agent.activity", {
+      agent: { id: "explorer", title: "explore_codebase", status: "completed", output: "Done" },
+    }, "agent-completed");
+    completed.occurredAt = 4;
+
+    const items = mobileTimeline([], [started, warning, completed], false, { provider: "codex" });
+    expect(items.map((item) => item.type)).toEqual(["subagent", "activity"]);
+    expect(items[0]).toMatchObject({
+      id: "subagent:native:explorer",
+      occurredAt: 2,
+      run: { title: "Explore codebase", status: "completed", output: "Done" },
+    });
+  });
+
+  it("replaces managed start and wait controls with a delegation chip", () => {
+    const start = event("tool", {
+      tool: {
+        name: "start_agent",
+        input: JSON.stringify({ agentID: "oxe" }),
+        output: JSON.stringify({ id: "delegation-1" }),
+        state: "completed",
+      },
+    }, "start");
+    start.itemID = "start";
+    start.occurredAt = 2;
+    const wait = event("tool", {
+      tool: { name: "wait_for_agents", state: "running" },
+    }, "wait");
+    wait.itemID = "wait";
+    wait.occurredAt = 3;
+    const delegations = [{
+      id: "delegation-1",
+      agentID: "oxe",
+      childThreadID: "child",
+      task: "Inspect the app",
+      status: "running" as const,
+      agentName: "Oxe",
+      parentTurnID: "turn",
+      createdAt: 20,
+      updatedAt: 21,
+    }];
+
+    const items = mobileTimeline([], [start, wait], false, { provider: "codex", delegations });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      type: "subagent",
+      id: "subagent:maxx:delegation-1",
+      occurredAt: 2,
+      run: { title: "Oxe", status: "running" },
+    });
+    expect(mobileTimeline([], [start, wait], true, { provider: "codex", delegations }))
+      .toHaveLength(3);
   });
 });
 

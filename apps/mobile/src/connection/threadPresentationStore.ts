@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ChatThread,
+  AgentDelegation,
   PromptAdmission,
   RuntimeEvent,
   RuntimeEventEnvelope,
@@ -78,6 +79,19 @@ function sameTimelineItem(left: MobileTimelineItem, right: MobileTimelineItem) {
   if (left.type === "message" && right.type === "message") {
     return left.message === right.message;
   }
+  if (left.type === "assistantText" && right.type === "assistantText") {
+    return left.turnID === right.turnID && left.text === right.text;
+  }
+  if (left.type === "status" && right.type === "status") {
+    return left.turnID === right.turnID && left.text === right.text;
+  }
+  if (left.type === "subagent" && right.type === "subagent") {
+    return left.run.id === right.run.id
+      && left.run.updatedAt === right.run.updatedAt
+      && left.run.status === right.run.status
+      && left.run.detail === right.run.detail
+      && left.run.output === right.run.output;
+  }
   return left.type === "activity"
     && right.type === "activity"
     && left.activity.event === right.activity.event
@@ -111,7 +125,10 @@ function buildPresentation(thread: ChatThread, revision = 0): MobileThreadPresen
   return {
     thread: normalized,
     eventIDs: new Set(runtimeEvents.map((event) => event.id)),
-    timeline: mobileTimelineFromOrderedEvents(messages, runtimeEvents),
+    timeline: mobileTimelineFromOrderedEvents(messages, runtimeEvents, false, {
+      provider: normalized.provider,
+      delegations: normalized.delegations,
+    }),
     liveTurn: latestTurnFromOrderedEvents(runtimeEvents),
     revision,
   };
@@ -144,7 +161,10 @@ function applyEvents(
     eventIDs,
     timeline: reconcileTimeline(
       current.timeline,
-      mobileTimelineFromOrderedEvents(messages, runtimeEvents),
+      mobileTimelineFromOrderedEvents(messages, runtimeEvents, false, {
+        provider: thread.provider,
+        delegations: thread.delegations,
+      }),
     ),
     liveTurn: latestTurnFromOrderedEvents(runtimeEvents),
     revision: current.revision + 1,
@@ -290,6 +310,22 @@ export class MobileThreadPresentationStore {
     this.replaceThread(key, current, thread);
   }
 
+  applyDelegation(projectID: string, threadID: string, delegation: AgentDelegation) {
+    const key = threadPresentationKey(projectID, threadID);
+    const current = this.presentations.get(key);
+    if (!current) return;
+    const delegations = current.thread.delegations ?? [];
+    const existing = delegations.findIndex((candidate) => candidate.id === delegation.id);
+    const next = existing < 0
+      ? [...delegations, delegation]
+      : delegations.map((candidate, index) => index === existing ? delegation : candidate);
+    this.replaceThread(key, current, {
+      ...current.thread,
+      delegations: next,
+      updatedAt: Math.max(current.thread.updatedAt, delegation.updatedAt),
+    });
+  }
+
   clear() {
     if (this.scheduled !== null) this.cancelFrame(this.scheduled);
     this.scheduled = null;
@@ -320,7 +356,10 @@ export class MobileThreadPresentationStore {
       thread,
       timeline: reconcileTimeline(
         current.timeline,
-        mobileTimelineFromOrderedEvents(messages, thread.runtimeEvents),
+        mobileTimelineFromOrderedEvents(messages, thread.runtimeEvents, false, {
+          provider: thread.provider,
+          delegations: thread.delegations,
+        }),
       ),
       revision: current.revision + 1,
     };
