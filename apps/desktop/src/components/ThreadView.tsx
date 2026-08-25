@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type UIEvent } from "react";
 import { createPortal } from "react-dom";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { Streamdown } from "streamdown";
@@ -250,6 +250,7 @@ export function ThreadView({
   const [surfaceError, setSurfaceError] = useState<string | null>(null);
   const [primaryTextSelection, setPrimaryTextSelection] = useState<PrimaryTextSelection | null>(null);
   const [optimisticSentMessage, setOptimisticSentMessage] = useState<OptimisticSentMessage | null>(null);
+  const [creatingFirstTurn, setCreatingFirstTurn] = useState(false);
   const [safeModeRowCount, setSafeModeRowCount] = useState(40);
 
   const projectWorkspace = useMemo(() => {
@@ -479,11 +480,11 @@ export function ThreadView({
     return <main className="flex flex-1 min-w-0 items-center justify-center gap-2 bg-background text-sm text-muted-foreground"><Spinner />Loading workspace…</main>;
   }
 
-  if (selectedThreadID && !selectedThreadHydrated) {
+  if (selectedThreadID && !selectedThreadHydrated && !creatingFirstTurn) {
     return <main className="flex flex-1 min-w-0 items-center justify-center gap-2 bg-background text-sm text-muted-foreground"><Spinner />Loading chat…</main>;
   }
 
-  if (!thread || !project) {
+  if (!thread || !project || creatingFirstTurn) {
     return (
       <NewAgentView
         projects={workspace.projects}
@@ -491,6 +492,12 @@ export function ThreadView({
         initialProjectID={selectedProjectID}
         initialHostID={selectedHostID}
         sidebarOpen={sidebarOpen}
+        onCreationStart={() => setCreatingFirstTurn(true)}
+        onCreationComplete={(created, prompt) => {
+          if (!created && prompt) setDraft(prompt);
+          setCreatingFirstTurn(false);
+          requestAnimationFrame(() => draftRef.current?.focus());
+        }}
       />
     );
   }
@@ -766,8 +773,8 @@ export function ThreadView({
             onRetry={(messageID) => void retryQueuedMessage(thread.id, messageID)}
             onRemove={(messageID) => removeQueuedMessage(thread.id, messageID)}
           />
-          <div
-            className="relative mx-auto flex w-full max-w-3xl min-h-16 flex-col gap-1 rounded-xl border border-border bg-card p-2.5 shadow-sm"
+          <ChatComposerSurface
+            className="mx-auto w-full max-w-3xl"
             onPaste={composerAttachments.onPaste}
             onDragOver={composerAttachments.onDragOver}
             onDrop={composerAttachments.onDrop}
@@ -882,7 +889,7 @@ export function ThreadView({
                 )}
               </div>
             </div>
-          </div>
+          </ChatComposerSurface>
         </footer>
         </>
         )}
@@ -1669,18 +1676,35 @@ function ScrollToBottomButton({
   );
 }
 
+function ChatComposerSurface({ className, ...props }: ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="chat-composer"
+      className={cn(
+        "relative flex min-h-16 flex-col gap-1 rounded-xl border border-border bg-card p-2.5 shadow-sm",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
 function NewAgentView({
   projects,
   remotes,
   initialProjectID,
   initialHostID,
   sidebarOpen,
+  onCreationStart,
+  onCreationComplete,
 }: {
   projects: ChatProject[];
   remotes: { host: { id: string; name: string }; workspace: WorkspaceDocument }[];
   initialProjectID: string | null;
   initialHostID: string;
   sidebarOpen: boolean;
+  onCreationStart: () => void;
+  onCreationComplete: (created: boolean, prompt?: string) => void;
 }) {
   const localWorkspace = useAppStore((state) => state.workspace);
   const profiles = localWorkspace?.providerProfiles ?? [];
@@ -1767,6 +1791,7 @@ function NewAgentView({
     const prompt = draft.trim();
     const attachmentPaths = surface === "terminal" ? [] : composerAttachments.payload.attachmentPaths;
     const attachmentIds = surface === "terminal" ? [] : composerAttachments.payload.attachmentIds;
+    onCreationStart();
     dictation.clear();
     setSending(true);
     const created = await createThreadAndSend(
@@ -1785,11 +1810,13 @@ function NewAgentView({
     setSending(false);
     if (created) composerAttachments.clear();
     else setDraft(prompt);
+    onCreationComplete(created, prompt);
     requestAnimationFrame(() => textRef.current?.focus());
   };
 
   const startConversation = async () => {
     if (!conversationReady || sending) return;
+    onCreationStart();
     setSending(true);
     const thread = await addThread(
       projectID,
@@ -1804,30 +1831,38 @@ function NewAgentView({
     if (thread) {
       composerAttachments.discard();
       requestVoiceConversation(thread.id);
+      onCreationComplete(true);
     } else {
       setSending(false);
+      onCreationComplete(false);
     }
   };
 
   return (
-    <main className="relative flex min-w-0 flex-1 flex-col bg-background">
-      <header
-        className={cn(
-          "h-[var(--titlebar-height)] shrink-0 pe-3 [-webkit-app-region:drag]",
-          sidebarOpen ? "ps-3" : "ps-[var(--collapsed-content-clearance)]",
-        )}
-        onMouseDown={beginWindowDrag}
-      >
-        {!sidebarOpen && <span className="window-sidebar-toggle-cutout" aria-hidden="true" />}
-      </header>
-      <div className="m-auto w-[min(45rem,calc(100%-3rem))] -translate-y-[3vh]">
-          <h1 data-slot="new-thread-heading" className="mb-4 text-center text-xl font-semibold tracking-tight text-foreground">
-            {selectedProject
-              ? <>What should we work on in <span className="border-b border-dotted border-muted-foreground">{projectName(selectedProject.project)}</span>?</>
-              : "What should we work on?"}
-          </h1>
+    <div className="workspace-stage flex h-full min-h-0 min-w-0 flex-1 bg-background">
+      <main className="relative flex min-w-0 flex-1 flex-col bg-background">
+        <header
+          className={cn(
+            "h-[var(--titlebar-height)] shrink-0 pe-3 [-webkit-app-region:drag]",
+            sidebarOpen ? "ps-3" : "ps-[var(--collapsed-content-clearance)]",
+          )}
+          onMouseDown={beginWindowDrag}
+        >
+          {!sidebarOpen && <span className="window-sidebar-toggle-cutout" aria-hidden="true" />}
+        </header>
+        <div className="relative min-h-0 flex-1 overflow-y-auto" data-chat-timeline-thread="new">
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 pb-[8vh]">
+            <h1 data-slot="new-thread-heading" className="text-center text-xl font-semibold tracking-tight text-foreground">
+              {selectedProject
+                ? <>What should we work on in <span className="border-b border-dotted border-muted-foreground">{projectName(selectedProject.project)}</span>?</>
+                : "What should we work on?"}
+            </h1>
+          </div>
+        </div>
+        <footer className="flex shrink-0 flex-col gap-2 px-4 pb-4">
+          {error && <Alert variant="destructive" className="mx-auto w-full max-w-3xl py-1.5"><AlertDescription className="text-xs">{error}</AlertDescription></Alert>}
           {surface === "gui" && <DictationStatus dictation={dictation} />}
-          <div className="rounded-2xl bg-card/80 shadow-xl">
+          <div className="mx-auto w-full max-w-3xl rounded-2xl bg-card/80 shadow-sm">
             <NewThreadContextBar
               projects={hosted}
               remoteHosts={remotes.map((session) => session.host)}
@@ -1845,8 +1880,8 @@ function NewAgentView({
               onAddLocalProject={() => void addLocalProject()}
               onAddRemoteProject={setAddingOnHost}
             />
-            <div
-              className="relative flex flex-col gap-1 rounded-xl border border-border bg-card p-2.5"
+            <ChatComposerSurface
+              className="shadow-none"
               onPaste={composerAttachments.onPaste}
               onDragOver={composerAttachments.onDragOver}
               onDrop={composerAttachments.onDrop}
@@ -1959,22 +1994,22 @@ function NewAgentView({
                 )}
               </div>
             </div>
-            </div>
+            </ChatComposerSurface>
           </div>
-          {error && <Alert variant="destructive" className="mt-2 py-1.5"><AlertDescription className="text-xs">{error}</AlertDescription></Alert>}
-        </div>
-      {addingOnHost && (
-        <HostFolderPicker
-          hostId={addingOnHost.id}
-          hostName={addingOnHost.name}
-          onSelect={(folder) => {
-            const hostID = addingOnHost.id;
-            setAddingOnHost(null);
-            void addProject(folder, hostID);
-          }}
-          onCancel={() => setAddingOnHost(null)}
-        />
-      )}
-    </main>
+        </footer>
+        {addingOnHost && (
+          <HostFolderPicker
+            hostId={addingOnHost.id}
+            hostName={addingOnHost.name}
+            onSelect={(folder) => {
+              const hostID = addingOnHost.id;
+              setAddingOnHost(null);
+              void addProject(folder, hostID);
+            }}
+            onCancel={() => setAddingOnHost(null)}
+          />
+        )}
+      </main>
+    </div>
   );
 }
