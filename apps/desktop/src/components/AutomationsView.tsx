@@ -14,6 +14,13 @@ import { LOCAL_HOST_ID } from "../host/session";
 import { useAppStore } from "../store/appStore";
 import { beginWindowDrag } from "../windowDrag";
 import { Icons } from "./Icons";
+import {
+  contentPageContainerClass,
+  contentPageDescriptionClass,
+  contentPageHeaderClass,
+  contentPageMainClass,
+  contentPageTitleClass,
+} from "./contentPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -332,23 +339,17 @@ export function AutomationsView() {
   };
 
   return (
-    <main className="flex min-h-0 flex-1 flex-col">
-      <header className="flex h-12 shrink-0 items-center border-b px-4" onMouseDown={beginWindowDrag}>
-        {!draft && (
-          <Button type="button" className="ml-auto" onClick={openNew}><Icons.plus data-icon="inline-start" /> New automation</Button>
-        )}
-      </header>
-
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
+    <main className={contentPageMainClass}>
+      <div className={contentPageContainerClass}>
         {draft ? (
-          <form className="mx-auto flex max-w-3xl flex-col gap-6" onSubmit={(event) => void submit(event)}>
-            <div className="flex items-start justify-between gap-4">
+          <form className="flex w-full flex-col gap-6" onSubmit={(event) => void submit(event)}>
+            <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
               <div>
-                <h1 className="text-xl font-semibold">{editingID ? "Edit automation" : "New automation"}</h1>
-                <p className="text-sm text-muted-foreground">Maxx runs schedules independently of the harness that created them.</p>
+                <h1 className={contentPageTitleClass}>{editingID ? "Edit automation" : "New automation"}</h1>
+                <p className={contentPageDescriptionClass}>Maxx runs schedules independently of the harness that created them.</p>
               </div>
               <Button type="button" variant="outline" onClick={closeEditor}>Cancel</Button>
-            </div>
+            </header>
             <FieldGroup>
               <Field>
                 <FieldLabel htmlFor="automation-name">Name</FieldLabel>
@@ -404,8 +405,14 @@ export function AutomationsView() {
             </div>
           </form>
         ) : (
-          <div className="mx-auto flex max-w-4xl flex-col gap-6">
-            <div><h1 className="text-xl font-semibold">Automations</h1><p className="text-sm text-muted-foreground">Schedule notifications and agent turns across all of your harnesses.</p></div>
+          <div className="flex w-full flex-col gap-6">
+            <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
+              <div>
+                <h1 className={contentPageTitleClass}>Automations</h1>
+                <p className={contentPageDescriptionClass}>Schedule notifications and agent turns across all of your harnesses.</p>
+              </div>
+              <Button type="button" onClick={openNew}><Icons.plus data-icon="inline-start" /> New automation</Button>
+            </header>
             {actionError && <Alert variant="destructive"><AlertDescription>{actionError}</AlertDescription></Alert>}
             {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><Spinner /> Loading automations…</div>}
             {!loading && loadError && <Alert variant="destructive"><AlertTitle>Couldn’t load automations.</AlertTitle><AlertDescription className="flex flex-wrap items-center gap-3"><small>{loadError}</small><Button type="button" variant="outline" size="sm" onClick={() => void load()}>Try again</Button></AlertDescription></Alert>}

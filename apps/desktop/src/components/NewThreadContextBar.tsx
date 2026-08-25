@@ -19,6 +19,9 @@ export interface NewThreadHostedProject {
 
 type OpenMenu = "project" | "environment" | "branch" | null;
 
+const compactMenuItemClassName = "w-full justify-start px-2 hover:bg-accent! hover:text-accent-foreground!";
+const compactRichMenuItemClassName = `${compactMenuItemClassName} h-auto min-h-7 py-0.5 text-left`;
+
 export function NewThreadContextBar({
   projects,
   remoteHosts,
@@ -181,7 +184,7 @@ export function NewThreadContextBar({
               />
               <span className="max-w-56 truncate">{selected ? projectName(selected.project) : "Choose project"}</span>
             </PopoverTrigger>
-            <PopoverContent align="start" className="w-80 p-2" role="menu" aria-label="Projects">
+            <PopoverContent align="start" className="w-80 gap-0 p-2" role="menu" aria-label="Projects">
               <Field>
                 <FieldLabel htmlFor="project-search" className="sr-only">Search projects</FieldLabel>
                 <Input
@@ -193,14 +196,14 @@ export function NewThreadContextBar({
                   onChange={(event) => setProjectSearch(event.target.value)}
                 />
               </Field>
-              <div className="mt-2 flex max-h-64 flex-col gap-1 overflow-y-auto">
+              <div className="mt-1 flex max-h-64 flex-col overflow-y-auto">
                 {filteredProjects.map((item) => {
                   const checked = item.project.id === selected?.project.id && item.hostId === selected.hostId;
                   return (
                     <Button
                       type="button"
                       variant="ghost"
-                      className="h-auto w-full justify-start gap-2 px-2 py-1.5 text-left"
+                      className={compactRichMenuItemClassName}
                       role="menuitemradio"
                       aria-checked={checked}
                       key={`${item.hostId}:${item.project.id}`}
@@ -221,14 +224,14 @@ export function NewThreadContextBar({
                 })}
                 {filteredProjects.length === 0 && <p className="px-2 py-3 text-sm text-muted-foreground">No matching projects</p>}
               </div>
-              <Separator className="my-2" />
+              <Separator className="my-1" />
               {remoteHosts.map((host) => (
-                <Button type="button" variant="ghost" className="h-auto w-full justify-start gap-2 px-2 py-1.5 text-left" role="menuitem" key={host.id} onClick={() => { onAddRemoteProject(host); setOpenMenu(null); }}>
+                <Button type="button" variant="ghost" className={compactRichMenuItemClassName} role="menuitem" key={host.id} onClick={() => { onAddRemoteProject(host); setOpenMenu(null); }}>
                   <Icons.globe data-icon="inline-start" />
                   <span className="flex flex-col text-left"><b>New remote project</b><small className="text-muted-foreground">{host.name}</small></span>
                 </Button>
               ))}
-              <Button type="button" variant="ghost" className="w-full justify-start gap-2 px-2" role="menuitem" onClick={() => { onAddLocalProject(); setOpenMenu(null); }}>
+              <Button type="button" variant="ghost" size="sm" className={compactMenuItemClassName} role="menuitem" onClick={() => { onAddLocalProject(); setOpenMenu(null); }}>
                 <Icons.plus data-icon="inline-start" />
                 <span><b>New project</b></span>
               </Button>
@@ -244,13 +247,14 @@ export function NewThreadContextBar({
               {remote ? <Icons.globe data-icon="inline-start" /> : <Icons.computer data-icon="inline-start" />}
               <span>{locationLabel}</span>
             </PopoverTrigger>
-            <PopoverContent align="start" className="w-64 p-2" role="menu" aria-label="Work in">
+            <PopoverContent align="start" className="w-64 gap-0 p-2" role="menu" aria-label="Work in">
               <p className="px-2 py-1 text-xs font-medium text-muted-foreground">Work in</p>
-              <div className="flex flex-col gap-1">
+              <div className="flex flex-col">
                 <Button
                   type="button"
                   variant="ghost"
-                  className="w-full justify-start gap-2 px-2"
+                  size="sm"
+                  className={compactMenuItemClassName}
                   role="menuitemradio"
                   aria-checked={environment === "current"}
                   onClick={() => { onEnvironmentChange("current"); setOpenMenu(null); }}
@@ -262,7 +266,8 @@ export function NewThreadContextBar({
                 <Button
                   type="button"
                   variant="ghost"
-                  className="w-full justify-start gap-2 px-2"
+                  size="sm"
+                  className={compactMenuItemClassName}
                   role="menuitemradio"
                   aria-checked={environment === "worktree"}
                   onClick={() => { onEnvironmentChange("worktree"); setOpenMenu(null); }}
@@ -284,7 +289,7 @@ export function NewThreadContextBar({
               <Icons.branch data-icon="inline-start" />
               <span className="max-w-56 truncate">{currentBranch}</span>
             </PopoverTrigger>
-            <PopoverContent align="start" className="w-80 p-2" role="menu" aria-label="Branches">
+            <PopoverContent align="start" className="w-80 gap-0 p-2" role="menu" aria-label="Branches">
               <Field>
                 <FieldLabel htmlFor="branch-search" className="sr-only">Search branches</FieldLabel>
                 <Input
@@ -296,13 +301,14 @@ export function NewThreadContextBar({
                   onChange={(event) => setBranchSearch(event.target.value)}
                 />
               </Field>
-              <p className="mt-2 px-2 py-1 text-xs font-medium text-muted-foreground">Branches</p>
-              <div className="flex max-h-56 flex-col gap-1 overflow-y-auto">
+              <p className="mt-1 px-2 py-1 text-xs font-medium text-muted-foreground">Branches</p>
+              <div className="flex max-h-56 flex-col overflow-y-auto">
                   {filteredBranches.map((branch) => (
                     <Button
                       type="button"
                       variant="ghost"
-                      className="w-full justify-start gap-2 px-2"
+                      size="sm"
+                      className={compactMenuItemClassName}
                       role="menuitemradio"
                       aria-checked={branch === branches.current}
                       key={branch}
@@ -317,7 +323,7 @@ export function NewThreadContextBar({
                   {filteredBranches.length === 0 && <p className="px-2 py-3 text-sm text-muted-foreground">No matching branches</p>}
               </div>
               {gitError && <p className="px-2 py-2 text-sm text-destructive" role="alert">{gitError}</p>}
-              <Separator className="my-2" />
+              <Separator className="my-1" />
                 {creatingBranch ? (
                   <form className="flex items-center gap-2" onSubmit={(event) => { event.preventDefault(); void createBranch(); }}>
                     <Input
@@ -331,7 +337,7 @@ export function NewThreadContextBar({
                     <Button type="submit" size="sm" disabled={!newBranch.trim() || gitBusy}>Create</Button>
                   </form>
                 ) : (
-                  <Button type="button" variant="ghost" className="w-full justify-start gap-2 px-2" role="menuitem" onClick={() => setCreatingBranch(true)}>
+                  <Button type="button" variant="ghost" size="sm" className={compactMenuItemClassName} role="menuitem" onClick={() => setCreatingBranch(true)}>
                     <Icons.plus data-icon="inline-start" />
                     <span><b>Create and checkout new branch…</b></span>
                   </Button>

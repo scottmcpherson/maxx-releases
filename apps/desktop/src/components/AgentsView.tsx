@@ -15,6 +15,13 @@ import { AGENT_COLORS, AgentAvatar } from "./AgentAvatar";
 import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
 import { RuntimePicker } from "./RuntimePicker";
+import {
+  contentPageContainerClass,
+  contentPageDescriptionClass,
+  contentPageHeaderClass,
+  contentPageMainClass,
+  contentPageTitleClass,
+} from "./contentPage";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -65,7 +72,6 @@ export function AgentsView() {
   const workspace = useAppStore((state) => state.workspace);
   const saveAgents = useAppStore((state) => state.saveAgents);
   const setAgentsOpen = useAppStore((state) => state.setAgentsOpen);
-  const sidebarOpen = useAppStore((state) => state.sidebarOpen);
   const agents = useMemo(() => workspace?.agents ?? [], [workspace]);
 
   // A selected ID opens the shared create/edit dialog over the grid.
@@ -241,107 +247,96 @@ export function AgentsView() {
   const inDetail = !!draft && (isNew || !!selectedID);
 
   return (
-    <main className="flex min-h-0 flex-1 flex-col">
-      {/* Same job as settings-titlebar: window drag + traffic-light clearance.
-          Page identity lives in the content header (Settings pattern). */}
-      <header
-        className="flex h-12 shrink-0 items-center border-b px-4"
-        onMouseDown={beginWindowDrag}
-      >
-        {!sidebarOpen && <span className="w-8" aria-hidden="true" />}
-      </header>
-
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
-        <div className="mx-auto flex max-w-5xl flex-col gap-6">
-          <header>
-            <div>
-              <h1 className="text-xl font-semibold">Agents</h1>
-              <p className="max-w-2xl text-sm text-muted-foreground">
-                Preconfigured personas with pinned instructions and a harness/model. Mention one in
-                a prompt to let the current harness coordinate with it, or use “/chat @Charlie …”
-                to open a direct side-panel chat.
-              </p>
-            </div>
-          </header>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {agents.map((agent) => {
-              const threads = threadCounts.get(agent.id) ?? 0;
-              return (
-                <div key={agent.id} className="relative h-56 min-w-0">
-                  <Button
-                    type="button"
-                    variant="card"
-                    className="h-full w-full min-w-0 flex-col items-stretch justify-start gap-4 overflow-hidden whitespace-normal p-5 text-left"
-                    onClick={() => {
-                      setIsNew(false);
-                      setSelectedID(agent.id);
-                    }}
-                  >
-                    <span className="flex min-w-0 items-center gap-3 pr-8">
-                      <AgentAvatar
-                        name={agent.name}
-                        colorHex={agent.colorHex}
-                        emoji={agent.emoji}
-                        imagePath={agent.imagePath}
-                        size={48}
-                      />
-                      <span className="min-w-0 flex-1 truncate text-base font-medium">
-                        {agent.name}
-                      </span>
-                    </span>
-                    <span className="line-clamp-3 min-w-0 break-words text-sm leading-relaxed text-muted-foreground">
-                      {agent.instructions.trim() || "No instructions added."}
-                    </span>
-                    <span className="mt-auto flex w-full min-w-0 items-center gap-3 text-xs text-muted-foreground">
-                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <ProviderIcon provider={agent.provider} size={12} />
-                        <span className="truncate">
-                          {providerDisplayName(agent.provider)}
-                          {agent.model && agent.model.toLowerCase() !== "default"
-                            ? ` · ${agent.model}`
-                            : ""}
-                        </span>
-                      </span>
-                      <span className="shrink-0">
-                        {threads === 0
-                          ? "Not used yet"
-                          : threads === 1
-                            ? "1 thread"
-                            : `${threads} threads`}
-                      </span>
-                    </span>
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    className="absolute top-3 right-3 text-muted-foreground hover:text-foreground"
-                    aria-label={`Actions for ${agent.name}`}
-                    title={`Actions for ${agent.name}`}
-                    onClick={(event) => openAgentMenu(event, agent.id)}
-                  >
-                    <Icons.moreVertical />
-                  </Button>
-                </div>
-              );
-            })}
-            <Button
-              type="button"
-              variant="outline"
-              className="h-auto min-h-56 flex-col items-center justify-center gap-3 border-dashed p-5"
-              onClick={startNew}
-            >
-              <span className="flex size-10 items-center justify-center rounded-full bg-muted">
-                <Icons.plus />
-              </span>
-              <span className="text-base font-medium">New agent</span>
-              <span className="text-center text-sm text-muted-foreground">
-                {agents.length === 0
-                  ? "Create your first agent persona."
-                  : "Add another persona."}
-              </span>
-            </Button>
+    <main className={contentPageMainClass}>
+      <div className={contentPageContainerClass}>
+        <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
+          <div>
+            <h1 className={contentPageTitleClass}>Agents</h1>
+            <p className={contentPageDescriptionClass}>
+              Preconfigured personas with pinned instructions and a harness/model. Mention one in
+              a prompt to let the current harness coordinate with it, or use “/chat @Charlie …”
+              to open a direct side-panel chat.
+            </p>
           </div>
+        </header>
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          {agents.map((agent) => {
+            const threads = threadCounts.get(agent.id) ?? 0;
+            return (
+              <div key={agent.id} className="relative h-56 min-w-0">
+                <Button
+                  type="button"
+                  variant="card"
+                  className="h-full w-full min-w-0 flex-col items-stretch justify-start gap-4 overflow-hidden whitespace-normal p-5 text-left"
+                  onClick={() => {
+                    setIsNew(false);
+                    setSelectedID(agent.id);
+                  }}
+                >
+                  <span className="flex min-w-0 items-center gap-3 pr-8">
+                    <AgentAvatar
+                      name={agent.name}
+                      colorHex={agent.colorHex}
+                      emoji={agent.emoji}
+                      imagePath={agent.imagePath}
+                      size={48}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-base font-medium">
+                      {agent.name}
+                    </span>
+                  </span>
+                  <span className="line-clamp-3 min-w-0 break-words text-sm leading-relaxed text-muted-foreground">
+                    {agent.instructions.trim() || "No instructions added."}
+                  </span>
+                  <span className="mt-auto flex w-full min-w-0 items-center gap-3 text-xs text-muted-foreground">
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <ProviderIcon provider={agent.provider} size={12} />
+                      <span className="truncate">
+                        {providerDisplayName(agent.provider)}
+                        {agent.model && agent.model.toLowerCase() !== "default"
+                          ? ` · ${agent.model}`
+                          : ""}
+                      </span>
+                    </span>
+                    <span className="shrink-0">
+                      {threads === 0
+                        ? "Not used yet"
+                        : threads === 1
+                          ? "1 thread"
+                          : `${threads} threads`}
+                    </span>
+                  </span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="absolute top-3 right-3 text-muted-foreground hover:text-foreground"
+                  aria-label={`Actions for ${agent.name}`}
+                  title={`Actions for ${agent.name}`}
+                  onClick={(event) => openAgentMenu(event, agent.id)}
+                >
+                  <Icons.moreVertical />
+                </Button>
+              </div>
+            );
+          })}
+          <Button
+            type="button"
+            variant="outline"
+            className="h-auto min-h-56 flex-col items-center justify-center gap-3 border-dashed p-5"
+            onClick={startNew}
+          >
+            <span className="flex size-10 items-center justify-center rounded-full bg-muted">
+              <Icons.plus />
+            </span>
+            <span className="text-base font-medium">New agent</span>
+            <span className="text-center text-sm text-muted-foreground">
+              {agents.length === 0
+                ? "Create your first agent persona."
+                : "Add another persona."}
+            </span>
+          </Button>
         </div>
       </div>
 

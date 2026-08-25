@@ -535,7 +535,6 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   border-radius: 0 6px 6px 0;
   background: var(--sidebar-row-hover-bg);
   opacity: 0; pointer-events: none;
-  transition: opacity .1s;
 }
 .thread-row:hover .thread-time { display: none; }
 .thread-row:hover .thread-actions,

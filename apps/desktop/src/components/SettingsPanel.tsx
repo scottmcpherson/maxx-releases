@@ -43,6 +43,13 @@ import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
 import { ProviderSettingsRow } from "./ProviderSettingsRow";
 import { RuntimePicker } from "./RuntimePicker";
+import {
+  contentPageContainerClass,
+  contentPageDescriptionClass,
+  contentPageHeaderClass,
+  contentPageMainClass,
+  contentPageTitleClass,
+} from "./contentPage";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -92,9 +99,6 @@ const settingsPickerRowClass = "grid grid-cols-1 items-center gap-3 border-b bor
 const settingsCardClass = "block shrink-0 py-0";
 const settingsInlineAlertClass = "rounded-none border-0";
 const settingsRowCopyClass = "flex min-w-0 flex-1 flex-col gap-1 [&_strong]:font-medium [&_small]:text-xs [&_small]:leading-relaxed [&_small]:text-muted-foreground [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5";
-const settingsPageTitleClass = "text-xl font-semibold tracking-tight";
-const settingsPageDescriptionClass = "max-w-2xl text-sm leading-relaxed text-muted-foreground";
-const settingsPageHeaderClass = "flex items-start justify-between gap-4";
 type PairingDeviceMode = Extract<AccessPreset, "mobile" | "full">;
 
 function normalizePairingCodeInput(value: string): string {
@@ -253,10 +257,10 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
       case "providers":
         return (
           <>
-            <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+            <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
               <div>
-                <h1 className={settingsPageTitleClass}>Providers</h1>
-                <p className={settingsPageDescriptionClass}>Choose the command-line agents Maxx can run in a thread. Changes apply immediately.</p>
+                <h1 className={contentPageTitleClass}>Providers</h1>
+                <p className={contentPageDescriptionClass}>Choose the command-line agents Maxx can run in a thread. Changes apply immediately.</p>
               </div>
             </header>
 
@@ -368,10 +372,10 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
       case "keyboardShortcuts":
         return (
           <>
-            <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+            <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
               <div>
-                <h1 className={settingsPageTitleClass}>Keyboard Shortcuts</h1>
-                <p className={settingsPageDescriptionClass}>Customize how you move around Maxx.</p>
+                <h1 className={contentPageTitleClass}>Keyboard Shortcuts</h1>
+                <p className={contentPageDescriptionClass}>Customize how you move around Maxx.</p>
               </div>
             </header>
 
@@ -397,11 +401,8 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
   };
 
   return (
-    <main
-      ref={scrollContainerRef}
-      className="@container flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto overscroll-contain bg-background p-6 [overflow-anchor:none] *:shrink-0"
-    >
-      <div className="mx-auto flex w-full max-w-[var(--content-max-width)] shrink-0 flex-col gap-6">
+    <main ref={scrollContainerRef} className={contentPageMainClass}>
+      <div className={contentPageContainerClass}>
         {sectionBody()}
       </div>
     </main>
@@ -436,10 +437,10 @@ function BrowserSettingsSection() {
 
   return (
     <>
-      <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+      <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
         <div>
-          <h1 className={settingsPageTitleClass}>Browser</h1>
-          <p className={settingsPageDescriptionClass}>Manage agent access to the built-in browser.</p>
+          <h1 className={contentPageTitleClass}>Browser</h1>
+          <p className={contentPageDescriptionClass}>Manage agent access to the built-in browser.</p>
         </div>
       </header>
 
@@ -554,10 +555,10 @@ function ComputerUseSettingsSection() {
 
   return (
     <>
-      <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+      <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
         <div>
-          <h1 className={settingsPageTitleClass}>Computer Use</h1>
-          <p className={settingsPageDescriptionClass}>Give every enabled agent native desktop control through Maxx’s built-in Cua runtime. No per-chat setup is required.</p>
+          <h1 className={contentPageTitleClass}>Computer Use</h1>
+          <p className={contentPageDescriptionClass}>Give every enabled agent native desktop control through Maxx’s built-in Cua runtime. No per-chat setup is required.</p>
         </div>
       </header>
 
@@ -675,10 +676,10 @@ function ExperimentalSettingsSection() {
 
   return (
     <>
-      <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+      <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
         <div>
-          <h1 className={settingsPageTitleClass}>Experimental</h1>
-          <p className={settingsPageDescriptionClass}>Try features that are still being refined. They may change in future builds.</p>
+          <h1 className={contentPageTitleClass}>Experimental</h1>
+          <p className={contentPageDescriptionClass}>Try features that are still being refined. They may change in future builds.</p>
         </div>
       </header>
 
@@ -871,10 +872,10 @@ function ConnectionsSettingsSection() {
 
   return (
     <>
-      <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+      <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
         <div>
-          <h1 className={settingsPageTitleClass}>Connections</h1>
-          <p className={settingsPageDescriptionClass}>
+          <h1 className={contentPageTitleClass}>Connections</h1>
+          <p className={contentPageDescriptionClass}>
             This computer keeps its own projects and chats. Another Maxx can connect over Tailscale
             and work in this workspace without merging the two.
           </p>
@@ -1502,10 +1503,10 @@ function VoiceSettingsSection() {
 
   return (
     <>
-      <header className={settingsPageHeaderClass} onMouseDown={beginWindowDrag}>
+      <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
         <div>
-          <h1 className={settingsPageTitleClass}>Voice</h1>
-          <p className={settingsPageDescriptionClass}>
+          <h1 className={contentPageTitleClass}>Voice</h1>
+          <p className={contentPageDescriptionClass}>
             Keep capture and playback on this computer while speech processing runs on the selected
             provider and host. Dictation and hands-free Conversation are both available from every
             GUI composer when their services are configured.
