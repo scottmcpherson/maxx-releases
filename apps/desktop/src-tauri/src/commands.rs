@@ -3,6 +3,7 @@
 
 use crate::engine::runtime::ActiveTurnInfo;
 use crate::engine::{SteerRequest, TurnRequest};
+use crate::events::{emit, EventSink};
 use crate::state::{
     apply_spoken_prefix_to_thread, find_thread, sanitize_voice_spoken_text, AppState,
 };
@@ -16,6 +17,37 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub const CHATS_PROJECT_ID: Uuid = Uuid::from_u128(1);
+
+#[derive(Serialize)]
+pub struct WorkspaceCatalogChangedEnvelope {
+    #[serde(rename = "projectID")]
+    project_id: Uuid,
+    #[serde(rename = "threadID")]
+    thread_id: Uuid,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ThreadReadStateEnvelope {
+    #[serde(rename = "projectID")]
+    pub project_id: Uuid,
+    #[serde(rename = "threadID")]
+    pub thread_id: Uuid,
+    #[serde(rename = "attentionRevision")]
+    pub attention_revision: u64,
+    #[serde(rename = "readRevision")]
+    pub read_revision: u64,
+}
+
+fn emit_workspace_catalog_changed(events: &dyn EventSink, project_id: Uuid, thread_id: Uuid) {
+    emit(
+        events,
+        "workspace://catalog-changed",
+        &WorkspaceCatalogChangedEnvelope {
+            project_id,
+            thread_id,
+        },
+    );
+}
 
 fn insert_projectless_chat(
     workspace: &mut WorkspaceDocument,
@@ -47,6 +79,40 @@ pub async fn workspace_snapshot(state: Arc<AppState>) -> Result<WorkspaceDocumen
 /// Transcript content remains backend-owned until a thread is opened.
 pub async fn workspace_catalog(state: Arc<AppState>) -> Result<WorkspaceDocument, String> {
     Ok(state.workspace.lock().await.catalog_snapshot())
+}
+
+pub async fn mark_thread_read(
+    state: Arc<AppState>,
+    project_id: Uuid,
+    thread_id: Uuid,
+    observed_revision: u64,
+) -> Result<ThreadReadStateEnvelope, String> {
+    let (changed, read_state) = {
+        let mut workspace = state.workspace.lock().await;
+        let attention_thread_id = find_thread(&mut workspace, project_id, thread_id)
+            .ok_or("Unknown thread")?
+            .parent_thread_id
+            .unwrap_or(thread_id);
+        let thread = find_thread(&mut workspace, project_id, attention_thread_id)
+            .ok_or("Unknown attention thread")?;
+        let changed = thread.mark_read_through(observed_revision);
+        let read_state = ThreadReadStateEnvelope {
+            project_id,
+            thread_id: attention_thread_id,
+            attention_revision: thread.attention_revision,
+            read_revision: thread.read_revision,
+        };
+        (changed, read_state)
+    };
+    if changed {
+        state.save().await;
+        emit(
+            state.events.as_ref(),
+            "thread://read-state-changed",
+            &read_state,
+        );
+    }
+    Ok(read_state)
 }
 
 pub async fn thread_snapshot(
@@ -177,6 +243,7 @@ pub async fn add_chat(
         insert_projectless_chat(&mut workspace, &folder_path, thread.clone());
     }
     state.save().await;
+    emit_workspace_catalog_changed(state.events.as_ref(), CHATS_PROJECT_ID, thread.id);
     Ok(thread)
 }
 
@@ -198,6 +265,7 @@ pub async fn add_thread(
         project.threads.push(thread.clone());
     }
     state.save().await;
+    emit_workspace_catalog_changed(state.events.as_ref(), project_id, thread.id);
     Ok(thread)
 }
 
@@ -348,6 +416,7 @@ pub async fn add_thread_with_runtime(
         project.threads.push(thread.clone());
     }
     state.save().await;
+    emit_workspace_catalog_changed(state.events.as_ref(), project_id, thread.id);
     Ok(thread)
 }
 
@@ -1785,6 +1854,40 @@ pub async fn provider_health(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct RecordingEventSink {
+        events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl EventSink for RecordingEventSink {
+        fn emit_value(&self, event: &str, payload: serde_json::Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), payload));
+        }
+    }
+
+    #[test]
+    fn chat_creation_announces_the_changed_workspace_catalog() {
+        let events = RecordingEventSink::default();
+        let project_id = Uuid::new_v4();
+        let thread_id = Uuid::new_v4();
+
+        emit_workspace_catalog_changed(&events, project_id, thread_id);
+
+        assert_eq!(
+            events.events.lock().unwrap().as_slice(),
+            [(
+                "workspace://catalog-changed".to_string(),
+                serde_json::json!({
+                    "projectID": project_id,
+                    "threadID": thread_id,
+                }),
+            )]
+        );
+    }
 
     #[test]
     fn projectless_chats_share_one_non_project_owner() {

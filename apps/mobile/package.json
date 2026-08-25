@@ -8,7 +8,8 @@
     "ios": "node ../../script/mobile.mjs ios",
     "prebuild": "expo prebuild",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:chat-performance": "vitest run src/connection/mobileChatPerformance.test.ts"
   },
   "dependencies": {
     "@expo/ui": "~57.0.12",
@@ -46,6 +47,7 @@
     "react-native-worklets": "0.10.1"
   },
   "devDependencies": {
+    "@types/node": "^26.2.0",
     "@types/react": "~19.2.2",
     "typescript": "~6.0.3",
     "vitest": "^4.1.10"

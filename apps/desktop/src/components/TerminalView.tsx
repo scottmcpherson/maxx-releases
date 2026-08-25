@@ -12,6 +12,7 @@ import type { ChatProject, ChatThread, TerminalStatus } from "../contract/types"
 import { ipc } from "../ipc";
 import { decodeBase64Chunks, writeTerminalBatch } from "../terminalStream";
 import { createTerminalEmulator, encodeTerminalInput, terminalArchive } from "../terminalEmulator";
+import { TerminalPromptScrollAnchor } from "../terminalPromptScrollAnchor";
 import { Icons } from "./Icons";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -31,6 +32,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, {
   const containerRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const promptScrollAnchorRef = useRef<TerminalPromptScrollAnchor | null>(null);
   const cursorRef = useRef(0);
   const inputQueueRef = useRef(Promise.resolve());
   const startingRef = useRef(false);
@@ -79,14 +81,21 @@ export const TerminalView = forwardRef<TerminalViewHandle, {
     const { terminal, fit } = createTerminalEmulator(container);
     terminalRef.current = terminal;
     fitRef.current = fit;
+    const promptScrollAnchor = new TerminalPromptScrollAnchor(terminal);
+    promptScrollAnchorRef.current = promptScrollAnchor;
     const frame = requestAnimationFrame(() => fit.fit());
     const input = terminal.onData((data) => {
+      promptScrollAnchor.handleInput(data);
       const encoded = encodeTerminalInput(data);
       inputQueueRef.current = inputQueueRef.current
         .then(() => ipc.terminalInput(thread.id, encoded, hostID))
         .catch((cause) => setError(String(cause)));
     });
+    const key = terminal.onKey(({ domEvent }) => {
+      if (domEvent.key !== "Enter") promptScrollAnchor.handleUserInteraction();
+    });
     const resize = new ResizeObserver(() => {
+      promptScrollAnchor.handleUserInteraction();
       try {
         fit.fit();
         if (terminal.rows > 1 && terminal.cols > 1) {
@@ -101,9 +110,12 @@ export const TerminalView = forwardRef<TerminalViewHandle, {
       cancelAnimationFrame(frame);
       resize.disconnect();
       input.dispose();
+      key.dispose();
+      promptScrollAnchor.dispose();
       terminal.dispose();
       terminalRef.current = null;
       fitRef.current = null;
+      promptScrollAnchorRef.current = null;
     };
   }, [hostID, thread.id]);
 
@@ -125,7 +137,15 @@ export const TerminalView = forwardRef<TerminalViewHandle, {
             encoded.unshift(btoa("\r\n\x1b[33m[Older terminal output was evicted.]\x1b[0m\r\n"));
           }
           const terminal = terminalRef.current;
-          if (terminal) await writeTerminalBatch(terminal, decodeBase64Chunks(encoded));
+          const promptScrollAnchor = promptScrollAnchorRef.current;
+          if (terminal) {
+            promptScrollAnchor?.beginOutput();
+            try {
+              await writeTerminalBatch(terminal, decodeBase64Chunks(encoded));
+            } finally {
+              promptScrollAnchor?.endOutput();
+            }
+          }
           if (cancelled) return;
           cursorRef.current = read.cursor;
           setStatus((current) => current ? { ...current, state: read.state, cursor: read.cursor } : current);

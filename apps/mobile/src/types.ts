@@ -97,9 +97,27 @@ export type ChatThread = {
   messages: ChatMessage[];
   runtimeEvents: RuntimeEvent[];
   interactionRequests?: ChatInteractionRequest[];
+  lastTurnID?: string | null;
+  providerSessionID?: string | null;
   parentThreadID?: string;
+  attentionRevision?: number;
+  readRevision?: number;
   createdAt: number;
   updatedAt: number;
+};
+
+export type PromptAdmission = {
+  turnID: string;
+  messages: ChatMessage[];
+  updatedAt: number;
+};
+
+export type ThreadReconciliation = {
+  messages: ChatMessage[];
+  updatedAt: number;
+  lastTurnID?: string | null;
+  providerSessionID?: string | null;
+  interactionRequests: ChatInteractionRequest[];
 };
 
 export type ActiveTurnRecord = {
@@ -119,6 +137,15 @@ export type TurnFinishedEnvelope = {
   threadID: string;
   turnID: string;
   terminalState?: "completed" | "cancelled" | "interrupted" | "failed";
+  attentionThreadID?: string;
+  attentionRevision?: number;
+};
+
+export type ThreadReadStateEnvelope = {
+  projectID: string;
+  threadID: string;
+  attentionRevision: number;
+  readRevision: number;
 };
 
 export type ChatProject = {

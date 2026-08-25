@@ -61,6 +61,8 @@ impl AccessPreset {
 pub fn required_capability(method: &str) -> Option<Capability> {
     match method {
         "workspace_snapshot"
+        | "workspace_catalog"
+        | "thread_snapshot"
         | "thread_reconciliation"
         | "active_turns"
         | "git_status"
@@ -85,6 +87,7 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         | "add_thread_with_runtime"
         | "remove_thread"
         | "update_thread"
+        | "mark_thread_read"
         | "upload_media"
         | "discard_media"
         | "authorize_attachment_previews" => Some(Capability::WorkspaceWrite),
@@ -157,6 +160,14 @@ mod tests {
             Some(Capability::WorkspaceRead)
         );
         assert_eq!(
+            required_capability("workspace_catalog"),
+            Some(Capability::WorkspaceRead)
+        );
+        assert_eq!(
+            required_capability("thread_snapshot"),
+            Some(Capability::WorkspaceRead)
+        );
+        assert_eq!(
             required_capability("browser_ui_navigate"),
             Some(Capability::BrowserControl)
         );
@@ -203,6 +214,10 @@ mod tests {
         );
         assert_eq!(
             required_capability("git_push"),
+            Some(Capability::WorkspaceWrite)
+        );
+        assert_eq!(
+            required_capability("mark_thread_read"),
             Some(Capability::WorkspaceWrite)
         );
         assert_eq!(

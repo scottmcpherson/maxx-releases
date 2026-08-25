@@ -9,6 +9,8 @@ test("the primary checkout keeps the familiar development ports and app identiti
   const instance = deriveDevInstance("/repo/maxx", { primary: true, label: "main" });
   assert.equal(instance.rendererPort, 1420);
   assert.equal(instance.metroPort, 8081);
+  assert.equal(instance.desktopName, "Maxx - main");
+  assert.match(instance.desktopBundleID, /^com\.maxx\.desktop\.dev\.w[0-9a-f]{8}$/u);
   assert.equal(instance.mobileBundleID, "com.maxx.mobile");
   assert.equal(instance.mobileScheme, "maxx-mobile");
   assert.equal(instance.previewName, "Maxx Preview");
@@ -27,6 +29,8 @@ test("linked worktrees receive stable isolated ports and native app identities",
   assert.notEqual(first.rendererPort, second.rendererPort);
   assert.notEqual(first.metroPort, second.metroPort);
   assert.notEqual(first.listenPort, second.listenPort);
+  assert.equal(first.desktopName, "Maxx - maxx-feature one");
+  assert.match(first.desktopBundleID, /^com\.maxx\.desktop\.dev\.w[0-9a-f]{8}$/u);
   assert.match(first.mobileBundleID, /^com\.maxx\.mobile\.dev\.w[0-9a-f]{8}$/u);
   assert.match(first.mobileScheme, /^maxx-mobile-w[0-9a-f]{8}$/u);
   assert.match(first.previewBundleID, /^com\.maxx\.preview\.w[0-9a-f]{8}$/u);

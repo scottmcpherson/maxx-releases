@@ -10,6 +10,7 @@ const instance = loadDevInstance(root);
 const environment = devInstanceEnvironment(instance, {
   ...process.env,
   NODE_OPTIONS: [process.env.NODE_OPTIONS, "--dns-result-order=ipv4first"].filter(Boolean).join(" "),
+  RCT_METRO_PORT: String(instance.metroPort),
 });
 const action = process.argv[2];
 const forwardedArguments = process.argv.slice(3);
@@ -45,7 +46,7 @@ async function main() {
       return;
     case "ios":
       await runExpo(["prebuild", "--platform", "ios", "--no-install"], "Preparing the iOS worktree variant");
-      await runExpo(["run:ios", "--no-bundler", "--port", String(instance.metroPort), ...forwardedArguments], "Building the iOS worktree variant");
+      await runExpo(["run:ios", "--no-bundler", ...forwardedArguments], "Building the iOS worktree variant");
       return;
     case "config":
       await runExpo(["config", "--json"], "Reading the mobile worktree identity");

@@ -31,9 +31,10 @@
     "mobile:identity": "node script/mobile.mjs identity",
     "mobile:typecheck": "pnpm --dir apps/mobile typecheck",
     "mobile:test": "pnpm --dir apps/mobile test",
+    "mobile:test:chat-performance": "pnpm --dir apps/mobile test:chat-performance",
     "electron:compile": "pnpm --dir apps/desktop electron:compile",
     "preview": "pnpm --dir apps/desktop preview",
     "test": "pnpm --dir apps/desktop test && pnpm --dir apps/mobile test && pnpm test:dev-instance",
-    "test:dev-instance": "node --test script/dev_instance.node-test.mjs"
+    "test:dev-instance": "node --test script/*.node-test.mjs"
   }
 }

@@ -330,6 +330,15 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
         }
         "workspace_snapshot" => value(crate::commands::workspace_snapshot(state.app.clone()).await),
         "workspace_catalog" => value(crate::commands::workspace_catalog(state.app.clone()).await),
+        "mark_thread_read" => value(
+            crate::commands::mark_thread_read(
+                state.app.clone(),
+                required(&params, "projectId")?,
+                required(&params, "threadId")?,
+                required(&params, "observedRevision")?,
+            )
+            .await,
+        ),
         "thread_snapshot" => value(
             crate::commands::thread_snapshot(
                 state.app.clone(),
@@ -1087,6 +1096,14 @@ fn emit_remote_event_to_renderer(
     }));
 }
 
+fn emit_host_status_changed_to_renderer(outbound: &mpsc::UnboundedSender<Value>) {
+    let _ = outbound.send(json!({
+        "type":"event",
+        "event":"host://status-changed",
+        "payload":{}
+    }));
+}
+
 async fn browser_operation(
     browser: &Arc<BrowserRuntime>,
     operation: BrowserOperation,
@@ -1152,8 +1169,8 @@ mod tests {
         emit_remote_event_to_renderer(
             &outbound,
             "remote-a",
-            "runtime://event",
-            json!({"threadID":"thread-a"}),
+            "thread://read-state-changed",
+            json!({"threadID":"thread-a","attentionRevision":3,"readRevision":3}),
         );
         assert_eq!(
             receiver.try_recv().unwrap(),
@@ -1162,9 +1179,24 @@ mod tests {
                 "event":"host://event",
                 "payload":{
                     "hostId":"remote-a",
-                    "event":"runtime://event",
-                    "payload":{"threadID":"thread-a"}
+                    "event":"thread://read-state-changed",
+                    "payload":{"threadID":"thread-a","attentionRevision":3,"readRevision":3}
                 }
+            })
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn host_status_changes_are_renderer_events() {
+        let (outbound, mut receiver) = mpsc::unbounded_channel();
+        emit_host_status_changed_to_renderer(&outbound);
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            json!({
+                "type":"event",
+                "event":"host://status-changed",
+                "payload":{}
             })
         );
         assert!(receiver.try_recv().is_err());
@@ -1224,6 +1256,18 @@ async fn run_async() -> Result<(), String> {
         hosts,
         outbound: outbound.clone(),
         host_supervisors: Mutex::new(HashMap::new()),
+    });
+    let mut host_status_changes = state.hosts.subscribe_status_changes();
+    let host_status_outbound = outbound.clone();
+    tokio::spawn(async move {
+        loop {
+            match host_status_changes.recv().await {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    emit_host_status_changed_to_renderer(&host_status_outbound);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
     });
     for host_id in state.hosts.remembered_ids() {
         ensure_host_supervisor(state.clone(), host_id).await;

@@ -1,7 +1,7 @@
 const APPLE_EPOCH_OFFSET = 978_307_200;
 
-export function relativeTime(appleSeconds: number): string {
-  const seconds = Math.max(0, Date.now() / 1000 - (appleSeconds + APPLE_EPOCH_OFFSET));
+export function relativeTime(appleSeconds: number, now = Date.now()): string {
+  const seconds = Math.max(0, now / 1000 - (appleSeconds + APPLE_EPOCH_OFFSET));
   if (seconds < 60) return "now";
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m`;

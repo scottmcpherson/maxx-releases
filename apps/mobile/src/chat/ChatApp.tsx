@@ -26,16 +26,15 @@ import {
 } from "react-native";
 import Svg, { Circle } from "react-native-svg";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
-import { useConnection } from "../connection/ConnectionProvider";
+import { useConnection, useThreadPresentation } from "../connection/ConnectionProvider";
+import type { MobileThreadPresentation } from "../connection/threadPresentationStore";
 import { GlassButton, GlassPill } from "../components/GlassButton";
 import { GlassSurface } from "../components/GlassSurface";
 import {
   loadPinnedThreadIDs,
   loadShowProviderDiagnostics,
-  loadUnseenThreadIDs,
   savePinnedThreadIDs,
   saveShowProviderDiagnostics,
-  saveUnseenThreadIDs,
 } from "../connection/secureStore";
 import { colors, spacing } from "../theme";
 import {
@@ -43,8 +42,10 @@ import {
   projectName,
   type ActiveTurnRecord,
   type ChatAttachment,
+  type ChatMessage,
   type ChatProject,
   type ChatThread,
+  type PromptAdmission,
   type RuntimeEventEnvelope,
   type TurnFinishedEnvelope,
 } from "../types";
@@ -57,17 +58,17 @@ import {
   type ComposerAttachment,
 } from "./attachments";
 import { canPreviewAsNativeImage } from "./attachmentTypes";
+import { scheduleMobileMediaLoad } from "./mediaLoadQueue";
 import {
   activityPresentation,
   cleanAssistantText,
-  latestTurn,
   mobileTimeline,
   shouldRenderLiveTurn,
   type MobileActivity,
 } from "./runtime";
 import {
   attentionThreads,
-  unseenTargetForFinishedTurn,
+  unseenThreadIDs,
   withStickyAttention,
   type AttentionReason,
   type StickyAttention,
@@ -87,10 +88,15 @@ import {
 } from "./composerVoice";
 import { MobileTtsPlayer } from "./mobileTts";
 import { chatCreationRequest } from "./chatCreation";
+import { observedUnreadRevision } from "./readReceipt";
 import { MobileRuntimePicker, type MobileRuntimeSelection } from "./MobileRuntimePicker";
 import { AssistantMarkdown, StreamingAssistantMarkdown } from "./MarkdownMessage";
 
 type Selection = { projectID: string; threadID: string };
+type OptimisticMessage = {
+  message: ChatMessage;
+  baselineUserMessageIDs: ReadonlySet<string>;
+};
 
 const HEADER_FADE_HEIGHT = 34;
 const SIDEBAR_FOOTER_FADE_HEIGHT = 132;
@@ -135,31 +141,37 @@ function SidebarMenuGlyph() {
 }
 
 export function ChatApp() {
-  const { workspace, client, state, refreshWorkspace, reconnect, forget } = useConnection();
+  const {
+    workspace,
+    client,
+    state,
+    refreshWorkspace,
+    hydrateThread,
+    markThreadRead,
+    reconnect,
+    forget,
+  } = useConnection();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const drawer = useRef(new Animated.Value(0)).current;
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [pinned, setPinned] = useState<string[]>([]);
-  const [unseen, setUnseen] = useState<string[]>([]);
   const [showProviderDiagnostics, setShowProviderDiagnostics] = useState(false);
   const [activeTurnByThread, setActiveTurnByThread] = useState<Record<string, string>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const workspaceRef = useRef(workspace);
   const selectionRef = useRef(selection);
+  const selectionRequestRef = useRef(0);
 
   const threads = useMemo(() => flattenThreads(workspace?.projects || []), [workspace]);
-  useEffect(() => { workspaceRef.current = workspace; }, [workspace]);
+  const unseen = useMemo(() => [...unseenThreadIDs(workspace)], [workspace]);
   useEffect(() => { selectionRef.current = selection; }, [selection]);
   useEffect(() => {
     void Promise.all([
       loadPinnedThreadIDs(),
-      loadUnseenThreadIDs(),
       loadShowProviderDiagnostics(),
-    ]).then(([savedPinned, savedUnseen, savedShowProviderDiagnostics]) => {
+    ]).then(([savedPinned, savedShowProviderDiagnostics]) => {
       setPinned(savedPinned);
-      setUnseen(savedUnseen);
       setShowProviderDiagnostics(savedShowProviderDiagnostics);
     });
   }, []);
@@ -169,23 +181,16 @@ export function ChatApp() {
     if (first) setSelection({ projectID: first.project.id, threadID: first.thread.id });
   }, [selection, threads]);
 
-  const updateUnseen = useCallback((update: (current: string[]) => string[]) => {
-    setUnseen((current) => {
-      const next = update(current);
-      if (next === current) return current;
-      void saveUnseenThreadIDs(next);
-      return next;
-    });
-  }, []);
-
   useEffect(() => {
-    if (!workspace) return;
-    const liveThreadIDs = new Set(threads.map((item) => item.thread.id));
-    updateUnseen((current) => {
-      const next = current.filter((threadID) => liveThreadIDs.has(threadID));
-      return next.length === current.length ? current : next;
-    });
-  }, [threads, updateUnseen, workspace]);
+    if (!client || !selection) return;
+    const selected = threads.find((item) => item.project.id === selection.projectID
+      && item.thread.id === selection.threadID);
+    const observedRevision = observedUnreadRevision(selected?.thread);
+    if (observedRevision !== null) {
+      void markThreadRead(selection.projectID, selection.threadID, observedRevision)
+        .catch(() => undefined);
+    }
+  }, [client, markThreadRead, selection, threads]);
 
   useEffect(() => {
     if (!client) {
@@ -203,7 +208,9 @@ export function ChatApp() {
       if (hostEvent.event === "runtime://event") {
         const envelope = hostEvent.payload as RuntimeEventEnvelope;
         if (!envelope?.threadID || !envelope.event?.turnID) return;
-        setActiveTurnByThread((current) => ({ ...current, [envelope.threadID]: envelope.event.turnID }));
+        setActiveTurnByThread((current) => current[envelope.threadID] === envelope.event.turnID
+          ? current
+          : { ...current, [envelope.threadID]: envelope.event.turnID });
       }
       if (hostEvent.event === "turn://finished") {
         const envelope = hostEvent.payload as TurnFinishedEnvelope;
@@ -214,13 +221,16 @@ export function ChatApp() {
           delete next[envelope.threadID];
           return next;
         });
-        const targetID = unseenTargetForFinishedTurn(
-          workspaceRef.current,
-          envelope,
-          selectionRef.current?.threadID || null,
-        );
-        if (targetID) {
-          updateUnseen((current) => current.includes(targetID) ? current : [...current, targetID]);
+        const attentionThreadID = envelope.attentionThreadID;
+        const attentionRevision = envelope.attentionRevision;
+        if (typeof attentionThreadID === "string"
+          && attentionThreadID === selectionRef.current?.threadID
+          && typeof attentionRevision === "number") {
+          void markThreadRead(
+            envelope.projectID,
+            attentionThreadID,
+            attentionRevision,
+          ).catch(() => undefined);
         }
       }
     });
@@ -228,7 +238,7 @@ export function ChatApp() {
       disposed = true;
       unsubscribe();
     };
-  }, [client, updateUnseen]);
+  }, [client, markThreadRead]);
 
   const current = selection
     ? threads.find((item) => item.project.id === selection.projectID && item.thread.id === selection.threadID)
@@ -246,12 +256,23 @@ export function ChatApp() {
   }, [drawer]);
 
   const select = (projectID: string, threadID: string) => {
-    updateUnseen((current) => {
-      const next = current.filter((id) => id !== threadID);
-      return next.length === current.length ? current : next;
-    });
-    setSelection({ projectID, threadID });
     setOpen(false);
+    const request = selectionRequestRef.current + 1;
+    selectionRequestRef.current = request;
+    const catalogThread = threads.find((item) => item.project.id === projectID
+      && item.thread.id === threadID)?.thread;
+    void hydrateThread(projectID, threadID).then((hydratedThread) => {
+      if (selectionRequestRef.current !== request) return;
+      setSelection({ projectID, threadID });
+      const observedRevision = observedUnreadRevision(catalogThread, hydratedThread);
+      if (observedRevision !== null) {
+        void markThreadRead(projectID, threadID, observedRevision).catch(() => undefined);
+      }
+    }).catch((cause) => {
+      if (selectionRequestRef.current === request) {
+        Alert.alert("Couldn’t open chat", message(cause));
+      }
+    });
   };
 
   const createChat = async (projectID = CHATS_PROJECT_ID) => {
@@ -327,10 +348,6 @@ export function ChatApp() {
         setPinned(nextPinned);
         await savePinnedThreadIDs(nextPinned);
       }
-      updateUnseen((current) => {
-        const next = current.filter((id) => id !== threadID);
-        return next.length === current.length ? current : next;
-      });
       await refreshWorkspace();
     } catch (cause) {
       Alert.alert("Couldn’t delete chat", message(cause));
@@ -484,13 +501,43 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
   headerHeight: number;
   showProviderDiagnostics: boolean;
 }) {
-  const { client, workspace, refreshWorkspace } = useConnection();
+  const presentation = useThreadPresentation(project.id, thread.id);
+  const hydratedThread = useMemo(() => presentation ? {
+    ...presentation.thread,
+    title: thread.title,
+    provider: thread.provider,
+    model: thread.model,
+    effort: thread.effort,
+    speed: thread.speed,
+    updatedAt: Math.max(thread.updatedAt, presentation.thread.updatedAt),
+  } : null, [presentation, thread]);
+  if (!presentation || !hydratedThread) return <ConversationLoading />;
+  return (
+    <LoadedConversation
+      project={project}
+      thread={hydratedThread}
+      presentation={presentation}
+      headerHeight={headerHeight}
+      showProviderDiagnostics={showProviderDiagnostics}
+    />
+  );
+}
+
+function LoadedConversation({ project, thread, presentation, headerHeight, showProviderDiagnostics }: {
+  project: ChatProject;
+  thread: ChatThread;
+  presentation: MobileThreadPresentation;
+  headerHeight: number;
+  showProviderDiagnostics: boolean;
+}) {
+  const { client, workspace, refreshWorkspace, applyPromptAdmission } = useConnection();
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const [sending, setSending] = useState(false);
+  const [optimisticMessage, setOptimisticMessage] = useState<OptimisticMessage | null>(null);
   const [uploading, setUploading] = useState(false);
   const [runtimeUpdating, setRuntimeUpdating] = useState(false);
   const [composerHeight, setComposerHeight] = useState(insets.bottom + 66);
@@ -527,11 +574,33 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
   const dictationAvailable = sttIsAvailable(voiceSettings);
   const conversationAvailable = conversationIsAvailable(voiceSettings);
   const messages = useMemo(() => thread.messages.filter((item) => item.role !== "system"), [thread.messages]);
+  const optimisticPersisted = useMemo(() => optimisticMessage ? messages.some((message) => (
+    message.role === "user"
+    && !optimisticMessage.baselineUserMessageIDs.has(message.id)
+    && message.content === optimisticMessage.message.content
+  )) : false, [messages, optimisticMessage]);
+  const pendingOptimisticMessage = optimisticMessage && !optimisticPersisted
+    ? optimisticMessage.message
+    : null;
+  useEffect(() => {
+    if (optimisticPersisted) setOptimisticMessage(null);
+  }, [optimisticPersisted]);
   const timelineItems = useMemo(
-    () => mobileTimeline(messages, thread.runtimeEvents, showProviderDiagnostics),
-    [messages, showProviderDiagnostics, thread.runtimeEvents],
+    () => {
+      const canonical = showProviderDiagnostics
+        ? mobileTimeline(messages, thread.runtimeEvents, true)
+        : presentation.timeline;
+      if (!pendingOptimisticMessage) return canonical;
+      return [...canonical, {
+        type: "message" as const,
+        id: `message:${pendingOptimisticMessage.id}`,
+        occurredAt: pendingOptimisticMessage.createdAt,
+        message: pendingOptimisticMessage,
+      }].sort((left, right) => left.occurredAt - right.occurredAt || left.id.localeCompare(right.id));
+    },
+    [messages, pendingOptimisticMessage, presentation.timeline, showProviderDiagnostics, thread.runtimeEvents],
   );
-  const liveTurn = latestTurn(thread.runtimeEvents);
+  const liveTurn = presentation.liveTurn;
   const waitingForSubmittedMessage = pendingAnchorBaselineRef.current !== null;
   const showLiveTurn = shouldRenderLiveTurn(
     messages,
@@ -624,6 +693,7 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
   useEffect(() => {
     setDraft("");
     setAttachments([]);
+    setOptimisticMessage(null);
     clearTurnAnchor();
     followBottomRef.current = true;
     setShowScrollToBottom(false);
@@ -673,9 +743,12 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
   useEffect(() => {
     const baseline = pendingAnchorBaselineRef.current;
     if (!baseline) return;
-    const messageIndex = firstNewUserMessageIndex(messages, baseline);
+    const visibleMessages = timelineItems
+      .filter((item) => item.type === "message")
+      .map((item) => item.message);
+    const messageIndex = firstNewUserMessageIndex(visibleMessages, baseline);
     if (messageIndex < 0) return;
-    const messageID = messages[messageIndex].id;
+    const messageID = visibleMessages[messageIndex].id;
     const index = timelineItems.findIndex((item) => item.type === "message" && item.message.id === messageID);
     if (index < 0) return;
     const spacerHeight = turnAnchorSpacerHeight(
@@ -702,7 +775,7 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
         scrollToMessageTop(index, true);
       });
     });
-  }, [composerHeight, headerHeight, keyboardOffset, messages, scrollToMessageTop, timelineItems, windowHeight]);
+  }, [composerHeight, headerHeight, keyboardOffset, scrollToMessageTop, timelineItems, windowHeight]);
 
   const addAttachment = async (kind: AttachmentChoice) => {
     if (!client) return;
@@ -749,9 +822,25 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
     Keyboard.dismiss();
     dictatedBaseRef.current = "";
     setDraft("");
+    const optimisticID = `mobile-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setOptimisticMessage({
+      message: {
+        id: optimisticID,
+        role: "user",
+        content: prompt,
+        attachments: [...attachmentsRef.current],
+        createdAt: Math.max(
+          thread.updatedAt,
+          ...timelineItems.map((item) => item.occurredAt),
+        ) + 0.001,
+      },
+      baselineUserMessageIDs: new Set(
+        messages.filter((message) => message.role === "user").map((message) => message.id),
+      ),
+    });
     setSending(true);
     try {
-      await client.request("send_prompt", {
+      const admission = await client.request<PromptAdmission>("send_prompt", {
         projectId: project.id,
         threadId: thread.id,
         prompt,
@@ -760,10 +849,12 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
         annotations: [],
         textSelections: [],
       });
+      applyPromptAdmission(project.id, thread.id, admission);
       attachmentsRef.current = [];
       setAttachments([]);
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch (cause) {
+      setOptimisticMessage((current) => current?.message.id === optimisticID ? null : current);
       clearTurnAnchor();
       scrollToBottom(false);
       setDraft(prompt);
@@ -802,7 +893,7 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
     );
     setConversationPhase("waiting");
     try {
-      await client.request("send_prompt", {
+      const admission = await client.request<PromptAdmission>("send_prompt", {
         projectId: project.id,
         threadId: thread.id,
         prompt,
@@ -811,6 +902,7 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
         annotations: [],
         textSelections: [],
       });
+      applyPromptAdmission(project.id, thread.id, admission);
       if (generation === conversationGenerationRef.current) {
         void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       }
@@ -821,7 +913,7 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
       Alert.alert("Voice message not sent", message(cause));
       await endConversation();
     }
-  }, [clearTurnAnchor, client, endConversation, messages, prepareTurnAnchor, project.id, scrollToBottom, setConversationPhase, thread.id]);
+  }, [applyPromptAdmission, clearTurnAnchor, client, endConversation, messages, prepareTurnAnchor, project.id, scrollToBottom, setConversationPhase, thread.id]);
 
   conversationFinalRef.current = (text) => { void submitConversationTranscript(text); };
 
@@ -948,6 +1040,10 @@ function Conversation({ project, thread, headerHeight, showProviderDiagnostics }
         ref={listRef}
         data={timelineItems}
         keyExtractor={(item) => item.id}
+        initialNumToRender={10}
+        maxToRenderPerBatch={8}
+        updateCellsBatchingPeriod={32}
+        windowSize={7}
         style={styles.transcriptList}
         contentContainerStyle={[
           timelineItems.length ? styles.transcript : styles.emptyTranscript,
@@ -1846,6 +1942,10 @@ const MessageBubble = memo(function MessageBubble({ message: item }: { message: 
 });
 
 function MessageAttachment({ attachment }: { attachment: ChatAttachment }) {
+  const localPreview = (attachment as ComposerAttachment).previewUri;
+  if (localPreview && attachment.mimeType.startsWith("image/")) {
+    return <Image source={{ uri: localPreview }} style={styles.bubbleImage} resizeMode="cover" />;
+  }
   return canPreviewAsNativeImage(attachment.mimeType)
     ? <RemoteAttachmentImage attachment={attachment} />
     : <View style={styles.fileCard}><SymbolView name={attachmentSymbol(attachment.mimeType)} size={18} tintColor={colors.accent} /><Text numberOfLines={1} style={styles.fileName}>{attachment.displayName}</Text></View>;
@@ -1929,12 +2029,18 @@ function RemoteAttachmentImage({ attachment }: { attachment: ChatAttachment }) {
   useEffect(() => {
     if (!client) return;
     let cancelled = false;
-    void client.request<{ mimeType: string; dataBase64: string }>("read_media", { attachmentId: attachment.id })
+    const load = scheduleMobileMediaLoad(() => (
+      client.request<{ mimeType: string; dataBase64: string }>("read_media", { attachmentId: attachment.id })
+    ));
+    void load.promise
       .then((content) => {
         if (!cancelled) setSource(`data:${content.mimeType};base64,${content.dataBase64}`);
       })
       .catch(() => undefined);
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      load.cancel();
+    };
   }, [attachment.id, client]);
   return source
     ? <Image source={{ uri: source }} style={styles.bubbleImage} resizeMode="cover" />
@@ -1960,6 +2066,14 @@ function LiveBubble({ text, error = false }: { text: string; error?: boolean }) 
 
 function EmptyTranscript() {
   return <View style={styles.emptyState}><SymbolView name="sparkles" size={44} tintColor={colors.accent} /><Text style={styles.emptyTitle}>What are we building?</Text><Text style={styles.emptyBody}>Send a message, speak, or attach a file. Maxx continues the same chats and projects you use on desktop.</Text></View>;
+}
+
+function ConversationLoading() {
+  return (
+    <View accessibilityLabel="Loading chat" style={styles.emptyState}>
+      <Text style={styles.emptyBody}>Loading chat…</Text>
+    </View>
+  );
 }
 
 function EmptyChat({ onNew }: { onNew: () => void }) {

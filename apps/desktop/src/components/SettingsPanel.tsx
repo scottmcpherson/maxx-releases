@@ -738,6 +738,21 @@ function ConnectionsSettingsSection() {
   }, [refreshHostStatus]);
 
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void ipc.onHostStatusChanged(() => {
+      if (!disposed) void refreshHostStatus();
+    }).then((remove) => {
+      if (disposed) remove();
+      else unlisten = remove;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshHostStatus]);
+
+  useEffect(() => {
     if (!hostStatus?.pairing) return;
     const delay = Math.max(0, hostStatus.pairing.expiresAt * 1000 - Date.now() + 250);
     const timer = window.setTimeout(() => void refreshHostStatus(), delay);

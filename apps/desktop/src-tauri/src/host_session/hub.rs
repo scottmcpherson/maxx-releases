@@ -16,11 +16,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 
 struct HubAuthenticator {
     pairing: Arc<PairingManager>,
     peers: Arc<PeerStore>,
+    status_changes: broadcast::Sender<()>,
 }
 
 impl HostAuthenticator for HubAuthenticator {
@@ -54,6 +55,7 @@ impl HostAuthenticator for HubAuthenticator {
                     &credential_hash,
                     capabilities.clone(),
                 )?;
+                let _ = self.status_changes.send(());
                 Ok(AuthenticatedPeer {
                     id: peer_id.to_string(),
                     name: peer_name.to_string(),
@@ -76,6 +78,7 @@ pub struct HostHub {
     remotes: Mutex<HashMap<String, Arc<HostClient>>>,
     connection_errors: Mutex<HashMap<String, String>>,
     workspace_cache: Arc<RemoteWorkspaceCache>,
+    status_changes: broadcast::Sender<()>,
 }
 
 impl Default for HostHub {
@@ -150,6 +153,7 @@ impl HostHub {
         workspace_cache: Arc<RemoteWorkspaceCache>,
         listen_port: u16,
     ) -> Self {
+        let (status_changes, _) = broadcast::channel(16);
         Self {
             identity,
             peers,
@@ -162,6 +166,7 @@ impl HostHub {
             remotes: Mutex::new(HashMap::new()),
             connection_errors: Mutex::new(HashMap::new()),
             workspace_cache,
+            status_changes,
         }
     }
 
@@ -259,6 +264,7 @@ impl HostHub {
         let authenticator = Arc::new(HubAuthenticator {
             pairing: self.pairing.clone(),
             peers: self.peers.clone(),
+            status_changes: self.status_changes.clone(),
         });
         let handle = listen_host(
             address,
@@ -454,6 +460,10 @@ impl HostHub {
         self.client(host_id).await.ok()
     }
 
+    pub fn subscribe_status_changes(&self) -> broadcast::Receiver<()> {
+        self.status_changes.subscribe()
+    }
+
     pub fn is_local(&self, host_id: &str) -> bool {
         host_id.is_empty() || host_id == LOCAL_HOST_ID || self.identity.id == host_id
     }
@@ -545,4 +555,43 @@ async fn revoke_remote_pairing(client: &HostClient) {
         client.request("host_forget_peer", Value::Null),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::credential_hash;
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn successful_incoming_pairing_notifies_status_subscribers() {
+        let root = std::env::temp_dir().join(format!("maxx-host-status-{}", Uuid::new_v4()));
+        let pairing = Arc::new(PairingManager::default());
+        let peers = Arc::new(PeerStore::load(root.join("peers.json")));
+        let (status_changes, _) = broadcast::channel(4);
+        let mut changes = status_changes.subscribe();
+        let authenticator = HubAuthenticator {
+            pairing: pairing.clone(),
+            peers: peers.clone(),
+            status_changes,
+        };
+        let invitation = pairing.create(AccessPreset::Mobile).unwrap();
+
+        authenticator
+            .authenticate(
+                "127.0.0.1:7422".parse().unwrap(),
+                "iphone-id",
+                "Scott's iPhone",
+                AuthRequest::Pairing {
+                    code: invitation.code,
+                    credential_hash: credential_hash("device-credential"),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(changes.try_recv(), Ok(()));
+        assert_eq!(peers.paired_devices()[0].id, "iphone-id");
+        fs::remove_dir_all(root).unwrap();
+    }
 }

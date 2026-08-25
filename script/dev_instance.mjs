@@ -45,6 +45,8 @@ export function deriveDevInstance(root, { primary, label }) {
     rendererURL: `http://localhost:${rendererPort}`,
     metroPort,
     listenPort,
+    desktopName: `Maxx - ${displayLabel}`,
+    desktopBundleID: `com.maxx.desktop.dev.${id}`,
     mobileName: primary ? "Maxx Mobile" : `Maxx Mobile - ${displayLabel}`,
     mobileBundleID: primary ? "com.maxx.mobile" : `com.maxx.mobile.dev.${id}`,
     mobileScheme: primary ? "maxx-mobile" : `maxx-mobile-${id}`,

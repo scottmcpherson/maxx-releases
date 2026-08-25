@@ -152,6 +152,10 @@ try {
   remoteID = connected.id;
   assert(connected.connected === true, "client did not report a connected environment");
   assert(connected.capabilities.includes("workspace-read"), "standard pairing omitted workspace read access");
+  await waitFor(
+    async () => host.events.some((message) => message.event === "host://status-changed"),
+    "host did not notify the renderer after accepting a paired device",
+  );
   const snapshot = await client.request("workspace_snapshot", { hostId: remoteID });
   assert(Array.isArray(snapshot.projects), "remote workspace request did not cross the sidecar bridge");
   await expectRejected(
@@ -222,6 +226,7 @@ try {
     ok: true,
     protocolVersion: finalHost.protocolVersion,
     pairingConsumed: true,
+    hostStatusEvent: true,
     keychainReconnect: true,
     clientRestartRecovery: true,
     reconnectEvent: true,

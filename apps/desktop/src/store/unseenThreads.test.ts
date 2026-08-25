@@ -1,15 +1,13 @@
-import { beforeAll, describe, expect, it } from "vitest";
-import {
-  clearThreadUnseen,
-  loadUnseenThreadIDs,
-  markThreadUnseen,
-  persistUnseenThreadIDs,
-  pruneUnseenThreads,
-  unseenTargetForFinishedTurn,
-} from "./unseenThreads";
-import type { UnseenThreadMap } from "./unseenThreads";
-import { ChatThread, DEFAULT_COMPUTER_USE_SETTINGS, TurnFinishedEnvelope, WorkspaceDocument } from "../contract/types";
+import { describe, expect, it } from "vitest";
+import type { ChatThread, WorkspaceDocument } from "../contract/types";
+import { DEFAULT_COMPUTER_USE_SETTINGS } from "../contract/types";
 import { DEFAULT_VOICE_SETTINGS } from "../voice/types";
+import {
+  applyThreadAttentionState,
+  applyThreadReadState,
+  isThreadUnseen,
+  unseenThreadsFromWorkspaces,
+} from "./unseenThreads";
 
 function thread(overrides: Partial<ChatThread> & Pick<ChatThread, "id">): ChatThread {
   return {
@@ -36,127 +34,59 @@ function workspace(threads: ChatThread[]): WorkspaceDocument {
   };
 }
 
-function finished(overrides: Partial<TurnFinishedEnvelope> = {}): TurnFinishedEnvelope {
-  return {
-    projectID: "project-1",
-    threadID: "thread-1",
-    turnID: "turn-1",
-    terminalState: "completed",
-    ...overrides,
-  };
-}
-
-describe("markThreadUnseen / clearThreadUnseen", () => {
-  it("adds and removes marks immutably", () => {
-    const empty: UnseenThreadMap = {};
-    const marked = markThreadUnseen(empty, "t1");
-    expect(marked).toEqual({ t1: true });
-    expect(empty).toEqual({});
-    const cleared = clearThreadUnseen(marked, "t1");
-    expect(cleared).toEqual({});
-    expect(marked).toEqual({ t1: true });
-  });
-
-  it("returns the same instance when nothing changes", () => {
-    const marked = markThreadUnseen({}, "t1");
-    expect(markThreadUnseen(marked, "t1")).toBe(marked);
-    expect(clearThreadUnseen(marked, "other")).toBe(marked);
-  });
-});
-
-describe("unseenTargetForFinishedTurn", () => {
-  it("marks a background thread when another thread is selected", () => {
-    const ws = workspace([thread({ id: "thread-1" }), thread({ id: "thread-2" })]);
-    expect(unseenTargetForFinishedTurn(ws, finished(), "thread-2")).toBe("thread-1");
-  });
-
-  it("does not mark the thread the user is viewing", () => {
-    const ws = workspace([thread({ id: "thread-1" })]);
-    expect(unseenTargetForFinishedTurn(ws, finished(), "thread-1")).toBeNull();
-  });
-
-  it("rolls a side-thread completion up to its parent row", () => {
-    const ws = workspace([
-      thread({ id: "parent" }),
-      thread({ id: "side", parentThreadID: "parent", anchorMessageID: "m1" }),
-    ]);
-    expect(
-      unseenTargetForFinishedTurn(ws, finished({ threadID: "side" }), "elsewhere"),
-    ).toBe("parent");
-  });
-
-  it("skips side-thread completions while the parent is being viewed", () => {
-    const ws = workspace([
-      thread({ id: "parent" }),
-      thread({ id: "side", parentThreadID: "parent", anchorMessageID: "m1" }),
-    ]);
-    expect(
-      unseenTargetForFinishedTurn(ws, finished({ threadID: "side" }), "parent"),
-    ).toBeNull();
-  });
-
-  it("ignores user-initiated stops", () => {
-    const ws = workspace([thread({ id: "thread-1" })]);
-    expect(
-      unseenTargetForFinishedTurn(ws, finished({ terminalState: "cancelled" }), null),
-    ).toBeNull();
-    expect(
-      unseenTargetForFinishedTurn(ws, finished({ terminalState: "interrupted" }), null),
-    ).toBeNull();
-  });
-
-  it("still marks failed turns — a background failure is worth seeing", () => {
-    const ws = workspace([thread({ id: "thread-1" })]);
-    expect(
-      unseenTargetForFinishedTurn(ws, finished({ terminalState: "failed" }), "other"),
-    ).toBe("thread-1");
-  });
-
-  it("falls back to the envelope thread when the workspace has not caught up", () => {
-    expect(unseenTargetForFinishedTurn(null, finished(), "other")).toBe("thread-1");
-  });
-});
-
-describe("pruneUnseenThreads", () => {
-  it("drops marks for deleted threads and keeps live ones", () => {
-    const ws = workspace([thread({ id: "alive" })]);
-    expect(pruneUnseenThreads({ alive: true, deleted: true }, ws)).toEqual({ alive: true });
-  });
-
-  it("returns the same instance when nothing is stale", () => {
-    const ws = workspace([thread({ id: "alive" })]);
-    const unseen: UnseenThreadMap = { alive: true };
-    expect(pruneUnseenThreads(unseen, ws)).toBe(unseen);
-    expect(pruneUnseenThreads(unseen, null)).toBe(unseen);
-  });
-});
-
-describe("load / persist round trip", () => {
-  // Tests run in node; the module only touches window.localStorage at call time.
-  beforeAll(() => {
-    const store = new Map<string, string>();
-    Object.assign(globalThis, {
-      window: {
-        localStorage: {
-          getItem: (key: string) => store.get(key) ?? null,
-          setItem: (key: string, value: string) => void store.set(key, value),
-          removeItem: (key: string) => void store.delete(key),
-        },
-      },
+describe("host-owned unread state", () => {
+  it("derives dots from attention revisions and ignores side-thread rows", () => {
+    const unread = thread({ id: "unread", attentionRevision: 3, readRevision: 2 });
+    const read = thread({ id: "read", attentionRevision: 4, readRevision: 4 });
+    const side = thread({
+      id: "side",
+      parentThreadID: "unread",
+      attentionRevision: 9,
+      readRevision: 0,
     });
+
+    expect(isThreadUnseen(unread)).toBe(true);
+    expect(isThreadUnseen(read)).toBe(false);
+    expect(unseenThreadsFromWorkspaces([workspace([unread, read, side])])).toEqual({ unread: true });
   });
 
-  it("restores what was persisted and ignores garbage", () => {
-    persistUnseenThreadIDs({ t1: true, t2: true });
-    expect(loadUnseenThreadIDs()).toEqual({ t1: true, t2: true });
+  it("applies completion revisions monotonically", () => {
+    const initial = workspace([thread({ id: "thread-1", attentionRevision: 2, readRevision: 1 })]);
+    const advanced = applyThreadAttentionState(initial, "project-1", "thread-1", 3)!;
+    const stale = applyThreadAttentionState(advanced, "project-1", "thread-1", 2)!;
 
-    window.localStorage.setItem("maxx.sidebar.unseen-threads", "not json");
-    expect(loadUnseenThreadIDs()).toEqual({});
+    expect(advanced.projects[0].threads[0]).toMatchObject({
+      attentionRevision: 3,
+      readRevision: 1,
+    });
+    expect(stale).toBe(advanced);
+  });
 
-    window.localStorage.setItem("maxx.sidebar.unseen-threads", JSON.stringify({ t1: true }));
-    expect(loadUnseenThreadIDs()).toEqual({});
+  it("does not let a stale read acknowledgement clear a newer completion", () => {
+    const initial = workspace([thread({ id: "thread-1", attentionRevision: 5, readRevision: 2 })]);
+    const staleRead = applyThreadReadState(initial, {
+      projectID: "project-1",
+      threadID: "thread-1",
+      attentionRevision: 5,
+      readRevision: 4,
+    })!;
 
-    window.localStorage.removeItem("maxx.sidebar.unseen-threads");
-    expect(loadUnseenThreadIDs()).toEqual({});
+    expect(staleRead.projects[0].threads[0]).toMatchObject({
+      attentionRevision: 5,
+      readRevision: 4,
+    });
+    expect(isThreadUnseen(staleRead.projects[0].threads[0])).toBe(true);
+  });
+
+  it("clamps an impossible read revision to the known attention revision", () => {
+    const initial = workspace([thread({ id: "thread-1", attentionRevision: 5, readRevision: 2 })]);
+    const next = applyThreadReadState(initial, {
+      projectID: "project-1",
+      threadID: "thread-1",
+      attentionRevision: 5,
+      readRevision: 99,
+    })!;
+
+    expect(next.projects[0].threads[0]).toMatchObject({ attentionRevision: 5, readRevision: 5 });
   });
 });

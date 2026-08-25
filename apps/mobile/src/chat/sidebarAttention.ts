@@ -1,4 +1,9 @@
-import type { ChatProject, ChatThread, TurnFinishedEnvelope, WorkspaceDocument } from "../types";
+import type {
+  ChatProject,
+  ChatThread,
+  ThreadReadStateEnvelope,
+  WorkspaceDocument,
+} from "../types";
 
 export type AttentionReason = "waiting" | "unseen";
 
@@ -12,6 +17,62 @@ export type StickyAttention = {
   threadID: string;
   reason: AttentionReason;
 };
+
+export function isThreadUnseen(thread: ChatThread) {
+  return (thread.attentionRevision ?? 0) > (thread.readRevision ?? 0);
+}
+
+export function unseenThreadIDs(workspace: WorkspaceDocument | null) {
+  const unseen = new Set<string>();
+  for (const project of workspace?.projects ?? []) {
+    for (const thread of project.threads) {
+      if (!thread.parentThreadID && isThreadUnseen(thread)) unseen.add(thread.id);
+    }
+  }
+  return unseen;
+}
+
+export function applyThreadAttentionState(
+  workspace: WorkspaceDocument | null,
+  projectID: string,
+  threadID: string,
+  attentionRevision: number,
+  readRevision?: number,
+) {
+  if (!workspace) return workspace;
+  let changed = false;
+  const projects = workspace.projects.map((project) => {
+    if (project.id !== projectID) return project;
+    let projectChanged = false;
+    const threads = project.threads.map((thread) => {
+      if (thread.id !== threadID) return thread;
+      const nextAttention = Math.max(thread.attentionRevision ?? 0, attentionRevision);
+      const nextRead = readRevision === undefined
+        ? thread.readRevision ?? 0
+        : Math.max(thread.readRevision ?? 0, Math.min(readRevision, nextAttention));
+      if (nextAttention === (thread.attentionRevision ?? 0)
+        && nextRead === (thread.readRevision ?? 0)) return thread;
+      changed = true;
+      projectChanged = true;
+      return { ...thread, attentionRevision: nextAttention, readRevision: nextRead };
+    });
+    return projectChanged ? { ...project, threads } : project;
+  });
+  return changed ? { ...workspace, projects } : workspace;
+}
+
+export function applyThreadReadState(
+  workspace: WorkspaceDocument | null,
+  envelope: ThreadReadStateEnvelope,
+) {
+  return applyThreadAttentionState(
+    workspace,
+    envelope.projectID,
+    envelope.threadID,
+    envelope.attentionRevision,
+    envelope.readRevision,
+  );
+}
 
 export function attentionThreads(
   projects: ChatProject[],
@@ -47,16 +108,4 @@ export function withStickyAttention(
     if (thread) return [...items, { project, thread, reason: sticky.reason }];
   }
   return items;
-}
-
-export function unseenTargetForFinishedTurn(
-  workspace: WorkspaceDocument | null,
-  envelope: TurnFinishedEnvelope,
-  selectedThreadID: string | null,
-) {
-  if (envelope.terminalState === "cancelled" || envelope.terminalState === "interrupted") return null;
-  const project = workspace?.projects.find((candidate) => candidate.id === envelope.projectID);
-  const thread = project?.threads.find((candidate) => candidate.id === envelope.threadID);
-  const targetID = thread?.parentThreadID ?? envelope.threadID;
-  return targetID === selectedThreadID ? null : targetID;
 }

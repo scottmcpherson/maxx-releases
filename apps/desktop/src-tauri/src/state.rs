@@ -124,6 +124,10 @@ pub struct TurnFinishedEnvelope {
     pub turn_id: Uuid,
     #[serde(rename = "terminalState")]
     pub terminal_state: Option<ProviderTurnTerminalState>,
+    #[serde(rename = "attentionThreadID")]
+    pub attention_thread_id: Uuid,
+    #[serde(rename = "attentionRevision")]
+    pub attention_revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -402,6 +406,8 @@ impl AppState {
         }
 
         let mut thread_title = String::new();
+        let attention_thread_id;
+        let attention_revision;
         // Hold the same registry lock used by begin_voice_interruption while
         // mutating the transcript and removing the live turn.  This is the
         // commit point that prevents cancellation from racing final
@@ -436,6 +442,12 @@ impl AppState {
                 thread.updated_at = AppleDate::now();
                 thread_title = thread.title.clone();
             }
+            (attention_thread_id, attention_revision) = record_finished_attention(
+                &mut workspace,
+                project_id,
+                thread_id,
+                terminal_state,
+            );
         }
         self.runtime.finish_turn(turn_id).await;
         if interruption.is_some() {
@@ -459,6 +471,8 @@ impl AppState {
                 thread_id,
                 turn_id,
                 terminal_state,
+                attention_thread_id,
+                attention_revision,
             },
         );
         emit(
@@ -627,10 +641,71 @@ pub fn find_thread<'a>(
         .find(|t| t.id == thread_id)
 }
 
+fn record_finished_attention(
+    workspace: &mut WorkspaceDocument,
+    project_id: Uuid,
+    thread_id: Uuid,
+    terminal_state: Option<ProviderTurnTerminalState>,
+) -> (Uuid, u64) {
+    let attention_thread_id = find_thread(workspace, project_id, thread_id)
+        .and_then(|thread| thread.parent_thread_id)
+        .unwrap_or(thread_id);
+    let Some(thread) = find_thread(workspace, project_id, attention_thread_id) else {
+        return (attention_thread_id, 0);
+    };
+    let records_attention = !matches!(
+        terminal_state,
+        Some(ProviderTurnTerminalState::Cancelled)
+            | Some(ProviderTurnTerminalState::Interrupted)
+    );
+    let revision = if records_attention {
+        thread.record_attention()
+    } else {
+        thread.attention_revision
+    };
+    (attention_thread_id, revision)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn finished_attention_rolls_up_to_parent_and_ignores_user_stops() {
+        let project_id = Uuid::new_v4();
+        let mut parent = ChatThread::new("Parent".into(), ChatProvider::Codex, "default".into());
+        let parent_id = parent.id;
+        parent.attention_revision = 2;
+        let mut side = ChatThread::new("Side".into(), ChatProvider::Codex, "default".into());
+        let side_id = side.id;
+        side.parent_thread_id = Some(parent_id);
+        let mut workspace = WorkspaceDocument::default();
+        workspace.projects.push(ChatProject {
+            id: project_id,
+            folder_path: "/tmp/attention".into(),
+            threads: vec![parent, side],
+        });
+
+        assert_eq!(
+            record_finished_attention(
+                &mut workspace,
+                project_id,
+                side_id,
+                Some(ProviderTurnTerminalState::Completed),
+            ),
+            (parent_id, 3),
+        );
+        assert_eq!(
+            record_finished_attention(
+                &mut workspace,
+                project_id,
+                side_id,
+                Some(ProviderTurnTerminalState::Cancelled),
+            ),
+            (parent_id, 3),
+        );
+    }
 
     fn delta(thread_id: Uuid, turn_id: Uuid, sequence: i64, text: &str) -> ProviderRuntimeEvent {
         ProviderRuntimeEvent {

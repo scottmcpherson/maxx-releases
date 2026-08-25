@@ -355,6 +355,10 @@ export interface ChatThread {
   contextSeed?: string;
   /** Maxx-managed agents launched by this top-level chat. */
   delegations?: AgentDelegation[];
+  /** Monotonic revision of the latest completion that warrants attention. */
+  attentionRevision?: number;
+  /** Highest attention revision acknowledged by any paired personal device. */
+  readRevision?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -542,12 +546,26 @@ export interface TurnFinishedEnvelope {
   threadID: string;
   turnID: string;
   terminalState?: ProviderTurnTerminalState;
+  attentionThreadID?: string;
+  attentionRevision?: number;
+}
+
+export interface ThreadReadStateEnvelope {
+  projectID: string;
+  threadID: string;
+  attentionRevision: number;
+  readRevision: number;
 }
 
 export interface ThreadTitleUpdatedEnvelope {
   projectID: string;
   threadID: string;
   title: string;
+}
+
+export interface WorkspaceCatalogChangedEnvelope {
+  projectID: string;
+  threadID: string;
 }
 
 /** Backend inventory of in-flight turns (sidebar activity hydrate). */

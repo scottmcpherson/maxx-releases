@@ -35,9 +35,10 @@ import {
   setThreadPinned,
 } from "../store/pinnedThreads";
 import { threadActivity } from "../store/threadActivity";
+import { unseenThreadsFromWorkspaces } from "../store/unseenThreads";
 import { beginWindowDrag } from "../windowDrag";
-import { relativeTime } from "../relativeTime";
 import { Icons } from "./Icons";
+import { RelativeTime } from "./RelativeTime";
 import { IconButton } from "./ui/icon-button";
 import { SidebarUpdateButton } from "./SidebarUpdateButton";
 import { ProjectFolderIcon } from "./ProjectFolderIcon";
@@ -103,7 +104,6 @@ export function Sidebar({
   const setSearchOpen = useAppStore((state) => state.setSearchOpen);
   const setRenamingThread = useAppStore((state) => state.setRenamingThread);
   const activeTurns = useAppStore((state) => state.activeTurnByThread);
-  const unseenThreads = useAppStore((state) => state.unseenThreadIDs);
   const attentionFilterOpen = useAppStore((state) => state.attentionFilterOpen);
   const toggleAttentionFilter = useAppStore((state) => state.toggleAttentionFilter);
   const [collapsedProjectIDs, setCollapsedProjectIDs] = useState(loadCollapsedProjectIDs);
@@ -114,6 +114,13 @@ export function Sidebar({
   const [hostPickerOpen, setHostPickerOpen] = useState(false);
   /** Attention row being read: stays listed until selection moves on. */
   const [stickyAttention, setStickyAttention] = useState<StickyAttentionRef | null>(null);
+  const unseenThreads = useMemo(
+    () => unseenThreadsFromWorkspaces([
+      workspace,
+      ...remoteSessions.map((session) => session.workspace),
+    ]),
+    [remoteSessions, workspace],
+  );
 
   const catalog = useMemo(() => {
     let next = emptyCatalog(
@@ -810,7 +817,7 @@ function ThreadRow({
       >
         <ThreadStateMark activity={activity} unseen={unseen} />
         <span className="thread-title" title={thread.title}>{thread.title}</span>
-        <span className="thread-time">{relativeTime(thread.updatedAt)}</span>
+        <RelativeTime appleSeconds={thread.updatedAt} className="thread-time" />
       </Button>
       <span className="thread-actions">
         <IconButton

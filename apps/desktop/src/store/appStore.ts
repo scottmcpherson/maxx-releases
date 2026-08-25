@@ -49,6 +49,7 @@ import {
   PromptAdmission,
   RuntimeEventEnvelope,
   RuntimeInteractionDecision,
+  ThreadReadStateEnvelope,
   ThreadTitleUpdatedEnvelope,
   ThreadReconciliation,
   TitleGenerationRuntime,
@@ -62,14 +63,9 @@ import {
   setActiveTurn,
 } from "./threadActivity";
 import {
-  clearThreadUnseen,
-  loadUnseenThreadIDs,
-  markThreadUnseen,
-  persistUnseenThreadIDs,
-  pruneUnseenThreads,
-  unseenTargetForFinishedTurn,
+  applyThreadAttentionState,
+  applyThreadReadState,
 } from "./unseenThreads";
-import type { UnseenThreadMap } from "./unseenThreads";
 import type { RuntimeSelection } from "../runtime/modelCatalog";
 import type { BrowserUiReveal } from "../browser";
 import type { BrowserAnnotation } from "../browser";
@@ -83,9 +79,9 @@ import {
   emptyCatalog,
   isLocalHost,
   LOCAL_HOST_ID,
-  mergedWorkspace,
   replaceWorkspace,
   routeHostId,
+  workspaceOf,
 } from "../host/session";
 import { prepareAttachmentsForHost } from "../host/mediaUpload";
 import type { QueuedMessage } from "../messageQueue";
@@ -275,8 +271,6 @@ export interface AppStoreState {
   activeTurnByThread: Record<string, string>;
   queuedMessagesByThread: Record<string, QueuedMessage[]>;
   sendingMessageByThread: Record<string, boolean>;
-  /** Threads that finished a turn while the user was not viewing them. */
-  unseenThreadIDs: UnseenThreadMap;
   settingsOpen: boolean;
   agentsOpen: boolean;
   automationsOpen: boolean;
@@ -468,13 +462,9 @@ export interface AppStoreState {
   enqueueRuntimeEvent: (envelope: RuntimeEventEnvelope, hostID?: string) => void;
   applyDelegationUpdated: (envelope: AgentDelegationUpdatedEnvelope, hostID?: string) => void;
   applyThreadTitleUpdated: (envelope: ThreadTitleUpdatedEnvelope, hostID?: string) => void;
+  applyThreadReadStateChanged: (envelope: ThreadReadStateEnvelope, hostID?: string) => void;
+  handleWorkspaceCatalogChanged: (hostID?: string) => void;
   applyTurnFinished: (envelope: TurnFinishedEnvelope, hostID?: string) => void;
-}
-
-/** Persist the unseen map only when the instance actually changed. */
-function persistIfChanged(previous: UnseenThreadMap, next: UnseenThreadMap): UnseenThreadMap {
-  if (next !== previous) persistUnseenThreadIDs(next);
-  return next;
 }
 
 /** Successful inventory fetch replaces activity; fetch failure leaves state alone. */
@@ -765,7 +755,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   activeTurnByThread: {},
   queuedMessagesByThread: {},
   sendingMessageByThread: {},
-  unseenThreadIDs: loadUnseenThreadIDs(),
   settingsOpen: false,
   agentsOpen: false,
   automationsOpen: false,
@@ -801,7 +790,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       try {
         await ipc.onRuntimeEvent((envelope) => get().enqueueRuntimeEvent(envelope));
         await ipc.onTurnFinished((envelope) => get().applyTurnFinished(envelope));
+        await ipc.onThreadReadStateChanged((envelope) => get().applyThreadReadStateChanged(envelope));
         await ipc.onThreadTitleUpdated((envelope) => get().applyThreadTitleUpdated(envelope));
+        await ipc.onWorkspaceCatalogChanged(() => get().handleWorkspaceCatalogChanged());
         await ipc.onDelegationUpdated((envelope) => get().applyDelegationUpdated(envelope));
         await ipc.onUpdateStatus((status) => get().setUpdateStatus(status));
         await ipc.onBrowserReveal((event) => get().revealBrowserTab(event));
@@ -810,8 +801,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             get().enqueueRuntimeEvent(message.payload as RuntimeEventEnvelope, message.hostId);
           } else if (message.event === "turn://finished") {
             get().applyTurnFinished(message.payload as TurnFinishedEnvelope, message.hostId);
+          } else if (message.event === "thread://read-state-changed") {
+            get().applyThreadReadStateChanged(message.payload as ThreadReadStateEnvelope, message.hostId);
           } else if (message.event === "thread://title-updated") {
             get().applyThreadTitleUpdated(message.payload as ThreadTitleUpdatedEnvelope, message.hostId);
+          } else if (message.event === "workspace://catalog-changed") {
+            get().handleWorkspaceCatalogChanged(message.hostId);
           } else if (message.event === "delegation://updated") {
             get().applyDelegationUpdated(
               message.payload as AgentDelegationUpdatedEnvelope,
@@ -839,18 +834,20 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const firstProject = workspace?.projects[0];
     if (firstProject && !get().selectedProjectID) {
       const threadID = firstProject.threads[0]?.id ?? null;
-      set((state) => ({
+      set({
         selectedProjectID: firstProject.id,
         selectedThreadID: threadID,
-        // Auto-selecting a thread puts it on screen, so it is seen.
-        unseenThreadIDs: threadID
-          ? persistIfChanged(
-              state.unseenThreadIDs,
-              clearThreadUnseen(state.unseenThreadIDs, threadID),
-            )
-          : state.unseenThreadIDs,
-      }));
-      if (threadID) await get().hydrateThread(firstProject.id, threadID, LOCAL_HOST_ID);
+      });
+      if (threadID) {
+        const thread = firstProject.threads.find((item) => item.id === threadID);
+        const observedRevision = thread?.attentionRevision ?? 0;
+        if (observedRevision > (thread?.readRevision ?? 0)) {
+          void ipc.markThreadRead(firstProject.id, threadID, observedRevision, LOCAL_HOST_ID)
+            .then((readState) => get().applyThreadReadStateChanged(readState, LOCAL_HOST_ID))
+            .catch(() => undefined);
+        }
+        await get().hydrateThread(firstProject.id, threadID, LOCAL_HOST_ID);
+      }
     }
   },
 
@@ -898,13 +895,6 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           remoteSessions: mergedRemotes,
           threadPresentations: retainCatalogPresentations(state.threadPresentations, workspaces),
           ...(activeTurnByThread !== null ? { activeTurnByThread } : {}),
-          unseenThreadIDs: persistIfChanged(
-            state.unseenThreadIDs,
-            pruneUnseenThreads(
-              state.unseenThreadIDs,
-              mergedWorkspace(catalogFromState({ workspace, remoteSessions: mergedRemotes, hostStatus: state.hostStatus })),
-            ),
-          ),
           error: null,
           errorHostID: null,
         };
@@ -1218,11 +1208,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       summaryPopoverOpen: current.selectedThreadID === threadID
         ? current.summaryPopoverOpen
         : false,
-      unseenThreadIDs: persistIfChanged(
-        current.unseenThreadIDs,
-        clearThreadUnseen(current.unseenThreadIDs, threadID),
-      ),
     }));
+    const selectedWorkspace = workspaceOf(catalogFromState(state), selectedHostID);
+    const selectedThread = selectedWorkspace?.projects
+      .find((project) => project.id === projectID)
+      ?.threads.find((thread) => thread.id === threadID);
+    const observedRevision = selectedThread?.attentionRevision ?? 0;
+    if (observedRevision > (selectedThread?.readRevision ?? 0)) {
+      void ipc.markThreadRead(projectID, threadID, observedRevision, selectedHostID)
+        .then((readState) => get().applyThreadReadStateChanged(readState, selectedHostID))
+        .catch(() => undefined);
+    }
     void get().hydrateThread(projectID, threadID, selectedHostID);
   },
 
@@ -2037,42 +2033,81 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     });
   },
 
+  applyThreadReadStateChanged: (envelope, hostID) => {
+    const routedHostID = isLocalHost(hostID) ? LOCAL_HOST_ID : hostID!;
+    set((state) => {
+      const catalog = catalogFromState(state);
+      const current = workspaceOf(catalog, routedHostID);
+      const workspace = applyThreadReadState(current, envelope);
+      if (!workspace || workspace === current) return {};
+      const next = replaceWorkspace(catalog, routedHostID, workspace);
+      return { workspace: next.local, remoteSessions: next.remotes };
+    });
+  },
+
+  handleWorkspaceCatalogChanged: (hostID) => {
+    if (isLocalHost(hostID)) {
+      void get().refresh();
+      return;
+    }
+    void get().refreshHost(hostID!);
+  },
+
   applyTurnFinished: (envelope, hostID) => {
     // Preserve every queued patch before reconciling with the durable snapshot.
     flushRuntimeEvents();
+    const finishedHostID = isLocalHost(hostID) ? LOCAL_HOST_ID : hostID!;
     set((state) => {
       const catalog = catalogFromState(state);
-      const workspace = hostID && !isLocalHost(hostID)
-        ? catalog.remotes.find((session) => session.host.id === hostID)?.workspace ?? null
-        : state.workspace;
-      const unseenTarget = unseenTargetForFinishedTurn(
+      const workspace = workspaceOf(catalog, finishedHostID);
+      const attentionThreadID = envelope.attentionThreadID ?? envelope.threadID;
+      const previousAttention = workspace?.projects
+        .find((project) => project.id === envelope.projectID)
+        ?.threads.find((thread) => thread.id === attentionThreadID)
+        ?.attentionRevision ?? 0;
+      const attentionRevision = envelope.attentionRevision ?? previousAttention;
+      const nextWorkspace = applyThreadAttentionState(
         workspace,
-        envelope,
-        state.selectedThreadID,
+        envelope.projectID,
+        attentionThreadID,
+        attentionRevision,
       );
+      const nextCatalog = nextWorkspace && nextWorkspace !== workspace
+        ? replaceWorkspace(catalog, finishedHostID, nextWorkspace)
+        : catalog;
       return {
         activeTurnByThread: clearFinishedTurn(
           state.activeTurnByThread,
           envelope.threadID,
           envelope.turnID,
         ),
-        unseenThreadIDs: unseenTarget
-          ? persistIfChanged(
-              state.unseenThreadIDs,
-              markThreadUnseen(state.unseenThreadIDs, unseenTarget),
-            )
-          : state.unseenThreadIDs,
+        workspace: nextCatalog.local,
+        remoteSessions: nextCatalog.remotes,
       };
     });
     // The renderer projection already contains the complete child stream.
     // Reconcile only the small canonical thread fields that it cannot derive;
     // never transfer the complete workspace or raw event history here.
     const current = get();
-    const finishedHostID = isLocalHost(hostID) ? LOCAL_HOST_ID : hostID!;
     const shouldReconcile =
       current.selectedThreadID === envelope.threadID
       && (current.selectedHostID === finishedHostID
         || isLocalHost(current.selectedHostID) && isLocalHost(finishedHostID));
+    const attentionThreadID = envelope.attentionThreadID ?? envelope.threadID;
+    const attentionRevision = envelope.attentionRevision ?? 0;
+    const isReadingAttentionThread =
+      current.selectedThreadID === attentionThreadID
+      && (current.selectedHostID === finishedHostID
+        || isLocalHost(current.selectedHostID) && isLocalHost(finishedHostID));
+    if (isReadingAttentionThread && attentionRevision > 0) {
+      void ipc.markThreadRead(
+        envelope.projectID,
+        attentionThreadID,
+        attentionRevision,
+        finishedHostID,
+      ).then((readState) => get().applyThreadReadStateChanged(readState, finishedHostID))
+        .catch(() => undefined);
+    }
     const reconciliation = shouldReconcile
       ? reconcileThread(finishedHostID, envelope.projectID, envelope.threadID).catch((error) => {
           set({ error: String(error) });

@@ -20,6 +20,60 @@ describe("clipboard IPC", () => {
   });
 });
 
+describe("host status IPC", () => {
+  it("subscribes to successful inbound pairing changes", async () => {
+    const listen = vi.fn(() => () => {});
+    vi.stubGlobal("window", { maxx: { invoke, listen } });
+    const handler = vi.fn();
+
+    await ipc.onHostStatusChanged(handler);
+
+    expect(listen).toHaveBeenCalledWith("host://status-changed", handler);
+  });
+
+  it("subscribes to workspace catalog changes", async () => {
+    const listen = vi.fn(() => () => {});
+    vi.stubGlobal("window", { maxx: { invoke, listen } });
+    const handler = vi.fn();
+
+    await ipc.onWorkspaceCatalogChanged(handler);
+
+    expect(listen).toHaveBeenCalledWith("workspace://catalog-changed", handler);
+  });
+
+  it("subscribes to synchronized thread read-state changes", async () => {
+    const listen = vi.fn(() => () => {});
+    vi.stubGlobal("window", { maxx: { invoke, listen } });
+    const handler = vi.fn();
+
+    await ipc.onThreadReadStateChanged(handler);
+
+    expect(listen).toHaveBeenCalledWith("thread://read-state-changed", handler);
+  });
+});
+
+describe("thread read-state IPC", () => {
+  it("routes the observed revision to the owning host", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({
+      projectID: "project-a",
+      threadID: "thread-a",
+      attentionRevision: 3,
+      readRevision: 3,
+    });
+    vi.stubGlobal("window", { maxx: { invoke } });
+
+    await ipc.markThreadRead("project-a", "thread-a", 3, "mini");
+
+    expect(invoke).toHaveBeenCalledWith("mark_thread_read", {
+      projectId: "project-a",
+      threadId: "thread-a",
+      observedRevision: 3,
+      hostId: "mini",
+    });
+  });
+});
+
 describe("automation IPC", () => {
   beforeEach(() => {
     invoke.mockReset();

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFi
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { devInstanceEnvironment, loadDevInstance } from "./dev_instance.mjs";
+import { stageDevelopmentElectronApp } from "./dev_app.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const desktopRoot = path.join(root, "apps", "desktop");
@@ -26,6 +27,7 @@ let pendingChange = null;
 let applyingChange = false;
 const staleDevelopmentRendererExitCode = 75;
 let recoveringStaleRenderer = false;
+let developmentElectronBinary = electronBinary;
 
 mkdirSync(stateDirectory, { recursive: true });
 
@@ -157,7 +159,7 @@ async function recoverStaleRenderer() {
 const serviceStarters = {
   renderer: () => startRenderer(false),
   metro: () => startService("metro", "node", ["script/mobile.mjs", "start"]),
-  electron: () => startService("electron", electronBinary, [".", "--dev"], 750, desktopRoot),
+  electron: () => startService("electron", developmentElectronBinary, [".", "--dev"], 750, desktopRoot),
 };
 
 async function waitForHTTP(url, timeoutMs) {
@@ -256,6 +258,20 @@ async function main() {
   await run("node", ["script/stage_cua_driver.mjs"], "Staging computer-use driver", desktopRoot);
   await run("cargo", ["build", "--manifest-path", "src-tauri/Cargo.toml"], "Building Rust sidecar", desktopRoot);
   await run(tscBinary, ["-p", "electron/tsconfig.json"], "Compiling Electron main process", desktopRoot);
+  developmentElectronBinary = stageDevelopmentElectronApp({
+    desktopRoot,
+    stateDirectory,
+    instance,
+    electronExecutable: process.platform === "darwin"
+      ? path.resolve(
+          desktopRoot,
+          "node_modules",
+          "electron",
+          "dist",
+          readFileSync(path.join(desktopRoot, "node_modules", "electron", "path.txt"), "utf8").trim(),
+        )
+      : electronBinary,
+  });
 
   serviceStarters.renderer();
   if (mobileEnabled) serviceStarters.metro();

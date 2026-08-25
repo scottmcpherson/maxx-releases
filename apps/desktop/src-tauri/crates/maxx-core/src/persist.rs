@@ -317,6 +317,12 @@ pub struct ChatThread {
         default
     )]
     pub context_seed: Option<String>,
+    /// Monotonic revision of the latest completion that warrants attention.
+    #[serde(rename = "attentionRevision", default)]
+    pub attention_revision: u64,
+    /// Highest attention revision acknowledged by any paired personal device.
+    #[serde(rename = "readRevision", default)]
+    pub read_revision: u64,
     #[serde(rename = "createdAt", default)]
     pub created_at: AppleDate,
     #[serde(rename = "updatedAt", default)]
@@ -348,6 +354,8 @@ impl ChatThread {
             anchor_message_id: None,
             agent_id: None,
             context_seed: None,
+            attention_revision: 0,
+            read_revision: 0,
             created_at: now,
             updated_at: now,
         }
@@ -386,9 +394,34 @@ impl ChatThread {
             anchor_message_id: self.anchor_message_id,
             agent_id: self.agent_id,
             context_seed: None,
+            attention_revision: self.attention_revision,
+            read_revision: self.read_revision,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
+    }
+
+    pub fn record_attention(&mut self) -> u64 {
+        self.attention_revision = self
+            .attention_revision
+            .max(self.read_revision)
+            .saturating_add(1);
+        self.attention_revision
+    }
+
+    pub fn mark_read_through(&mut self, observed_revision: u64) -> bool {
+        let next = self
+            .read_revision
+            .max(observed_revision.min(self.attention_revision));
+        if next == self.read_revision {
+            return false;
+        }
+        self.read_revision = next;
+        true
+    }
+
+    pub fn is_unread(&self) -> bool {
+        self.attention_revision > self.read_revision
     }
 }
 
@@ -1014,6 +1047,8 @@ mod provider_profile_tests {
             ended_at: AppleDate::default(),
         });
         thread.context_seed = Some("parent context".repeat(1_000));
+        thread.attention_revision = 7;
+        thread.read_revision = 5;
         let thread_id = thread.id;
         let mut document = WorkspaceDocument::default();
         document.projects.push(ChatProject {
@@ -1031,6 +1066,26 @@ mod provider_profile_tests {
         assert!(entry.runtime_events.is_empty());
         assert!(entry.terminal_archives.is_empty());
         assert!(entry.context_seed.is_none());
+        assert_eq!(entry.attention_revision, 7);
+        assert_eq!(entry.read_revision, 5);
         assert!(serde_json::to_vec(&catalog).unwrap().len() * 10 < source.len());
+    }
+
+    #[test]
+    fn read_acknowledgements_are_monotonic_and_cannot_clear_newer_attention() {
+        let mut thread = ChatThread::new("Attention".into(), ChatProvider::Codex, "default".into());
+        assert_eq!(thread.record_attention(), 1);
+        assert_eq!(thread.record_attention(), 2);
+        assert!(thread.is_unread());
+
+        assert!(thread.mark_read_through(1));
+        assert_eq!(thread.read_revision, 1);
+        assert!(thread.is_unread());
+
+        assert!(thread.mark_read_through(99));
+        assert_eq!(thread.read_revision, 2);
+        assert!(!thread.is_unread());
+        assert!(!thread.mark_read_through(1));
+        assert_eq!(thread.read_revision, 2);
     }
 }

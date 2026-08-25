@@ -8,9 +8,18 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
-import type { RuntimeEventEnvelope, TurnFinishedEnvelope, WorkspaceDocument } from "../types";
+import type {
+  ChatThread,
+  PromptAdmission,
+  RuntimeEventEnvelope,
+  ThreadReadStateEnvelope,
+  ThreadReconciliation,
+  TurnFinishedEnvelope,
+  WorkspaceDocument,
+} from "../types";
 import { MaxxHostClient } from "./MaxxHostClient";
 import type { MaxxMobilePairingPayload } from "./pairingPayload";
 import { MOBILE_REQUIRED_CAPABILITIES, parseEndpoint } from "./pairingPayload";
@@ -27,7 +36,14 @@ import {
   saveConnection,
   type SavedHostProfile,
 } from "./secureStore";
-import { applyRuntimeEvent, mergeLiveRuntimeEvents } from "./workspaceRuntimeEvents";
+import {
+  MobileThreadPresentationStore,
+  threadPresentationKey,
+} from "./threadPresentationStore";
+import {
+  applyThreadAttentionState,
+  applyThreadReadState,
+} from "../chat/sidebarAttention";
 
 export type ConnectionState =
   | { status: "loading" }
@@ -45,6 +61,10 @@ type ConnectionContextValue = {
   reconnect: () => Promise<void>;
   forget: () => Promise<void>;
   refreshWorkspace: () => Promise<void>;
+  hydrateThread: (projectID: string, threadID: string) => Promise<ChatThread>;
+  markThreadRead: (projectID: string, threadID: string, observedRevision: number) => Promise<void>;
+  applyPromptAdmission: (projectID: string, threadID: string, admission: PromptAdmission) => void;
+  threadStore: MobileThreadPresentationStore;
 };
 
 const ConnectionContext = createContext<ConnectionContextValue | null>(null);
@@ -58,21 +78,28 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconcileTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const pendingHydrationsRef = useRef(new Map<string, Promise<ChatThread>>());
   const initializedLiveTurnsRef = useRef(new Set<string>());
+  const [threadStore] = useState(() => new MobileThreadPresentationStore());
 
   const installClient = useCallback(async (nextClient: MaxxHostClient, profile: SavedHostProfile) => {
     clientRef.current?.close();
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
     refreshTimerRef.current = null;
+    for (const timer of reconcileTimersRef.current.values()) clearTimeout(timer);
+    reconcileTimersRef.current.clear();
+    pendingHydrationsRef.current.clear();
+    threadStore.clear();
     clientRef.current = nextClient;
     setClient(nextClient);
     setState({ status: "connected", profile });
     initializedLiveTurnsRef.current.clear();
-    const refresh = async (preserveLiveEvents = false) => {
+    const refresh = async () => {
       try {
-        const next = await nextClient.request<WorkspaceDocument>("workspace_snapshot");
+        const next = await nextClient.request<WorkspaceDocument>("workspace_catalog");
         if (clientRef.current === nextClient) {
-          setWorkspace((current) => preserveLiveEvents ? mergeLiveRuntimeEvents(next, current) : next);
+          setWorkspace(next);
         }
       } catch (error) {
         if (clientRef.current === nextClient) {
@@ -85,39 +112,96 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         }
       }
     };
-    const scheduleRefresh = (delay: number, preserveLiveEvents: boolean, replacePending = false) => {
+    const scheduleRefresh = (delay: number, replacePending = false) => {
       if (refreshTimerRef.current) {
         if (!replacePending) return;
         clearTimeout(refreshTimerRef.current);
       }
       refreshTimerRef.current = setTimeout(() => {
         refreshTimerRef.current = null;
-        void refresh(preserveLiveEvents);
+        void refresh();
       }, delay);
+    };
+    const reconcileThread = async (projectID: string, threadID: string) => {
+      try {
+        const next = await nextClient.request<ThreadReconciliation>("thread_reconciliation", {
+          projectId: projectID,
+          threadId: threadID,
+        });
+        if (clientRef.current === nextClient) threadStore.reconcile(projectID, threadID, next);
+      } catch {
+        // A later terminal/catalog event will retry scoped reconciliation.
+      }
+    };
+    const scheduleReconciliation = (
+      projectID: string,
+      threadID: string,
+      delay: number,
+      replacePending = false,
+    ) => {
+      const key = threadPresentationKey(projectID, threadID);
+      const current = reconcileTimersRef.current.get(key);
+      if (current) {
+        if (!replacePending) return;
+        clearTimeout(current);
+      }
+      const timer = setTimeout(() => {
+        reconcileTimersRef.current.delete(key);
+        void reconcileThread(projectID, threadID);
+      }, delay);
+      reconcileTimersRef.current.set(key, timer);
     };
     nextClient.onEvent((event) => {
       if (event.event === "voice://event") return;
+      if (event.event === "workspace://catalog-changed") {
+        scheduleRefresh(0, true);
+        return;
+      }
+      if (event.event === "thread://read-state-changed") {
+        const envelope = event.payload as ThreadReadStateEnvelope;
+        if (envelope?.projectID && envelope.threadID) {
+          setWorkspace((current) => applyThreadReadState(current, envelope));
+        }
+        return;
+      }
       if (event.event === "runtime://event") {
         const envelope = event.payload as RuntimeEventEnvelope;
         if (!envelope?.projectID || !envelope.threadID || !envelope.event?.id) return;
-        setWorkspace((current) => applyRuntimeEvent(current, envelope));
+        threadStore.enqueue(envelope);
+        if (!threadStore.isLoaded(envelope.projectID, envelope.threadID)) return;
         const turnKey = `${envelope.projectID}:${envelope.threadID}:${envelope.event.turnID}`;
         const isNewTurn = !initializedLiveTurnsRef.current.has(turnKey);
         if (isNewTurn) initializedLiveTurnsRef.current.add(turnKey);
         const needsInteractionSnapshot = envelope.event.kind === "request.approval"
           || envelope.event.kind === "request.user-input";
-        if (isNewTurn || needsInteractionSnapshot) scheduleRefresh(80, true);
+        if (isNewTurn || needsInteractionSnapshot) {
+          scheduleReconciliation(envelope.projectID, envelope.threadID, 80);
+        }
         return;
       }
       if (event.event === "turn://finished") {
         const envelope = event.payload as TurnFinishedEnvelope;
+        if (envelope?.projectID && envelope.attentionThreadID
+          && typeof envelope.attentionRevision === "number") {
+          setWorkspace((current) => applyThreadAttentionState(
+            current,
+            envelope.projectID,
+            envelope.attentionThreadID!,
+            envelope.attentionRevision!,
+          ));
+        }
         if (envelope?.projectID && envelope.threadID && envelope.turnID) {
           initializedLiveTurnsRef.current.delete(`${envelope.projectID}:${envelope.threadID}:${envelope.turnID}`);
         }
-        scheduleRefresh(0, false, true);
+        threadStore.flush();
+        if (envelope?.projectID && envelope.threadID
+          && threadStore.isLoaded(envelope.projectID, envelope.threadID)) {
+          scheduleReconciliation(envelope.projectID, envelope.threadID, 0, true);
+        }
+        scheduleRefresh(0, true);
         return;
       }
-      scheduleRefresh(120, true, true);
+      scheduleRefresh(120, true);
     });
     nextClient.onClose((error) => {
       if (clientRef.current !== nextClient) return;
@@ -132,7 +216,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       });
     });
     await refresh();
-  }, []);
+  }, [threadStore]);
 
   const connectSaved = useCallback(async (
     profile: SavedHostProfile,
@@ -189,6 +273,8 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       clientRef.current?.close();
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      for (const timer of reconcileTimersRef.current.values()) clearTimeout(timer);
+      reconcileTimersRef.current.clear();
     };
   }, [connectSaved]);
 
@@ -310,15 +396,63 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     clientRef.current = null;
     setClient(null);
     setWorkspace(null);
+    threadStore.clear();
     await clearSavedConnection();
     setState({ status: "unpaired" });
-  }, []);
+  }, [threadStore]);
 
   const refreshWorkspace = useCallback(async () => {
     const current = clientRef.current;
     if (!current) throw new Error("Maxx is disconnected.");
-    const next = await current.request<WorkspaceDocument>("workspace_snapshot");
-    setWorkspace((workspace) => mergeLiveRuntimeEvents(next, workspace));
+    const next = await current.request<WorkspaceDocument>("workspace_catalog");
+    if (clientRef.current === current) setWorkspace(next);
+  }, []);
+
+  const hydrateThread = useCallback(async (projectID: string, threadID: string) => {
+    const loaded = threadStore.get(projectID, threadID)?.thread;
+    if (loaded) return loaded;
+    const key = threadPresentationKey(projectID, threadID);
+    const pending = pendingHydrationsRef.current.get(key);
+    if (pending) return await pending;
+    const current = clientRef.current;
+    if (!current) throw new Error("Maxx is disconnected.");
+    threadStore.open(projectID, threadID);
+    const hydration = current.request<ChatThread>("thread_snapshot", {
+      projectId: projectID,
+      threadId: threadID,
+    }).then((snapshot) => {
+      if (clientRef.current === current) threadStore.install(projectID, snapshot);
+      return snapshot;
+    }).finally(() => {
+      pendingHydrationsRef.current.delete(key);
+    });
+    pendingHydrationsRef.current.set(key, hydration);
+    return await hydration;
+  }, [threadStore]);
+
+  const applyPromptAdmission = useCallback((
+    projectID: string,
+    threadID: string,
+    admission: PromptAdmission,
+  ) => {
+    threadStore.applyAdmission(projectID, threadID, admission);
+  }, [threadStore]);
+
+  const markThreadRead = useCallback(async (
+    projectID: string,
+    threadID: string,
+    observedRevision: number,
+  ) => {
+    const current = clientRef.current;
+    if (!current || observedRevision <= 0) return;
+    const readState = await current.request<ThreadReadStateEnvelope>("mark_thread_read", {
+      projectId: projectID,
+      threadId: threadID,
+      observedRevision,
+    });
+    if (clientRef.current === current) {
+      setWorkspace((workspace) => applyThreadReadState(workspace, readState));
+    }
   }, []);
 
   const value = useMemo<ConnectionContextValue>(() => ({
@@ -330,9 +464,30 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     reconnect,
     forget,
     refreshWorkspace,
-  }), [client, forget, pair, pairManually, reconnect, refreshWorkspace, state, workspace]);
+    hydrateThread,
+    markThreadRead,
+    applyPromptAdmission,
+    threadStore,
+  }), [applyPromptAdmission, client, forget, hydrateThread, markThreadRead, pair, pairManually, reconnect, refreshWorkspace, state, threadStore, workspace]);
 
   return <ConnectionContext.Provider value={value}>{children}</ConnectionContext.Provider>;
+}
+
+export function useThreadPresentation(projectID: string, threadID: string) {
+  const { client, hydrateThread, threadStore } = useConnection();
+  const subscribe = useCallback(
+    (listener: () => void) => threadStore.subscribe(projectID, threadID, listener),
+    [projectID, threadID, threadStore],
+  );
+  const getSnapshot = useCallback(
+    () => threadStore.get(projectID, threadID),
+    [projectID, threadID, threadStore],
+  );
+  const presentation = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  useEffect(() => {
+    if (client) void hydrateThread(projectID, threadID).catch(() => undefined);
+  }, [client, hydrateThread, projectID, threadID]);
+  return presentation;
 }
 
 export function useConnection() {

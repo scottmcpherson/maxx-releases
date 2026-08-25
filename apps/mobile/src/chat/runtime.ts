@@ -44,11 +44,14 @@ export function cleanAssistantText(text: string) {
   return text.replace(/^(?:[\t ]*\r?\n)+/, "");
 }
 
-function orderedEvents(events: RuntimeEvent[]) {
-  return [...events].sort((a, b) =>
-    a.occurredAt - b.occurredAt
+export function compareRuntimeEvents(a: RuntimeEvent, b: RuntimeEvent) {
+  return a.occurredAt - b.occurredAt
     || (a.sequence ?? 0) - (b.sequence ?? 0)
-    || a.id.localeCompare(b.id));
+    || a.id.localeCompare(b.id);
+}
+
+export function orderedEvents(events: readonly RuntimeEvent[]) {
+  return [...events].sort(compareRuntimeEvents);
 }
 
 /** Build the visible mobile transcript without duplicating assistant text events. */
@@ -57,11 +60,24 @@ export function mobileTimeline(
   events: RuntimeEvent[],
   showProviderDiagnostics = false,
 ): MobileTimelineItem[] {
+  return mobileTimelineFromOrderedEvents(
+    messages,
+    orderedEvents(events),
+    showProviderDiagnostics,
+  );
+}
+
+export function mobileTimelineFromOrderedEvents(
+  messages: ChatMessage[],
+  events: readonly RuntimeEvent[],
+  showProviderDiagnostics = false,
+): MobileTimelineItem[] {
   const activities: MobileActivity[] = [];
   const indexByIdentity = new Map<string, number>();
+  const reasoningParts = new Map<number, string[]>();
   let previousReasoningIndex: number | null = null;
 
-  orderedEvents(events).forEach((event, eventIndex) => {
+  events.forEach((event, eventIndex) => {
     if (!showProviderDiagnostics && isProviderDiagnostic(event)) return;
 
     if (event.kind === "reasoning.summary") {
@@ -73,12 +89,13 @@ export function mobileTimeline(
           activities[previousReasoningIndex] = {
             ...previous,
             event,
-            reasoning: `${previous.reasoning ?? ""}${text}`,
           };
+          reasoningParts.get(previousReasoningIndex)?.push(text);
           return;
         }
       }
       previousReasoningIndex = activities.length;
+      reasoningParts.set(previousReasoningIndex, [text]);
       activities.push({
         id: `activity:reasoning:${identity}:${event.id}`,
         occurredAt: event.occurredAt + (event.sequence ?? eventIndex) / 1_000_000,
@@ -103,6 +120,10 @@ export function mobileTimeline(
       event,
     });
   });
+
+  for (const [index, parts] of reasoningParts) {
+    activities[index] = { ...activities[index], reasoning: parts.join("") };
+  }
 
   const rows: MobileTimelineItem[] = [
     ...messages
@@ -172,7 +193,12 @@ function firstLine(text: string | undefined) {
 }
 
 export function latestTurn(events: ChatThread["runtimeEvents"]): MobileTurnState {
-  const ordered = orderedEvents(events);
+  return latestTurnFromOrderedEvents(orderedEvents(events));
+}
+
+export function latestTurnFromOrderedEvents(
+  ordered: readonly RuntimeEvent[],
+): MobileTurnState {
   const latest = ordered[ordered.length - 1];
   if (!latest) return {
     active: false,

@@ -8,6 +8,7 @@ import { mergeWorkspaceCatalog, useAppStore } from "./appStore";
 import { buildThreadPresentation } from "./threadPresentation";
 
 const originalRefresh = useAppStore.getState().refresh;
+const originalRefreshHost = useAppStore.getState().refreshHost;
 const originalRefreshHostStatus = useAppStore.getState().refreshHostStatus;
 
 function promptAdmission(turnID: string, content = "canonical message"): PromptAdmission {
@@ -68,6 +69,7 @@ afterEach(() => {
     error: null,
     errorHostID: null,
     refresh: originalRefresh,
+    refreshHost: originalRefreshHost,
     refreshHostStatus: originalRefreshHostStatus,
     defaultRuntime: { provider: "codex", model: "Default", effort: null, speed: null },
     newThreadRuntime: { provider: "codex", model: "Default", effort: null, speed: null },
@@ -77,6 +79,46 @@ afterEach(() => {
     pendingVoiceConversationThreadID: null,
   });
   vi.restoreAllMocks();
+});
+
+describe("workspace catalog change events", () => {
+  it("refreshes the catalog owned by the host that emitted the event", () => {
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    const refreshHost = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({ refresh, refreshHost });
+
+    useAppStore.getState().handleWorkspaceCatalogChanged();
+    useAppStore.getState().handleWorkspaceCatalogChanged("mini");
+
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(refreshHost).toHaveBeenCalledWith("mini");
+  });
+
+  it("applies a remote read-state event only to its owning host", () => {
+    const local = sampleWorkspace("/tmp/local", "local-project");
+    const remote = sampleWorkspace("/tmp/remote", "remote-project");
+    local.projects[0].threads[0].attentionRevision = 4;
+    local.projects[0].threads[0].readRevision = 1;
+    remote.projects[0].threads[0].attentionRevision = 4;
+    remote.projects[0].threads[0].readRevision = 1;
+    useAppStore.setState({
+      workspace: local,
+      remoteSessions: [{
+        host: { id: "mini", name: "Mac mini", kind: "remote" },
+        workspace: remote,
+      }],
+    });
+
+    useAppStore.getState().applyThreadReadStateChanged({
+      projectID: "remote-project",
+      threadID: "thread-a",
+      attentionRevision: 4,
+      readRevision: 4,
+    }, "mini");
+
+    expect(useAppStore.getState().workspace?.projects[0].threads[0].readRevision).toBe(1);
+    expect(useAppStore.getState().remoteSessions[0].workspace.projects[0].threads[0].readRevision).toBe(4);
+  });
 });
 
 describe("thread-scoped runtime presentation", () => {

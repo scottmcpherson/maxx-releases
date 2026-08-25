@@ -58,7 +58,9 @@ import {
   PromptAdmission,
   RuntimeEventEnvelope,
   RuntimeInteractionDecision,
+  ThreadReadStateEnvelope,
   ThreadTitleUpdatedEnvelope,
+  WorkspaceCatalogChangedEnvelope,
   ThreadReconciliation,
   TitleGenerationRuntime,
   TerminalRead,
@@ -146,6 +148,16 @@ export const ipc = {
     invokeOnHost<WorkspaceDocument>(hostId, "workspace_snapshot"),
   workspaceCatalog: (hostId?: string | null) =>
     invokeOnHost<WorkspaceDocument>(hostId, "workspace_catalog"),
+  markThreadRead: (
+    projectId: string,
+    threadId: string,
+    observedRevision: number,
+    hostId?: string | null,
+  ) => invokeOnHost<ThreadReadStateEnvelope>(hostId, "mark_thread_read", {
+    projectId,
+    threadId,
+    observedRevision,
+  }),
   threadSnapshot: (projectId: string, threadId: string, hostId?: string | null) =>
     invokeOnHost<ChatThread>(hostId, "thread_snapshot", { projectId, threadId }),
   threadReconciliation: (projectId: string, threadId: string, hostId?: string | null) =>
@@ -441,6 +453,8 @@ export const ipc = {
     invoke<RemoteHostStatus>("host_connect", { address, code }),
   hostDisconnect: (hostId: string) => invoke<void>("host_disconnect", { hostId }),
   hostRevokePeer: (peerId: string) => invoke<void>("host_revoke_peer", { peerId }),
+  onHostStatusChanged: (handler: () => void): Promise<UnlistenFn> =>
+    listen("host://status-changed", handler),
   writeClipboardText: (text: string) => invoke<void>("clipboard_write_text", { text }),
   listFolder: (path: string, hostId?: string | null) =>
     invokeOnHost<FolderEntry[]>(hostId, "list_folder", { path }),
@@ -646,8 +660,16 @@ export const ipc = {
     listen<RuntimeEventEnvelope>("runtime://event", handler),
   onTurnFinished: (handler: (envelope: TurnFinishedEnvelope) => void): Promise<UnlistenFn> =>
     listen<TurnFinishedEnvelope>("turn://finished", handler),
+  onThreadReadStateChanged: (
+    handler: (envelope: ThreadReadStateEnvelope) => void,
+  ): Promise<UnlistenFn> =>
+    listen<ThreadReadStateEnvelope>("thread://read-state-changed", handler),
   onThreadTitleUpdated: (handler: (envelope: ThreadTitleUpdatedEnvelope) => void): Promise<UnlistenFn> =>
     listen<ThreadTitleUpdatedEnvelope>("thread://title-updated", handler),
+  onWorkspaceCatalogChanged: (
+    handler: (envelope: WorkspaceCatalogChangedEnvelope) => void,
+  ): Promise<UnlistenFn> =>
+    listen<WorkspaceCatalogChangedEnvelope>("workspace://catalog-changed", handler),
   onDelegationUpdated: (handler: (envelope: AgentDelegationUpdatedEnvelope) => void): Promise<UnlistenFn> =>
     listen<AgentDelegationUpdatedEnvelope>("delegation://updated", handler),
 };

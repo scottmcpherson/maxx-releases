@@ -14,7 +14,6 @@ const PROFILE_KEY = "maxx.mobile.hostProfile.v1";
 const CREDENTIAL_KEY = "maxx.mobile.hostCredential.v1";
 const DEVICE_ID_KEY = "maxx.mobile.deviceID.v1";
 const PINNED_KEY = "maxx.mobile.pinnedThreads.v1";
-const UNSEEN_KEY = "maxx.mobile.unseenThreads.v1";
 const PROVIDER_DIAGNOSTICS_KEY = "maxx.mobile.providerDiagnosticsVisible.v1";
 const DEVICE_ONLY_ACCESS = SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY;
 
@@ -73,21 +72,6 @@ export async function loadPinnedThreadIDs() {
 
 export async function savePinnedThreadIDs(ids: string[]) {
   await AsyncStorage.setItem(PINNED_KEY, JSON.stringify([...new Set(ids)]));
-}
-
-export async function loadUnseenThreadIDs() {
-  const raw = await AsyncStorage.getItem(UNSEEN_KEY);
-  if (!raw) return [] as string[];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-export async function saveUnseenThreadIDs(ids: string[]) {
-  await AsyncStorage.setItem(UNSEEN_KEY, JSON.stringify([...new Set(ids)]));
 }
 
 export async function loadShowProviderDiagnostics() {

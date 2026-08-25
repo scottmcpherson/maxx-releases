@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { ChatProject, ChatThread, WorkspaceDocument } from "../types";
-import { attentionThreads, unseenTargetForFinishedTurn, withStickyAttention } from "./sidebarAttention";
+import {
+  applyThreadAttentionState,
+  applyThreadReadState,
+  attentionThreads,
+  unseenThreadIDs,
+  withStickyAttention,
+} from "./sidebarAttention";
 
 function thread(id: string, overrides: Partial<ChatThread> = {}): ChatThread {
   return {
@@ -52,13 +58,19 @@ describe("mobile sidebar attention", () => {
       .toEqual(items);
   });
 
-  it("rolls side-chat completions up and ignores user-cancelled finishes", () => {
+  it("derives synchronized unread state and preserves newer completions", () => {
     const workspace = {
-      projects: [project("one", [thread("parent"), thread("side", { parentThreadID: "parent" })])],
+      projects: [project("one", [thread("parent", { attentionRevision: 2, readRevision: 1 })])],
     } as WorkspaceDocument;
-    const envelope = { projectID: "one", threadID: "side", turnID: "turn-a", terminalState: "completed" as const };
-    expect(unseenTargetForFinishedTurn(workspace, envelope, null)).toBe("parent");
-    expect(unseenTargetForFinishedTurn(workspace, { ...envelope, terminalState: "cancelled" }, null)).toBeNull();
-    expect(unseenTargetForFinishedTurn(workspace, envelope, "parent")).toBeNull();
+    expect([...unseenThreadIDs(workspace)]).toEqual(["parent"]);
+
+    const newer = applyThreadAttentionState(workspace, "one", "parent", 3)!;
+    const staleRead = applyThreadReadState(newer, {
+      projectID: "one",
+      threadID: "parent",
+      attentionRevision: 3,
+      readRevision: 2,
+    })!;
+    expect([...unseenThreadIDs(staleRead)]).toEqual(["parent"]);
   });
 });
