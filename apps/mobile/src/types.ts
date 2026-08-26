@@ -217,6 +217,12 @@ export type ProviderProfile = {
   isEnabled: boolean;
 };
 
+export type RuntimeFavorite = {
+  provider: ChatProvider;
+  model: string;
+  source?: "catalog" | "custom";
+};
+
 export type VoiceSettings = {
   isEnabled: boolean;
   useGrokSignIn: boolean;
@@ -239,6 +245,7 @@ export type WorkspaceDocument = {
   schemaVersion: number;
   projects: ChatProject[];
   providerProfiles: ProviderProfile[];
+  runtimeFavorites?: RuntimeFavorite[];
   agents?: AgentDefinition[];
   voice: VoiceSettings;
   [key: string]: unknown;

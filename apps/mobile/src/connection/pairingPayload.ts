@@ -1,4 +1,4 @@
-export const MAXX_PROTOCOL_VERSION = 7;
+export const MAXX_PROTOCOL_VERSION = 8;
 export const DEFAULT_MAXX_PORT = 7422;
 
 export type PairingCapability =

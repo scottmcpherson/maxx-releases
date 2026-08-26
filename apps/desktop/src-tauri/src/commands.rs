@@ -81,6 +81,41 @@ pub async fn workspace_catalog(state: Arc<AppState>) -> Result<WorkspaceDocument
     Ok(state.workspace.lock().await.catalog_snapshot())
 }
 
+pub async fn runtime_favorites(state: Arc<AppState>) -> Result<Vec<RuntimeFavorite>, String> {
+    Ok(state.workspace.lock().await.runtime_favorites.clone())
+}
+
+pub async fn set_runtime_favorite(
+    state: Arc<AppState>,
+    favorite: RuntimeFavorite,
+    is_favorite: bool,
+) -> Result<Vec<RuntimeFavorite>, String> {
+    let favorites = {
+        let favorite = favorite.normalize();
+        let mut workspace = state.workspace.lock().await;
+        let existing = workspace
+            .runtime_favorites
+            .iter()
+            .position(|current| current.has_same_identity(&favorite));
+        match (is_favorite, existing) {
+            (true, None) => workspace.runtime_favorites.push(favorite),
+            (true, Some(index)) => workspace.runtime_favorites[index] = favorite,
+            (false, Some(index)) => {
+                workspace.runtime_favorites.remove(index);
+            }
+            (false, None) => {}
+        }
+        workspace.runtime_favorites.clone()
+    };
+    state.save().await;
+    emit(
+        state.events.as_ref(),
+        "runtime-favorites://changed",
+        &favorites,
+    );
+    Ok(favorites)
+}
+
 pub async fn mark_thread_read(
     state: Arc<AppState>,
     project_id: Uuid,

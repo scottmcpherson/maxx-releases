@@ -461,6 +461,12 @@ export interface ProviderProfile {
   hiddenModels: string[];
 }
 
+export interface RuntimeFavorite {
+  provider: ChatProvider;
+  model: string;
+  source?: "catalog" | "custom";
+}
+
 export interface TitleGenerationRuntime {
   provider: ChatProvider;
   model: string;
@@ -520,6 +526,7 @@ export interface WorkspaceDocument {
   schemaVersion: number;
   projects: ChatProject[];
   providerProfiles: ProviderProfile[];
+  runtimeFavorites?: RuntimeFavorite[];
   agents: AgentDefinition[];
   /** Null/absent means generated titles inherit the runtime used by the chat. */
   titleGenerationRuntime?: TitleGenerationRuntime | null;

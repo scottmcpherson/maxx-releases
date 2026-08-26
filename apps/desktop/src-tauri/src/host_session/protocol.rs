@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_NAME: &str = "maxx-environment";
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -62,6 +62,7 @@ pub fn required_capability(method: &str) -> Option<Capability> {
     match method {
         "workspace_snapshot"
         | "workspace_catalog"
+        | "runtime_favorites"
         | "thread_snapshot"
         | "thread_reconciliation"
         | "active_turns"
@@ -87,6 +88,7 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         | "add_thread_with_runtime"
         | "remove_thread"
         | "update_thread"
+        | "set_runtime_favorite"
         | "mark_thread_read"
         | "upload_media"
         | "discard_media"
@@ -162,6 +164,14 @@ mod tests {
         assert_eq!(
             required_capability("workspace_catalog"),
             Some(Capability::WorkspaceRead)
+        );
+        assert_eq!(
+            required_capability("runtime_favorites"),
+            Some(Capability::WorkspaceRead)
+        );
+        assert_eq!(
+            required_capability("set_runtime_favorite"),
+            Some(Capability::WorkspaceWrite)
         );
         assert_eq!(
             required_capability("thread_snapshot"),

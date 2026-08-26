@@ -88,6 +88,51 @@ describe("thread read-state IPC", () => {
   });
 });
 
+describe("runtime favorites IPC", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue([]);
+  });
+
+  it("reads and writes favorites on the owning host", async () => {
+    vi.stubGlobal("window", { maxx: { invoke } });
+    const favorite = { provider: "codex" as const, model: "gpt-5.6-sol", source: "catalog" as const };
+
+    await ipc.runtimeFavorites("mini");
+    await ipc.setRuntimeFavorite(favorite, true, "mini");
+
+    expect(invoke.mock.calls).toEqual([
+      ["runtime_favorites", { hostId: "mini" }],
+      ["set_runtime_favorite", { favorite, isFavorite: true, hostId: "mini" }],
+    ]);
+  });
+
+  it("filters remote favorite events by host", async () => {
+    const handlers = new Map<string, (payload: unknown) => void>();
+    const listen = vi.fn((event: string, handler: (payload: unknown) => void) => {
+      handlers.set(event, handler);
+      return () => {};
+    });
+    vi.stubGlobal("window", { maxx: { invoke, listen } });
+    const handler = vi.fn();
+    await ipc.onRuntimeFavoritesChanged("mini", handler);
+
+    handlers.get("host://event")?.({
+      hostId: "other",
+      event: "runtime-favorites://changed",
+      payload: [{ provider: "grok", model: "grok-4" }],
+    });
+    handlers.get("host://event")?.({
+      hostId: "mini",
+      event: "runtime-favorites://changed",
+      payload: [{ provider: "codex", model: "gpt-5.6-sol" }],
+    });
+
+    expect(handler).toHaveBeenCalledOnce();
+    expect(handler).toHaveBeenCalledWith([{ provider: "codex", model: "gpt-5.6-sol" }]);
+  });
+});
+
 describe("automation IPC", () => {
   beforeEach(() => {
     invoke.mockReset();

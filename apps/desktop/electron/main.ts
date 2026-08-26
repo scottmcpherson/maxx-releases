@@ -173,7 +173,7 @@ function rendererRuntimeSnapshot(): Record<string, { calls: number; totalBytes: 
   return Object.fromEntries(rendererRuntimeRequests);
 }
 const RUNTIME_METHODS = new Set([
-  "workspace_snapshot", "workspace_catalog", "thread_snapshot", "thread_reconciliation", "active_turns", "git_status", "git_branches", "git_checkout", "git_create_branch", "git_commit", "git_push",
+  "workspace_snapshot", "workspace_catalog", "runtime_favorites", "set_runtime_favorite", "thread_snapshot", "thread_reconciliation", "active_turns", "git_status", "git_branches", "git_checkout", "git_create_branch", "git_commit", "git_push",
   "list_automations", "create_automation", "update_automation", "delete_automation", "run_automation",
   "add_project", "remove_project", "add_thread", "add_chat",
   "add_thread_with_runtime", "remove_thread", "update_thread", "update_profiles",

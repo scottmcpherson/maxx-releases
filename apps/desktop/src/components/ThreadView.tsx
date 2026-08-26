@@ -1957,7 +1957,6 @@ function NewAgentView({
                   }
                   hostId={selectedContextHostID}
                   workingDirectory={selectedProject?.project.folderPath}
-                  placement="bottom"
                   triggerVariant="ghost"
                   onChange={setRuntime}
                 />

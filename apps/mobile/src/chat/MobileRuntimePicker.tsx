@@ -5,7 +5,7 @@ import BottomSheet, {
   BottomSheetView,
   type BottomSheetMethods,
 } from "@expo/ui/community/bottom-sheet";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -21,6 +21,7 @@ import type {
   ChatProvider,
   ProviderModelCatalog,
   ProviderProfile,
+  RuntimeFavorite,
 } from "../types";
 import { horizontalOverflow, type HorizontalOverflow } from "./horizontalOverflow";
 import {
@@ -32,6 +33,10 @@ import {
 import { MobileProviderIcon } from "./MobileProviderIcon";
 
 export type { MobileRuntimeSelection } from "./mobileRuntimeSelection";
+
+function favoriteKey(favorite: Pick<RuntimeFavorite, "provider" | "model">) {
+  return `${favorite.provider}|${favorite.model || "Default"}`;
+}
 
 type Props = MobileRuntimeSelection & {
   client: MaxxHostClient;
@@ -60,10 +65,31 @@ export function MobileRuntimePicker({
   );
   const [draft, setDraft] = useState<MobileRuntimeSelection>({ provider, model, effort, speed });
   const [catalogs, setCatalogs] = useState<Partial<Record<ChatProvider, ProviderModelCatalog["models"]>>>({});
+  const [favorites, setFavorites] = useState<RuntimeFavorite[]>([]);
+  const [railSelection, setRailSelection] = useState<ChatProvider | "favorites">(provider);
+  const [favoritesLoading, setFavoritesLoading] = useState(false);
   const [loadingProvider, setLoadingProvider] = useState<ChatProvider | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [providerOverflow, setProviderOverflow] = useState<HorizontalOverflow>({ left: false, right: false });
   const providerRailMetricsRef = useRef({ offsetX: 0, viewportWidth: 0, contentWidth: 0 });
+  const favoritesRef = useRef(favorites);
+  const favoriteMutationRef = useRef<Promise<void>>(Promise.resolve());
+
+  const applyFavorites = useCallback((next: RuntimeFavorite[]) => {
+    favoritesRef.current = next;
+    setFavorites(next);
+  }, []);
+
+  useEffect(() => {
+    const unlisten = client.onEvent((event) => {
+      if (event.event === "runtime-favorites://changed") {
+        applyFavorites(event.payload as RuntimeFavorite[]);
+      }
+    });
+    return () => {
+      unlisten();
+    };
+  }, [applyFavorites, client]);
 
   const refreshProviderOverflow = useCallback(() => {
     const metrics = providerRailMetricsRef.current;
@@ -97,19 +123,46 @@ export function MobileRuntimePicker({
     }
   }, [catalogs, client, profileFor, workingDirectory]);
 
+  const loadFavoriteCatalogs = useCallback((next: RuntimeFavorite[]) => {
+    for (const favorite of next) void loadModels(favorite.provider);
+  }, [loadModels]);
+
   const presentSheet = () => {
     setDraft({ provider, model, effort, speed });
+    setRailSelection(provider);
     setCatalogError(null);
     void loadModels(provider);
+    setFavoritesLoading(true);
+    void client.request<RuntimeFavorite[]>("runtime_favorites").then((next) => {
+      applyFavorites(next);
+      if (next.length > 0) {
+        setRailSelection("favorites");
+        loadFavoriteCatalogs(next);
+      }
+    }).catch(() => undefined).finally(() => setFavoritesLoading(false));
     sheetRef.current?.present();
   };
 
   const currentProfile = profileFor(provider);
   const draftModels = catalogs[draft.provider] || [];
+  const showingFavorites = railSelection === "favorites";
   const modelOptions = draft.provider === provider && !draftModels.some((option) => option.model === model)
     ? [{ model, displayName: model }, ...draftModels]
     : draftModels;
-  const selectedDraftModel = modelOptions.find((option) => option.model === draft.model);
+  const selectedDraftModel = (catalogs[draft.provider] || []).find(
+    (option) => option.model === draft.model,
+  ) || (draft.provider === provider && draft.model === model
+    ? { model, displayName: model }
+    : undefined);
+  const favoriteKeys = new Set(favorites.map(favoriteKey));
+  const favoriteRows = favorites.map((favorite) => ({
+    favorite,
+    profile: profileFor(favorite.provider),
+    option: catalogs[favorite.provider]?.find((option) => option.model === favorite.model) || {
+      model: favorite.model,
+      displayName: favorite.model,
+    },
+  }));
   const effortLevels = Array.from(new Set([
     ...(selectedDraftModel?.effortLevels ?? []),
     ...(draft.effort ? [draft.effort] : []),
@@ -122,6 +175,7 @@ export function MobileRuntimePicker({
 
   const chooseProvider = (nextProvider: ChatProvider) => {
     setDraft({ provider: nextProvider, model: "", effort: null, speed: null });
+    setRailSelection(nextProvider);
     setCatalogError(null);
     void loadModels(nextProvider);
   };
@@ -130,6 +184,41 @@ export function MobileRuntimePicker({
     const next = selectMobileModel(draft, draft.provider, option);
     setDraft(next);
     onChange(next);
+  };
+
+  const chooseFavorite = (
+    favorite: RuntimeFavorite,
+    option: ProviderModelCatalog["models"][number],
+  ) => {
+    const next = selectMobileModel(draft, favorite.provider, option);
+    setDraft(next);
+    onChange(next);
+  };
+
+  const setFavoriteActive = (favorite: RuntimeFavorite, isFavorite: boolean) => {
+    const without = favoritesRef.current.filter((item) => favoriteKey(item) !== favoriteKey(favorite));
+    const optimistic = isFavorite ? [...without, favorite] : without;
+    applyFavorites(optimistic);
+    if (!isFavorite && railSelection === "favorites" && optimistic.length === 0) {
+      setRailSelection(draft.provider);
+      void loadModels(draft.provider);
+    }
+    favoriteMutationRef.current = favoriteMutationRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        const confirmed = await client.request<RuntimeFavorite[]>("set_runtime_favorite", {
+          favorite,
+          isFavorite,
+        });
+        applyFavorites(confirmed);
+      })
+      .catch(async () => {
+        try {
+          applyFavorites(await client.request<RuntimeFavorite[]>("runtime_favorites"));
+        } catch {
+          // Reconnect reconciliation will refresh the host-owned list.
+        }
+      });
   };
 
   const chooseEffort = (nextEffort: string | null) => {
@@ -201,8 +290,21 @@ export function MobileRuntimePicker({
               style={styles.providerScroller}
               contentContainerStyle={styles.providerRail}
             >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Favorite models"
+                accessibilityState={{ selected: showingFavorites }}
+                onPress={() => {
+                  setRailSelection("favorites");
+                  loadFavoriteCatalogs(favoritesRef.current);
+                }}
+                style={({ pressed }) => [styles.providerChip, showingFavorites && styles.providerChipSelected, pressed && styles.pressed]}
+              >
+                <SymbolView name="star.fill" size={16} weight="semibold" tintColor={showingFavorites ? colors.text : colors.secondary} />
+                <Text style={[styles.providerText, showingFavorites && styles.providerTextSelected]}>Favorites</Text>
+              </Pressable>
               {enabledProfiles.map((profile) => {
-                const selected = profile.provider === draft.provider;
+                const selected = railSelection === profile.provider;
                 return (
                   <Pressable
                     key={profile.id}
@@ -221,13 +323,50 @@ export function MobileRuntimePicker({
 
           <Text style={styles.sectionLabel}>MODEL</Text>
           <BottomSheetScrollView style={styles.modelList} contentContainerStyle={styles.modelListContent}>
-            {loadingProvider === draft.provider ? (
+            {favoritesLoading && showingFavorites ? (
+              <View style={styles.loadingRow}><ActivityIndicator color={colors.accent} /><Text style={styles.loadingText}>Loading favorites…</Text></View>
+            ) : null}
+            {!showingFavorites && loadingProvider === draft.provider ? (
               <View style={styles.loadingRow}><ActivityIndicator color={colors.accent} /><Text style={styles.loadingText}>Loading models…</Text></View>
             ) : null}
-            {loadingProvider !== draft.provider && catalogError ? <Text style={styles.errorText}>{catalogError}</Text> : null}
-            {loadingProvider !== draft.provider && !catalogError && modelOptions.length === 0 ? <Text style={styles.emptyText}>No models were reported by this harness.</Text> : null}
-            {modelOptions.map((option) => {
+            {!showingFavorites && loadingProvider !== draft.provider && catalogError ? <Text style={styles.errorText}>{catalogError}</Text> : null}
+            {!showingFavorites && loadingProvider !== draft.provider && !catalogError && modelOptions.length === 0 ? <Text style={styles.emptyText}>No models were reported by this harness.</Text> : null}
+            {showingFavorites && !favoritesLoading && favoriteRows.length === 0 ? <Text style={styles.emptyText}>Star a model to keep it here.</Text> : null}
+            {showingFavorites ? favoriteRows.map(({ favorite, option, profile }) => {
+              const selected = favorite.provider === draft.provider && option.model === draft.model;
+              return (
+                <Pressable
+                  key={favoriteKey(favorite)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  onPress={() => chooseFavorite(favorite, option)}
+                  style={({ pressed }) => [styles.modelRow, selected && styles.modelRowSelected, pressed && styles.pressed]}
+                >
+                  <MobileProviderIcon provider={favorite.provider} size={18} />
+                  <View style={styles.modelCopy}>
+                    <Text numberOfLines={1} style={styles.modelName}>{option.displayName || option.model}</Text>
+                    <Text numberOfLines={1} style={styles.modelMeta}>{profile?.displayName || favorite.provider}</Text>
+                  </View>
+                  {selected ? <SymbolView name="checkmark" size={16} weight="bold" tintColor={colors.accent} /> : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Remove ${option.displayName || option.model} from favorites`}
+                    accessibilityState={{ selected: true }}
+                    hitSlop={8}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      setFavoriteActive(favorite, false);
+                    }}
+                    style={styles.favoriteButton}
+                  >
+                    <SymbolView name="star.fill" size={17} weight="semibold" tintColor={colors.accent} />
+                  </Pressable>
+                </Pressable>
+              );
+            }) : modelOptions.map((option) => {
               const selected = option.model === draft.model;
+              const favorite: RuntimeFavorite = { provider: draft.provider, model: option.model, source: "catalog" };
+              const isFavorite = favoriteKeys.has(favoriteKey(favorite));
               return (
                 <Pressable
                   key={option.model}
@@ -243,6 +382,19 @@ export function MobileRuntimePicker({
                     ) : null}
                   </View>
                   {selected ? <SymbolView name="checkmark" size={16} weight="bold" tintColor={colors.accent} /> : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${isFavorite ? "Remove" : "Add"} ${option.displayName || option.model} ${isFavorite ? "from" : "to"} favorites`}
+                    accessibilityState={{ selected: isFavorite }}
+                    hitSlop={8}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      setFavoriteActive(favorite, !isFavorite);
+                    }}
+                    style={styles.favoriteButton}
+                  >
+                    <SymbolView name={isFavorite ? "star.fill" : "star"} size={17} weight="semibold" tintColor={isFavorite ? colors.accent : colors.tertiary} />
+                  </Pressable>
                 </Pressable>
               );
             })}
@@ -320,6 +472,7 @@ const styles = StyleSheet.create({
   modelCopy: { flex: 1, minWidth: 0 },
   modelName: { color: colors.text, fontSize: 15, fontWeight: "600" },
   modelMeta: { color: colors.tertiary, fontSize: 11, lineHeight: 15, marginTop: 3 },
+  favoriteButton: { width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center" },
   loadingRow: { minHeight: 90, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 9 },
   loadingText: { color: colors.secondary, fontSize: 14 },
   errorText: { color: colors.danger, fontSize: 13, lineHeight: 18, padding: 12 },

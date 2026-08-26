@@ -1,4 +1,5 @@
 import {
+  type ComponentProps,
   type CSSProperties,
   KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -9,7 +10,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
 import {
   ALL_PROVIDERS,
   ChatProvider,
@@ -19,6 +19,7 @@ import {
 import {
   EffortLevel,
   ProviderModelOption,
+  RuntimeFavoriteSelection,
   RuntimeRecentSelection,
   RuntimeRecentSource,
   RuntimeSelection,
@@ -27,15 +28,20 @@ import {
   filterUnavailableProvidersForQuery,
   formatEffortLabel,
   formatTriggerLabel,
+  loadFavorites,
   loadRecents,
+  modelIdentityKey,
   normalizeEffort,
   normalizeSpeed,
   preferredModel,
   pushRecent,
   resolveModels,
   selectionKey,
+  setFavorite,
+  storeFavorites,
   type SearchableProviderRow,
 } from "../runtime/modelCatalog";
+import { ipc } from "../ipc";
 import {
   providerCatalogContextKey,
   readCachedCatalog,
@@ -43,6 +49,7 @@ import {
 } from "../store/modelCatalogStore";
 import { visibleProviderModels } from "../providerSettings";
 import { Icons } from "./Icons";
+import { IconButton } from "@/components/ui/icon-button";
 import { ProviderIcon } from "./ProviderIcon";
 import {
   alignRuntimeOptionToTop,
@@ -50,8 +57,27 @@ import {
   shouldConsumeRuntimePickerOutsidePointer,
 } from "./runtimePickerNavigation";
 import { Button } from "@/components/ui/button";
-import { Field, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { Separator } from "@/components/ui/separator";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 
 export type RuntimePickerChange = RuntimeSelection;
 
@@ -83,24 +109,75 @@ interface DraftRuntimeSelection extends RuntimeSelection {
   source: RuntimeRecentSource;
 }
 
-interface PopoverLayout {
-  left: number;
-  top: number;
-  maxHeight: number;
-}
-
 interface SearchResult {
   provider: ChatProvider;
   providerLabel: string;
   option: ProviderModelOption;
 }
 
-type RuntimeRailSelection = ChatProvider | "recents";
+type RuntimeRailSelection = ChatProvider | "favorites" | "recents";
 type RuntimeNavigationColumn = "providers" | "models" | "effort" | "inherit";
 
-const PROVIDER_RAIL_BASE_HEIGHT = 51;
+const PROVIDER_RAIL_BASE_HEIGHT = 86;
 const PROVIDER_RAIL_ROW_HEIGHT = 35;
 const POPOVER_FIXED_CHROME_HEIGHT = 110;
+const MODEL_TOOLTIP_DELAY = 700;
+
+function modelCommandValue(provider: ChatProvider, model: string): string {
+  return `model:${provider}:${model}`;
+}
+
+function searchCommandValue(provider: ChatProvider, model: string): string {
+  return `search:${provider}:${model}`;
+}
+
+function recentCommandValue(recent: RuntimeRecentSelection): string {
+  return `recent:${selectionKey(recent)}`;
+}
+
+function favoriteCommandValue(favorite: RuntimeFavoriteSelection): string {
+  return `favorite:${modelIdentityKey(favorite)}`;
+}
+
+function RuntimeRailButton({
+  tooltip,
+  disabled,
+  children,
+  ...props
+}: ComponentProps<typeof Button> & { tooltip: string }) {
+  return (
+    <Tooltip>
+      {disabled ? (
+        <TooltipTrigger
+          render={<span className="flex w-full" aria-label={tooltip} tabIndex={0} />}
+        >
+          <Button data-runtime-rail-button disabled {...props}>{children}</Button>
+        </TooltipTrigger>
+      ) : (
+        <TooltipTrigger render={<Button data-runtime-rail-button {...props} />}>
+          {children}
+        </TooltipTrigger>
+      )}
+      <TooltipContent side="left">{tooltip}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+function RuntimeModelOption({
+  tooltip,
+  children,
+  ...props
+}: ComponentProps<typeof CommandItem> & { tooltip?: string }) {
+  if (!tooltip) return <CommandItem {...props}>{children}</CommandItem>;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<CommandItem {...props} />}>
+        {children}
+      </TooltipTrigger>
+      <TooltipContent side="right">{tooltip}</TooltipContent>
+    </Tooltip>
+  );
+}
 
 function selectionDisplayText(
   selection: RuntimeSelection,
@@ -108,6 +185,42 @@ function selectionDisplayText(
 ): string {
   const { model, knobs } = formatTriggerLabel(selection, options);
   return [model, ...knobs].join(" · ");
+}
+
+function ModelFavoriteButton({
+  favorite,
+  active,
+  onToggle,
+}: {
+  favorite: RuntimeFavoriteSelection;
+  active: boolean;
+  onToggle: (favorite: RuntimeFavoriteSelection) => void;
+}) {
+  const label = active ? "Remove from favorites" : "Add to favorites";
+  return (
+    <IconButton
+      type="button"
+      size="icon-xs"
+      className="runtime-favorite-toggle"
+      label={label}
+      tooltip={label}
+      aria-pressed={active}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+      }}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onToggle(favorite);
+      }}
+    >
+      <Icons.star fill={active ? "currentColor" : "none"} />
+    </IconButton>
+  );
 }
 
 export function RuntimePicker({
@@ -166,13 +279,12 @@ export function RuntimePicker({
   });
   const [recents, setRecents] = useState<RuntimeRecentSelection[]>(() =>
     loadRecents(recentsContextKey));
+  const [favorites, setFavorites] = useState<RuntimeFavoriteSelection[]>(() =>
+    loadFavorites(hostId));
   const [railSelection, setRailSelection] = useState<RuntimeRailSelection>(provider);
-  const [popoverLayout, setPopoverLayout] = useState<PopoverLayout>({
-    left: 0,
-    top: 0,
-    maxHeight: 680,
-  });
-  const [popoverChromeHeight, setPopoverChromeHeight] = useState(POPOVER_FIXED_CHROME_HEIGHT);
+  const [activeCommandValue, setActiveCommandValue] = useState(
+    modelCommandValue(provider, model || "Default"),
+  );
   const pickerId = useId();
   const searchId = `${pickerId}-search`;
   const keyboardHelpId = `${pickerId}-keyboard-help`;
@@ -180,16 +292,20 @@ export function RuntimePicker({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
-  const headerRef = useRef<HTMLDivElement>(null);
-  const inheritRef = useRef<HTMLDivElement>(null);
-  const footerRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const modelListRef = useRef<HTMLDivElement>(null);
   const shouldRevealSelectedRef = useRef(false);
   const outsideGestureCleanupRef = useRef<(() => void) | null>(null);
+  const pickerOpenRef = useRef(false);
+  const railTouchedRef = useRef(false);
+  const favoritesRef = useRef(favorites);
+  const favoriteMutationRef = useRef<Promise<void>>(Promise.resolve());
+  const favoritesHostKeyRef = useRef(hostId?.trim() || "local");
+  favoritesHostKeyRef.current = hostId?.trim() || "local";
   const catalogEntries = catalogContext?.entries ?? cachedCatalogEntries;
 
   const updateOpen = useCallback((nextOpen: boolean) => {
+    pickerOpenRef.current = nextOpen;
     setOpen(nextOpen);
     onOpenChange?.(nextOpen);
   }, [onOpenChange]);
@@ -229,6 +345,43 @@ export function RuntimePicker({
   useEffect(() => {
     setRecents(loadRecents(recentsContextKey));
   }, [recentsContextKey]);
+
+  const favoritesHostKey = hostId?.trim() || "local";
+  const applyHostFavorites = useCallback((next: RuntimeFavoriteSelection[]) => {
+    const stored = storeFavorites(hostId, next);
+    favoritesRef.current = stored;
+    setFavorites(stored);
+    return stored;
+  }, [hostId]);
+  const refreshFavorites = useCallback(async () => {
+    const requestedHost = favoritesHostKey;
+    try {
+      const next = await ipc.runtimeFavorites(hostId);
+      if (favoritesHostKeyRef.current !== requestedHost) return favoritesRef.current;
+      return applyHostFavorites(next);
+    } catch {
+      return favoritesRef.current;
+    }
+  }, [applyHostFavorites, favoritesHostKey, hostId]);
+
+  useEffect(() => {
+    const cached = loadFavorites(hostId);
+    favoritesRef.current = cached;
+    setFavorites(cached);
+    void refreshFavorites();
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void ipc.onRuntimeFavoritesChanged(hostId, (next) => {
+      if (active) applyHostFavorites(next);
+    }).then((cleanup) => {
+      if (active) unlisten = cleanup;
+      else cleanup();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [applyHostFavorites, hostId, refreshFavorites]);
 
   const ensureModels = useCallback((
     target: ChatProvider,
@@ -291,7 +444,9 @@ export function RuntimePicker({
   const providerRailHeight = PROVIDER_RAIL_BASE_HEIGHT
     + Math.max(enabledProviders.length, 1) * PROVIDER_RAIL_ROW_HEIGHT;
   const canInherit = !!inheritLabel && !!onUseInherited;
-  const desiredPopoverHeight = popoverChromeHeight + providerRailHeight;
+  const desiredPopoverHeight = POPOVER_FIXED_CHROME_HEIGHT
+    + (canInherit ? 45 : 0)
+    + providerRailHeight;
 
   const searchResults = useMemo<SearchResult[]>(() => {
     if (!query.trim()) return [];
@@ -317,6 +472,20 @@ export function RuntimePicker({
     return row.models.some((option) => option.model === recent.model);
   }), [catalogEntries, profileRows, recents]);
 
+  const visibleFavorites = useMemo(() => favorites.filter((favorite) => {
+    const row = profileRows.find((candidate) => candidate.provider === favorite.provider);
+    if (!row?.enabled) return false;
+    if (favorite.source === "custom") return true;
+    const entry = catalogEntries[favorite.provider];
+    if (entry?.status === "unavailable") return false;
+    if (entry?.status !== "live" && entry?.status !== "cached") return true;
+    return row.models.some((option) => option.model === favorite.model);
+  }), [catalogEntries, favorites, profileRows]);
+  const favoriteKeys = useMemo(
+    () => new Set(favorites.map(modelIdentityKey)),
+    [favorites],
+  );
+
   const queryLoading = !!query.trim() && enabledProviders.some((candidate) => {
     const status = catalogEntries[candidate]?.status ?? "idle";
     return status === "idle" || status === "loading";
@@ -329,7 +498,50 @@ export function RuntimePicker({
     query,
   );
   const selectedCatalogEntry = catalogEntries[draft.provider];
+  const showingFavorites = !query.trim() && railSelection === "favorites";
   const showingRecents = !query.trim() && railSelection === "recents";
+  const visibleCommandValues = useMemo(() => {
+    if (query.trim()) {
+      return searchResults.map((result) =>
+        searchCommandValue(result.provider, result.option.model));
+    }
+    if (showingFavorites) return visibleFavorites.map(favoriteCommandValue);
+    if (showingRecents) return visibleRecents.map(recentCommandValue);
+    return activeDraftModels.map((option) => modelCommandValue(draft.provider, option.model));
+  }, [
+    activeDraftModels,
+    draft.provider,
+    query,
+    searchResults,
+    showingFavorites,
+    showingRecents,
+    visibleFavorites,
+    visibleRecents,
+  ]);
+
+  useEffect(() => {
+    if (!open) return;
+    const preferred = query.trim()
+      ? visibleCommandValues[0]
+      : showingFavorites
+        ? visibleCommandValues.find((_, index) =>
+            modelIdentityKey(visibleFavorites[index]) === modelIdentityKey(draft))
+        : showingRecents
+        ? visibleCommandValues.find((_, index) =>
+            selectionKey(visibleRecents[index]) === selectionKey(draft))
+        : visibleCommandValues.find((value) =>
+            value === modelCommandValue(draft.provider, draft.model));
+    setActiveCommandValue(preferred ?? visibleCommandValues[0] ?? "");
+  }, [
+    draft,
+    open,
+    query,
+    showingFavorites,
+    showingRecents,
+    visibleCommandValues,
+    visibleFavorites,
+    visibleRecents,
+  ]);
 
   useEffect(() => {
     void prefetchCatalogs({
@@ -374,7 +586,7 @@ export function RuntimePicker({
   }, [disabled, open, updateOpen]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !guardParentDialogDismissal) return;
     const closeOnOutsidePointer = (event: PointerEvent) => {
       const target = event.target as Node;
       if (!rootRef.current?.contains(target) && !popoverRef.current?.contains(target)) {
@@ -387,136 +599,25 @@ export function RuntimePicker({
           event.preventDefault();
           event.stopImmediatePropagation();
           guardParentDialogThroughOutsideClick();
+          setQuery("");
           setOpen(false);
-          return;
         }
-        updateOpen(false);
       }
     };
-    window.addEventListener("pointerdown", closeOnOutsidePointer, guardParentDialogDismissal);
-    return () => window.removeEventListener(
-      "pointerdown",
-      closeOnOutsidePointer,
-      guardParentDialogDismissal,
-    );
-  }, [guardParentDialogDismissal, guardParentDialogThroughOutsideClick, open, updateOpen]);
+    window.addEventListener("pointerdown", closeOnOutsidePointer, true);
+    return () => window.removeEventListener("pointerdown", closeOnOutsidePointer, true);
+  }, [guardParentDialogDismissal, guardParentDialogThroughOutsideClick, open]);
 
   useLayoutEffect(() => {
-    if (!open) return;
-
-    const measureChrome = () => {
-      const popover = popoverRef.current;
-      const header = headerRef.current;
-      const footer = footerRef.current;
-      if (!popover || !header || !footer) return;
-
-      const style = window.getComputedStyle(popover);
-      const outerChrome = [
-        style.paddingTop,
-        style.paddingBottom,
-        style.borderTopWidth,
-        style.borderBottomWidth,
-      ].reduce((sum, value) => sum + (Number.parseFloat(value) || 0), 0);
-      const measured = Math.ceil(
-        outerChrome
-        + header.getBoundingClientRect().height
-        + (inheritRef.current?.getBoundingClientRect().height ?? 0)
-        + footer.getBoundingClientRect().height,
-      );
-      setPopoverChromeHeight((current) => current === measured ? current : measured);
-    };
-
-    measureChrome();
-    const observer = new ResizeObserver(measureChrome);
-    if (headerRef.current) observer.observe(headerRef.current);
-    if (inheritRef.current) observer.observe(inheritRef.current);
-    if (footerRef.current) observer.observe(footerRef.current);
-    return () => observer.disconnect();
-  }, [canInherit, draftEffortLevels, open]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    const updateLayout = () => {
-      const rect = rootRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const viewportPadding = 12;
-      const anchorGap = 7;
-      const above = Math.max(0, rect.top - viewportPadding - anchorGap);
-      const below = Math.max(0, window.innerHeight - rect.bottom - viewportPadding - anchorGap);
-      const preferredSpace = placement === "top" ? above : below;
-      const alternateSpace = placement === "top" ? below : above;
-      const effectivePlacement = preferredSpace >= desiredPopoverHeight || preferredSpace >= alternateSpace
-        ? placement
-        : placement === "top" ? "bottom" : "top";
-      const availableHeight = effectivePlacement === "top" ? above : below;
-      // When the anchored side is too short but the viewport itself can fit
-      // the popover, slide it over the anchor instead of clipping rows.
-      const viewportCap = window.innerHeight - viewportPadding * 2;
-      const overlap = Math.max(
-        0,
-        Math.min(desiredPopoverHeight, viewportCap, 680) - availableHeight,
-      );
-      const width = Math.min(420, window.innerWidth - viewportPadding * 2);
-      const maxHeight = Math.max(0, Math.min(680, availableHeight + overlap));
-      const popoverHeight = Math.min(desiredPopoverHeight, maxHeight);
-      const left = Math.min(
-        Math.max(rect.left, viewportPadding),
-        window.innerWidth - viewportPadding - width,
-      );
-      const top = effectivePlacement === "top"
-        ? rect.top - anchorGap + overlap - popoverHeight
-        : rect.bottom + anchorGap - overlap;
-      setPopoverLayout({
-        left,
-        top: Math.min(
-          Math.max(top, viewportPadding),
-          window.innerHeight - viewportPadding - popoverHeight,
-        ),
-        maxHeight,
-      });
-    };
-    updateLayout();
-    window.addEventListener("resize", updateLayout);
-    window.addEventListener("scroll", updateLayout, true);
-    return () => {
-      window.removeEventListener("resize", updateLayout);
-      window.removeEventListener("scroll", updateLayout, true);
-    };
-  }, [desiredPopoverHeight, open, placement]);
-
-  const restoreTriggerFocus = () => {
-    requestAnimationFrame(() => triggerRef.current?.focus());
-  };
-
-  const closeAndRestoreFocus = () => {
-    updateOpen(false);
-    setQuery("");
-    restoreTriggerFocus();
-  };
-
-  useEffect(() => {
-    if (!open) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      updateOpen(false);
-      setQuery("");
-      restoreTriggerFocus();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [open, updateOpen]);
-
-  useLayoutEffect(() => {
-    if (!open || query.trim() || showingRecents || !shouldRevealSelectedRef.current) return;
+    if (!open || query.trim() || showingFavorites || showingRecents
+      || !shouldRevealSelectedRef.current) return;
     const selected = modelListRef.current?.querySelector<HTMLElement>(
-      '[data-runtime-column="models"][aria-pressed="true"]',
+      '[data-runtime-column="models"][data-checked]',
     );
     if (!selected || !modelListRef.current) return;
     alignRuntimeOptionToTop(modelListRef.current, selected);
     shouldRevealSelectedRef.current = false;
-  }, [activeDraftModels, draft.model, open, query, showingRecents]);
+  }, [activeDraftModels, draft.model, open, query, showingFavorites, showingRecents]);
 
   const openPicker = () => {
     const knownModels = resolveModels(provider, catalogEntries[provider]?.models);
@@ -524,26 +625,62 @@ export function RuntimePicker({
       || knownModels.some((option) => option.model === committedSelection.model)
       ? "catalog"
       : "custom";
+    const persistedFavorites = favoritesRef.current;
+    const availableFavorites = persistedFavorites.filter((favorite) => {
+      const row = profileRows.find((candidate) => candidate.provider === favorite.provider);
+      if (!row?.enabled) return false;
+      if (favorite.source === "custom") return true;
+      const entry = catalogEntries[favorite.provider];
+      if (entry?.status === "unavailable") return false;
+      if (entry?.status !== "live" && entry?.status !== "cached") return true;
+      return row.models.some((option) => option.model === favorite.model);
+    });
+    const openToFavorites = availableFavorites.length > 0;
+    const selectedFavorite = availableFavorites.find((favorite) =>
+      modelIdentityKey(favorite) === modelIdentityKey(committedSelection));
     setDraft({ ...committedSelection, source });
+    setFavorites(persistedFavorites);
     setQuery("");
-    setRailSelection(provider);
-    shouldRevealSelectedRef.current = true;
+    railTouchedRef.current = false;
+    setRailSelection(openToFavorites ? "favorites" : provider);
+    setActiveCommandValue(openToFavorites
+      ? favoriteCommandValue(selectedFavorite ?? availableFavorites[0])
+      : modelCommandValue(provider, committedSelection.model));
+    shouldRevealSelectedRef.current = !openToFavorites;
     updateOpen(true);
+    void refreshFavorites().then((next) => {
+      if (!pickerOpenRef.current || railTouchedRef.current || next.length === 0) return;
+      const available = next.filter((favorite) => {
+        const row = profileRows.find((candidate) => candidate.provider === favorite.provider);
+        if (!row?.enabled) return false;
+        if (favorite.source === "custom") return true;
+        const entry = catalogEntries[favorite.provider];
+        if (entry?.status === "unavailable") return false;
+        if (entry?.status !== "live" && entry?.status !== "cached") return true;
+        return row.models.some((option) => option.model === favorite.model);
+      });
+      if (available.length === 0) return;
+      const selected = available.find((favorite) =>
+        modelIdentityKey(favorite) === modelIdentityKey(committedSelection));
+      setRailSelection("favorites");
+      setActiveCommandValue(favoriteCommandValue(selected ?? available[0]));
+      shouldRevealSelectedRef.current = false;
+    });
     const selectedOption = knownModels.find(
       (option) => option.model === committedSelection.model,
     );
     if (provider === "omp" && !selectedOption?.effortLevels?.length) {
       void ensureModels(provider, true, committedSelection.model);
     }
-    requestAnimationFrame(() => searchRef.current?.focus());
   };
 
-  const togglePicker = () => {
-    if (open) {
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (nextOpen) {
+      openPicker();
+    } else {
       updateOpen(false);
-      return;
+      setQuery("");
     }
-    openPicker();
   };
 
   const chooseProvider = (nextProvider: ChatProvider) => {
@@ -558,6 +695,7 @@ export function RuntimePicker({
       source: "catalog",
     });
     setQuery("");
+    railTouchedRef.current = true;
     setRailSelection(nextProvider);
     void ensureModels(
       nextProvider,
@@ -566,7 +704,11 @@ export function RuntimePicker({
     );
   };
 
-  const chooseModel = (nextProvider: ChatProvider, nextModel: string) => {
+  const chooseModel = (
+    nextProvider: ChatProvider,
+    nextModel: string,
+    preserveRailSelection = false,
+  ) => {
     const providerChanged = nextProvider !== draft.provider;
     const nextOption = catalogEntries[nextProvider]?.models?.find(
       (option) => option.model === nextModel,
@@ -581,7 +723,7 @@ export function RuntimePicker({
       source: "catalog",
     };
     setDraft(nextDraft);
-    setRailSelection(nextProvider);
+    if (!preserveRailSelection) setRailSelection(nextProvider);
     void ensureModels(
       nextProvider,
       nextProvider === "omp",
@@ -619,6 +761,38 @@ export function RuntimePicker({
     commitSelection(nextDraft);
   };
 
+  const chooseFavorite = (favorite: RuntimeFavoriteSelection) => {
+    if (favorite.source === "custom") {
+      chooseRecent({ ...favorite, effort: null, speed: null });
+      return;
+    }
+    chooseModel(favorite.provider, favorite.model, true);
+  };
+
+  const handleToggleFavorite = (favorite: RuntimeFavoriteSelection) => {
+    const key = modelIdentityKey(favorite);
+    const wasFavorite = favoritesRef.current.some((item) => modelIdentityKey(item) === key);
+    const next = setFavorite(favorite, !wasFavorite, favoritesRef.current);
+    favoritesRef.current = next;
+    setFavorites(next);
+    if (showingFavorites && wasFavorite
+      && visibleFavorites.every((item) => modelIdentityKey(item) === key)) {
+      setRailSelection(draft.provider);
+      setActiveCommandValue(modelCommandValue(draft.provider, draft.model));
+      shouldRevealSelectedRef.current = true;
+    }
+    const requestedHost = favoritesHostKey;
+    favoriteMutationRef.current = favoriteMutationRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        const confirmed = await ipc.setRuntimeFavorite(favorite, !wasFavorite, hostId);
+        if (favoritesHostKeyRef.current === requestedHost) applyHostFavorites(confirmed);
+      })
+      .catch(async () => {
+        if (favoritesHostKeyRef.current === requestedHost) await refreshFavorites();
+      });
+  };
+
   const setEffort = (value: EffortLevel | null) => {
     const nextDraft = { ...draft, effort: value };
     setDraft(nextDraft);
@@ -645,12 +819,6 @@ export function RuntimePicker({
   };
 
   const handlePopoverKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      closeAndRestoreFocus();
-      return;
-    }
     const target = event.target as HTMLElement;
     const targetButton = target.closest<HTMLElement>("[data-runtime-navigable]");
     const targetColumn = targetButton?.dataset.runtimeColumn as RuntimeNavigationColumn | undefined;
@@ -665,360 +833,465 @@ export function RuntimePicker({
         ?? options[0];
     };
 
-    if (event.key === "Enter" && target === searchRef.current) {
-      const option = preferredInColumn("models");
-      if (!option) return;
-      event.preventDefault();
-      option.click();
-      return;
-    }
-
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      if (targetColumn === "effort") return;
+      if (target === searchRef.current && event.key === "ArrowRight") return;
       const nextColumn: RuntimeNavigationColumn = event.key === "ArrowLeft"
         ? "providers"
         : "models";
       if (targetColumn === nextColumn) return;
-      const option = preferredInColumn(nextColumn);
+      const option = nextColumn === "models"
+        ? searchRef.current
+        : preferredInColumn(nextColumn);
       if (!option) return;
       event.preventDefault();
+      event.stopPropagation();
       option.focus();
       return;
     }
 
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     if (target.tagName === "INPUT" && target !== searchRef.current) return;
+    if (target === searchRef.current || targetColumn === "models") return;
     const column = targetColumn ?? "models";
     const navigable = optionsInColumn(column);
     if (navigable.length === 0) return;
     event.preventDefault();
+    event.stopPropagation();
     const currentIndex = targetButton ? navigable.indexOf(targetButton) : -1;
-    const nextIndex = target === searchRef.current
-      ? navigable.indexOf(preferredInColumn(column) ?? navigable[0])
-      : nextRuntimeOptionIndex(
-          navigable.length,
-          currentIndex,
-          event.key === "ArrowDown" ? "next" : "previous",
-        );
+    const nextIndex = nextRuntimeOptionIndex(
+      navigable.length,
+      currentIndex,
+      event.key === "ArrowDown" ? "next" : "previous",
+    );
     if (nextIndex !== null) navigable[nextIndex]?.focus();
   };
 
   return (
-    <div className="runtime-picker" ref={rootRef}>
-      <Button
-        ref={triggerRef}
-        type="button"
-        variant={triggerVariant}
-        className="w-full justify-start"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label={`Provider and model selection: ${triggerDisplayText}`}
-        disabled={disabled}
-        onClick={togglePicker}
-      >
-        {inherited
-          ? <Icons.shuffle data-icon="inline-start" />
-          : <ProviderIcon provider={provider} size={14} style={{ width: 14, height: 14 }} />}
-        <span className="min-w-0 flex-1 truncate text-left">{triggerDisplayText}</span>
-        <Icons.chevronDown data-icon="inline-end" />
-      </Button>
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <div className="runtime-picker" ref={rootRef}>
+        <PopoverTrigger
+          render={(
+            <Button
+              ref={triggerRef}
+              type="button"
+              variant={triggerVariant}
+              className="w-full justify-start"
+              aria-label={`Provider and model selection: ${triggerDisplayText}`}
+              disabled={disabled}
+            />
+          )}
+        >
+          {inherited
+            ? <Icons.shuffle data-icon="inline-start" />
+            : <ProviderIcon provider={provider} size={14} style={{ width: 14, height: 14 }} />}
+          <span className="min-w-0 flex-1 truncate text-left">{triggerDisplayText}</span>
+          <Icons.chevronDown data-icon="inline-end" />
+        </PopoverTrigger>
 
-      {open && createPortal(
-        <div
+        <PopoverContent
           ref={popoverRef}
           className="runtime-popover"
-          role="dialog"
-          aria-modal="false"
+          align="start"
+          collisionAvoidance={{ side: "none", align: "shift", fallbackAxisSide: "none" }}
+          collisionPadding={12}
+          initialFocus={searchRef}
+          positionMethod="fixed"
+          side={placement}
+          sideOffset={7}
           aria-label="Provider and model selection"
           aria-describedby={keyboardHelpId}
           style={{
-            left: popoverLayout.left,
-            top: popoverLayout.top,
-            maxHeight: popoverLayout.maxHeight,
             "--runtime-popover-height": `${desiredPopoverHeight}px`,
             "--runtime-provider-rail-height": `${providerRailHeight}px`,
           } as CSSProperties}
-          onKeyDown={handlePopoverKeyDown}
+          onKeyDownCapture={handlePopoverKeyDown}
           onMouseDown={(event) => {
-            // Buttons must not take focus on click: focusing a partially
-            // clipped rail button auto-scrolls the rail (icons visibly jump),
-            // and it steals focus from the search field. Keyboard navigation
-            // still focuses buttons explicitly via handlePopoverKeyDown.
+            // Keep pointer selection in the search field so provider and
+            // effort clicks do not make a clipped rail auto-scroll.
             if ((event.target as HTMLElement).closest("button")) event.preventDefault();
           }}
         >
-          <div ref={headerRef}>
+          <Command
+            className="runtime-command"
+            shouldFilter={false}
+            loop
+            value={activeCommandValue}
+            onValueChange={setActiveCommandValue}
+          >
             <p id={keyboardHelpId} className="sr-only">
               Use up and down arrow keys to move within a list, left and right arrow keys to move
               between providers and models, Enter to select, and Escape to close.
             </p>
-            <Field>
-              <FieldLabel htmlFor={searchId} className="sr-only">Search models and providers</FieldLabel>
-              <div className="relative">
-                <Icons.search className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <Input
-                  id={searchId}
-                  variant="ghost"
-                  className="pl-8"
-                  ref={searchRef}
-                  value={query}
-                  aria-label="Search models and providers"
-                  placeholder="Search models, providers…"
-                  spellCheck={false}
-                  autoComplete="off"
-                  autoCorrect="off"
-                  autoCapitalize="off"
-                  onChange={(event) => setQuery(event.target.value)}
-                />
-              </div>
-            </Field>
-          </div>
+            <CommandInput
+              id={searchId}
+              ref={searchRef}
+              value={query}
+              aria-label="Search models and providers"
+              placeholder="Search models, providers…"
+              spellCheck={false}
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              onValueChange={setQuery}
+            />
 
-          {canInherit && (
-            <div ref={inheritRef} className="runtime-inherit-option">
-              <Button
-                type="button"
-                variant={inherited ? "secondary" : "ghost"}
-                className="h-auto w-full justify-start text-left"
-                aria-pressed={inherited}
-                data-runtime-navigable
-                data-runtime-column="inherit"
-                onClick={() => {
-                  onUseInherited();
-                }}
-              >
-                <Icons.shuffle data-icon="inline-start" />
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span>{inheritLabel}</span>
-                  {inheritDescription && (
-                    <span className="text-xs text-muted-foreground">{inheritDescription}</span>
-                  )}
-                </span>
-                {inherited && <Icons.check aria-hidden="true" />}
-              </Button>
-            </div>
-          )}
-
-          <div className="runtime-columns">
-            <div className="runtime-col providers">
-              <div
-                className="runtime-options runtime-provider-rail"
-                role="group"
-                aria-label="Recent selections and providers"
-              >
+            {canInherit && (
+              <div className="runtime-inherit-option">
                 <Button
                   type="button"
-                  variant={showingRecents ? "secondary" : "ghost"}
-                  className="h-auto min-h-8 w-full justify-center"
-                  disabled={visibleRecents.length === 0}
-                  aria-pressed={showingRecents}
-                  aria-label="Recent selections"
-                  title={visibleRecents.length > 0 ? "Recent selections" : "No recent selections"}
+                  variant={inherited ? "secondary" : "ghost"}
+                  className="h-auto w-full justify-start text-left"
+                  aria-pressed={inherited}
                   data-runtime-navigable
-                  data-runtime-column="providers"
-                  onClick={() => {
-                    setRailSelection("recents");
-                    setQuery("");
-                  }}
+                  data-runtime-column="inherit"
+                  onClick={onUseInherited}
                 >
-                  <Icons.history />
+                  <Icons.shuffle data-icon="inline-start" />
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span>{inheritLabel}</span>
+                    {inheritDescription && (
+                      <span className="text-xs text-muted-foreground">{inheritDescription}</span>
+                    )}
+                  </span>
+                  {inherited && <Icons.check aria-hidden="true" />}
                 </Button>
-                <div className="runtime-provider-rail-divider" aria-hidden="true" />
-                {filtered.providers.map((item) => {
-                  const selected = !query.trim() && railSelection === item.provider;
-                  return (
-                    <Button
-                      type="button"
-                      key={item.provider}
-                      variant={selected ? "secondary" : "ghost"}
-                      className="h-auto min-h-8 w-full justify-center"
-                      disabled={!item.enabled}
-                      aria-pressed={selected}
-                      aria-label={`${item.label}${item.enabled ? "" : " (disabled)"}`}
-                      title={`${item.label}${item.enabled ? "" : " — Disabled"}`}
-                      data-runtime-navigable
-                      data-runtime-column="providers"
-                      onClick={() => chooseProvider(item.provider)}
-                    >
-                      <ProviderIcon provider={item.provider} size={20} />
-                    </Button>
-                  );
-                })}
               </div>
-            </div>
+            )}
 
-            <div className="runtime-col models">
-              <div className="runtime-section-label">
-                {query.trim() ? "Results" : showingRecents ? "Recent" : "Models"}
+            <div className="runtime-columns">
+              <div className="runtime-col providers">
+                <div
+                  className="runtime-options runtime-provider-rail"
+                  role="group"
+                  aria-label="Favorites, recent selections, and providers"
+                >
+                  <RuntimeRailButton
+                    type="button"
+                    variant={showingFavorites ? "secondary" : "ghost"}
+                    className="h-auto min-h-8 w-full justify-center"
+                    disabled={visibleFavorites.length === 0}
+                    aria-pressed={showingFavorites}
+                    aria-label="Favorite models"
+                    tooltip={visibleFavorites.length > 0 ? "Favorite models" : "No favorite models"}
+                    data-runtime-navigable
+                    data-runtime-column="providers"
+                    onClick={() => {
+                      railTouchedRef.current = true;
+                      setRailSelection("favorites");
+                      setQuery("");
+                    }}
+                  >
+                    <Icons.star fill={showingFavorites ? "currentColor" : "none"} />
+                  </RuntimeRailButton>
+                  <RuntimeRailButton
+                    type="button"
+                    variant={showingRecents ? "secondary" : "ghost"}
+                    className="h-auto min-h-8 w-full justify-center"
+                    disabled={visibleRecents.length === 0}
+                    aria-pressed={showingRecents}
+                    aria-label="Recent selections"
+                    tooltip={visibleRecents.length > 0 ? "Recent selections" : "No recent selections"}
+                    data-runtime-navigable
+                    data-runtime-column="providers"
+                    onClick={() => {
+                      railTouchedRef.current = true;
+                      setRailSelection("recents");
+                      setQuery("");
+                    }}
+                  >
+                    <Icons.history />
+                  </RuntimeRailButton>
+                  <Separator className="runtime-provider-rail-divider" />
+                  {filtered.providers.map((item) => {
+                    const selected = !query.trim() && railSelection === item.provider;
+                    return (
+                      <RuntimeRailButton
+                        type="button"
+                        key={item.provider}
+                        variant={selected ? "secondary" : "ghost"}
+                        className="h-auto min-h-8 w-full justify-center"
+                        disabled={!item.enabled}
+                        aria-pressed={selected}
+                        aria-label={`${item.label}${item.enabled ? "" : " (disabled)"}`}
+                        tooltip={`${item.label}${item.enabled ? "" : " — Disabled"}`}
+                        data-runtime-navigable
+                        data-runtime-column="providers"
+                        onClick={() => chooseProvider(item.provider)}
+                      >
+                        <ProviderIcon provider={item.provider} size={20} />
+                      </RuntimeRailButton>
+                    );
+                  })}
+                </div>
               </div>
-              <div
-                ref={modelListRef}
-                className={`runtime-options runtime-model-list ${showingRecents ? "runtime-recent-list" : ""}`}
-                role="group"
-                aria-label={query.trim() ? "Matching models" : showingRecents ? "Recent models" : "Models"}
-              >
-                {query.trim() ? searchResults.map((result) => {
-                  const selected = result.provider === draft.provider && result.option.model === draft.model;
-                  return (
-                    <Button
-                      type="button"
-                      key={`${result.provider}:${result.option.model}`}
-                      variant="ghost"
-                      className="runtime-model-option h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
-                      aria-pressed={selected}
-                      aria-label={`${result.providerLabel} · ${result.option.displayName}`}
-                      data-runtime-navigable
-                      data-runtime-column="models"
-                      title={[result.providerLabel, result.option.description]
-                        .filter(Boolean).join(" · ")}
-                      onClick={() => chooseModel(result.provider, result.option.model)}
-                    >
-                      <ProviderIcon provider={result.provider} size={15} />
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden">
-                        <span className="truncate">{result.option.displayName}</span>
-                        {result.option.description && (
-                          <span className="truncate text-xs text-muted-foreground">{result.option.description}</span>
-                        )}
-                      </span>
-                      {selected && <Icons.check aria-hidden="true" />}
-                    </Button>
-                  );
-                }) : showingRecents ? visibleRecents.map((recent) => {
-                  const recentModels = resolveModels(
-                    recent.provider,
-                    catalogEntries[recent.provider]?.models,
-                  );
-                  const label = selectionDisplayText(recent, recentModels);
-                  const selected = selectionKey(recent) === selectionKey(draft);
-                  return (
-                    <Button
-                      type="button"
-                      key={`${recent.provider}-${recent.model}-${recent.effort ?? ""}-${recent.speed ?? ""}`}
-                      variant="ghost"
-                      className="runtime-model-option h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
-                      aria-pressed={selected}
-                      aria-label={`${providerDisplayName(recent.provider)} · ${label}`}
-                      data-runtime-navigable
-                      data-runtime-column="models"
-                      onClick={() => chooseRecent(recent)}
-                    >
-                      <ProviderIcon provider={recent.provider} size={15} />
-                      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
-                      {selected && <Icons.check aria-hidden="true" />}
-                    </Button>
-                  );
-                }) : activeDraftModels.map((option) => {
-                  const selected = option.model === draft.model
-                    || (draft.model.toLowerCase() === "default"
-                      && option.model.toLowerCase() === "default");
-                  return (
-                    <Button
-                      type="button"
-                      key={option.model}
-                      variant="ghost"
-                      className="runtime-model-option h-auto min-h-8 w-full min-w-0 justify-start overflow-hidden text-left"
-                      aria-pressed={selected}
-                      data-runtime-navigable
-                      data-runtime-column="models"
-                      title={option.description}
-                      onClick={() => chooseModel(draft.provider, option.model)}
-                    >
-                      <span className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden">
-                        <span className="truncate">{option.displayName}</span>
-                        {option.description && (
-                          <span className="truncate text-xs text-muted-foreground">{option.description}</span>
-                        )}
-                      </span>
-                      {selected && <Icons.check aria-hidden="true" />}
-                    </Button>
-                  );
-                })}
 
-                {query.trim() && searchResults.length === 0 && !queryLoading && (
-                  <div className="runtime-empty">No models or providers match “{query}”.</div>
+              <Separator orientation="vertical" className="runtime-columns-separator" />
+
+              <div className="runtime-col models">
+                <div className="runtime-section-label">
+                  {query.trim()
+                    ? "Results"
+                    : showingFavorites
+                      ? "Favorites"
+                      : showingRecents
+                        ? "Recent"
+                        : "Models"}
+                </div>
+                <TooltipProvider delay={MODEL_TOOLTIP_DELAY} timeout={0}>
+                  <CommandList
+                    ref={modelListRef}
+                    className="runtime-options runtime-model-list"
+                    aria-label={query.trim()
+                      ? "Matching models"
+                      : showingFavorites
+                        ? "Favorite models"
+                        : showingRecents
+                          ? "Recent models"
+                          : "Models"}
+                  >
+                  <CommandGroup className="runtime-model-group">
+                    {query.trim() ? searchResults.map((result) => {
+                      const selected = result.provider === draft.provider
+                        && result.option.model === draft.model;
+                      return (
+                        <RuntimeModelOption
+                          key={`${result.provider}:${result.option.model}`}
+                          value={searchCommandValue(result.provider, result.option.model)}
+                          className="runtime-model-option"
+                          data-checked={selected ? "true" : undefined}
+                          data-runtime-column="models"
+                          aria-label={`${result.providerLabel} · ${result.option.displayName}`}
+                          tooltip={[result.providerLabel, result.option.description]
+                            .filter(Boolean).join(" · ")}
+                          onSelect={() => chooseModel(result.provider, result.option.model)}
+                        >
+                          <ProviderIcon provider={result.provider} size={15} />
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden">
+                            <span className="truncate">{result.option.displayName}</span>
+                            {result.option.description && (
+                              <span className="truncate text-xs text-muted-foreground">
+                                {result.option.description}
+                              </span>
+                            )}
+                          </span>
+                          <ModelFavoriteButton
+                            favorite={{
+                              provider: result.provider,
+                              model: result.option.model,
+                              source: "catalog",
+                            }}
+                            active={favoriteKeys.has(modelIdentityKey({
+                              provider: result.provider,
+                              model: result.option.model,
+                            }))}
+                            onToggle={handleToggleFavorite}
+                          />
+                        </RuntimeModelOption>
+                      );
+                    }) : showingFavorites ? visibleFavorites.map((favorite) => {
+                      const favoriteRow = profileRows.find(
+                        (candidate) => candidate.provider === favorite.provider,
+                      );
+                      const favoriteOption = favoriteRow?.models.find(
+                        (option) => option.model === favorite.model,
+                      );
+                      const selected = modelIdentityKey(favorite) === modelIdentityKey(draft);
+                      return (
+                        <RuntimeModelOption
+                          key={modelIdentityKey(favorite)}
+                          value={favoriteCommandValue(favorite)}
+                          className="runtime-model-option"
+                          data-checked={selected ? "true" : undefined}
+                          data-runtime-column="models"
+                          aria-label={`${favoriteRow?.label
+                            ?? providerDisplayName(favorite.provider)} · ${favoriteOption?.displayName
+                            ?? favorite.model}`}
+                          tooltip={favoriteOption?.description}
+                          onSelect={() => chooseFavorite(favorite)}
+                        >
+                          <ProviderIcon provider={favorite.provider} size={15} />
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden">
+                            <span className="truncate">
+                              {favoriteOption?.displayName ?? favorite.model}
+                            </span>
+                            {favoriteOption?.description && (
+                              <span className="truncate text-xs text-muted-foreground">
+                                {favoriteOption.description}
+                              </span>
+                            )}
+                          </span>
+                          <ModelFavoriteButton
+                            favorite={favorite}
+                            active
+                            onToggle={handleToggleFavorite}
+                          />
+                        </RuntimeModelOption>
+                      );
+                    }) : showingRecents ? visibleRecents.map((recent) => {
+                      const recentModels = resolveModels(
+                        recent.provider,
+                        catalogEntries[recent.provider]?.models,
+                      );
+                      const recentDescription = recentModels.find(
+                        (option) => option.model === recent.model,
+                      )?.description;
+                      const label = selectionDisplayText(recent, recentModels);
+                      const selected = selectionKey(recent) === selectionKey(draft);
+                      return (
+                        <RuntimeModelOption
+                          key={`${recent.provider}-${recent.model}-${recent.effort ?? ""}-${recent.speed ?? ""}`}
+                          value={recentCommandValue(recent)}
+                          className="runtime-model-option"
+                          data-checked={selected ? "true" : undefined}
+                          data-runtime-column="models"
+                          aria-label={`${providerDisplayName(recent.provider)} · ${label}`}
+                          tooltip={recentDescription}
+                          onSelect={() => chooseRecent(recent)}
+                        >
+                          <ProviderIcon provider={recent.provider} size={15} />
+                          <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+                          <ModelFavoriteButton
+                            favorite={{
+                              provider: recent.provider,
+                              model: recent.model,
+                              source: recent.source ?? "catalog",
+                            }}
+                            active={favoriteKeys.has(modelIdentityKey(recent))}
+                            onToggle={handleToggleFavorite}
+                          />
+                        </RuntimeModelOption>
+                      );
+                    }) : activeDraftModels.map((option) => {
+                      const selected = option.model === draft.model
+                        || (draft.model.toLowerCase() === "default"
+                          && option.model.toLowerCase() === "default");
+                      return (
+                        <RuntimeModelOption
+                          key={option.model}
+                          value={modelCommandValue(draft.provider, option.model)}
+                          className="runtime-model-option"
+                          data-checked={selected ? "true" : undefined}
+                          data-runtime-column="models"
+                          tooltip={option.description}
+                          onSelect={() => chooseModel(draft.provider, option.model)}
+                        >
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5 overflow-hidden">
+                            <span className="truncate">{option.displayName}</span>
+                            {option.description && (
+                              <span className="truncate text-xs text-muted-foreground">
+                                {option.description}
+                              </span>
+                            )}
+                          </span>
+                          <ModelFavoriteButton
+                            favorite={{
+                              provider: draft.provider,
+                              model: option.model,
+                              source: "catalog",
+                            }}
+                            active={favoriteKeys.has(modelIdentityKey({
+                              provider: draft.provider,
+                              model: option.model,
+                            }))}
+                            onToggle={handleToggleFavorite}
+                          />
+                        </RuntimeModelOption>
+                      );
+                    })}
+                  </CommandGroup>
+
+                  {query.trim() && searchResults.length === 0 && !queryLoading && (
+                    <CommandEmpty className="runtime-empty">
+                      No models or providers match “{query}”.
+                    </CommandEmpty>
+                  )}
+                  </CommandList>
+                </TooltipProvider>
+
+                {!query.trim() && !showingFavorites && !showingRecents
+                  && selectedCatalogEntry?.status === "unavailable" && (
+                  <div className="runtime-status error" role="status">
+                    <span>
+                      Model discovery failed. No substitute models are being shown.
+                      {selectedCatalogEntry.error ? ` ${selectedCatalogEntry.error}` : ""}
+                    </span>
+                    <Button
+                      type="button"
+                      variant={retryVariant}
+                      size="sm"
+                      data-runtime-navigable
+                      data-runtime-column="models"
+                      onClick={() => void ensureModels(draft.provider, true)}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                )}
+                {!!query.trim() && searchUnavailableProviders.length > 0 && !queryLoading && (
+                  <div className="runtime-status error" role="status">
+                    <span>
+                      {searchUnavailableProviders.map((item) => {
+                        const error = catalogEntries[item.provider]?.error;
+                        return `${item.label}: ${error || "Model discovery failed."}`;
+                      }).join(" ")}
+                    </span>
+                  </div>
                 )}
               </div>
-
-              {!query.trim() && !showingRecents && selectedCatalogEntry?.status === "unavailable" && (
-                <div className="runtime-status error" role="status">
-                  <span>
-                    Model discovery failed. No substitute models are being shown.
-                    {selectedCatalogEntry.error ? ` ${selectedCatalogEntry.error}` : ""}
-                  </span>
-                  <Button
-                    type="button"
-                    variant={retryVariant}
-                    size="sm"
-                    data-runtime-navigable
-                    data-runtime-column="models"
-                    onClick={() => void ensureModels(draft.provider, true)}
-                  >
-                    Retry
-                  </Button>
-                </div>
-              )}
-              {!!query.trim() && searchUnavailableProviders.length > 0 && !queryLoading && (
-                <div className="runtime-status error" role="status">
-                  <span>
-                    {searchUnavailableProviders.map((item) => {
-                      const error = catalogEntries[item.provider]?.error;
-                      return `${item.label}: ${error || "Model discovery failed."}`;
-                    }).join(" ")}
-                  </span>
-                </div>
-              )}
             </div>
-          </div>
 
-          <div ref={footerRef} className="runtime-effort-slot h-16 min-h-16 shrink-0">
-            <div className="runtime-knobs">
-              <div className="runtime-knob-row" role="group" aria-label={effortLabel}>
-                <span className="runtime-section-label">{effortLabel}</span>
-                {draftEffortLevels ? (
-                  <div className="runtime-segmented">
-                    <Button
-                      type="button"
-                      variant={!draft.effort ? "secondary" : "ghost"}
+            <div className="runtime-effort-slot h-16 min-h-16 shrink-0">
+              <div className="runtime-knobs">
+                <div className="runtime-knob-row">
+                  <span className="runtime-section-label">{effortLabel}</span>
+                  {draftEffortLevels ? (
+                    <ToggleGroup
+                      className="runtime-segmented"
                       size="sm"
-                      className="min-w-0 flex-1 px-1.5"
-                      aria-pressed={!draft.effort}
-                      title={`Use the provider's default ${effortLabel.toLowerCase()}`}
-                      data-runtime-navigable
-                      data-runtime-column="effort"
-                      onClick={() => setEffort(null)}
+                      aria-label={effortLabel}
+                      value={[draft.effort ?? "default"]}
+                      onValueChange={(values) => {
+                        const value = values[0];
+                        if (!value) return;
+                        setEffort(value === "default" ? null : value as EffortLevel);
+                      }}
                     >
-                      Default
-                    </Button>
-                    {draftEffortLevels.map((level) => (
-                      <Button
-                        type="button"
-                        key={level}
-                        variant={draft.effort === level ? "secondary" : "ghost"}
-                        size="sm"
+                      <ToggleGroupItem
+                        value="default"
                         className="min-w-0 flex-1 px-1.5"
-                        aria-pressed={draft.effort === level}
+                        title={`Use the provider's default ${effortLabel.toLowerCase()}`}
                         data-runtime-navigable
                         data-runtime-column="effort"
-                        onClick={() => setEffort(level)}
                       >
-                        {formatEffortLabel(level)}
-                      </Button>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="runtime-effort-empty">
-                    {selectedCatalogEntry?.status === "live"
-                      || selectedCatalogEntry?.status === "cached"
-                      ? `No configurable ${effortLabel.toLowerCase()}`
-                      : ""}
-                  </span>
-                )}
+                        Default
+                      </ToggleGroupItem>
+                      {draftEffortLevels.map((level) => (
+                        <ToggleGroupItem
+                          key={level}
+                          value={level}
+                          className="min-w-0 flex-1 px-1.5"
+                          data-runtime-navigable
+                          data-runtime-column="effort"
+                        >
+                          {formatEffortLabel(level)}
+                        </ToggleGroupItem>
+                      ))}
+                    </ToggleGroup>
+                  ) : (
+                    <span className="runtime-effort-empty">
+                      {selectedCatalogEntry?.status === "live"
+                        || selectedCatalogEntry?.status === "cached"
+                        ? `No configurable ${effortLabel.toLowerCase()}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-
-        </div>,
-        document.body,
-      )}
-    </div>
+          </Command>
+        </PopoverContent>
+      </div>
+    </Popover>
   );
 }

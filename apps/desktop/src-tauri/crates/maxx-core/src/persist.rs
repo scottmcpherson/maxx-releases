@@ -447,6 +447,37 @@ pub struct TitleGenerationRuntime {
     pub speed: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeFavoriteSource {
+    Catalog,
+    Custom,
+}
+
+/// A host-owned model favorite. Effort and speed are deliberately excluded so
+/// the favorite remains a stable shortcut to a model identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeFavorite {
+    pub provider: ChatProvider,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source: Option<RuntimeFavoriteSource>,
+}
+
+impl RuntimeFavorite {
+    pub fn normalize(mut self) -> Self {
+        self.model = self.model.trim().to_string();
+        if self.model.is_empty() {
+            self.model = "Default".into();
+        }
+        self
+    }
+
+    pub fn has_same_identity(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model
+    }
+}
+
 impl ChatProject {
     pub fn name(&self) -> String {
         Path::new(&self.folder_path)
@@ -655,6 +686,8 @@ pub struct WorkspaceDocument {
         default = "ProviderProfile::default_profiles"
     )]
     pub provider_profiles: Vec<ProviderProfile>,
+    #[serde(rename = "runtimeFavorites", default)]
+    pub runtime_favorites: Vec<RuntimeFavorite>,
     #[serde(default)]
     pub agents: Vec<AgentDefinition>,
     #[serde(
@@ -687,6 +720,7 @@ impl Default for WorkspaceDocument {
             schema_version: CURRENT_WORKSPACE_SCHEMA_VERSION,
             projects: Vec::new(),
             provider_profiles: ProviderProfile::default_profiles(),
+            runtime_favorites: Vec::new(),
             agents: Vec::new(),
             title_generation_runtime: None,
             computer_use: crate::computer_use::ComputerUseSettings::default(),
@@ -720,6 +754,7 @@ impl WorkspaceDocument {
                 })
                 .collect(),
             provider_profiles: self.provider_profiles.clone(),
+            runtime_favorites: self.runtime_favorites.clone(),
             agents: self.agents.clone(),
             title_generation_runtime: self.title_generation_runtime.clone(),
             computer_use: self.computer_use.clone(),
@@ -830,6 +865,18 @@ impl WorkspacePersistence {
 /// runtime events canonically, sort profiles.
 pub fn normalize(document: &mut WorkspaceDocument) {
     document.computer_use.normalize();
+    let mut normalized_favorites = Vec::with_capacity(document.runtime_favorites.len());
+    for favorite in std::mem::take(&mut document.runtime_favorites) {
+        let favorite = favorite.normalize();
+        if normalized_favorites
+            .iter()
+            .any(|current: &RuntimeFavorite| current.has_same_identity(&favorite))
+        {
+            continue;
+        }
+        normalized_favorites.push(favorite);
+    }
+    document.runtime_favorites = normalized_favorites;
     for profile in &mut document.provider_profiles {
         profile.hidden_models = profile
             .hidden_models
@@ -1000,7 +1047,10 @@ mod provider_profile_tests {
             .iter()
             .find(|profile| profile.provider == ChatProvider::Codex)
             .unwrap();
-        assert_eq!(profile.executable_path.as_deref(), Some("/opt/custom/codex"));
+        assert_eq!(
+            profile.executable_path.as_deref(),
+            Some("/opt/custom/codex")
+        );
         assert_eq!(profile.hidden_models, ["gpt-5.3", "gpt-5.4"]);
     }
 
@@ -1011,9 +1061,41 @@ mod provider_profile_tests {
     }
 
     #[test]
+    fn runtime_favorites_are_normalized_deduplicated_and_kept_in_catalog_snapshots() {
+        let mut document = WorkspaceDocument::default();
+        document.runtime_favorites = vec![
+            RuntimeFavorite {
+                provider: ChatProvider::Codex,
+                model: "  gpt-5.6-sol  ".into(),
+                source: Some(RuntimeFavoriteSource::Catalog),
+            },
+            RuntimeFavorite {
+                provider: ChatProvider::Codex,
+                model: "gpt-5.6-sol".into(),
+                source: Some(RuntimeFavoriteSource::Custom),
+            },
+            RuntimeFavorite {
+                provider: ChatProvider::Claude,
+                model: "  ".into(),
+                source: None,
+            },
+        ];
+
+        normalize(&mut document);
+
+        assert_eq!(document.runtime_favorites.len(), 2);
+        assert_eq!(document.runtime_favorites[0].model, "gpt-5.6-sol");
+        assert_eq!(document.runtime_favorites[1].model, "Default");
+        assert_eq!(
+            document.catalog_snapshot().runtime_favorites,
+            document.runtime_favorites
+        );
+    }
+
+    #[test]
     fn browser_agent_access_is_enabled_by_default_and_survives_catalog_snapshots() {
-        let defaulted: WorkspaceDocument = serde_json::from_value(serde_json::json!({}))
-            .expect("workspace defaults");
+        let defaulted: WorkspaceDocument =
+            serde_json::from_value(serde_json::json!({})).expect("workspace defaults");
         assert!(defaulted.browser.enabled);
 
         let mut document = WorkspaceDocument::default();
@@ -1028,7 +1110,8 @@ mod provider_profile_tests {
 
     #[test]
     fn catalog_snapshot_preserves_metadata_without_transcript_content() {
-        let mut thread = ChatThread::new("Large chat".into(), ChatProvider::Codex, "default".into());
+        let mut thread =
+            ChatThread::new("Large chat".into(), ChatProvider::Codex, "default".into());
         thread.messages.push(ChatMessage {
             id: Uuid::new_v4(),
             role: ChatRole::User,

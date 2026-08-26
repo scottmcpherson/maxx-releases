@@ -1,7 +1,12 @@
-// Pure runtime model catalog: discovered capabilities, search, trigger labels, recents.
-// Keep side-effect free except optional localStorage helpers for recents.
+// Pure runtime model catalog: discovered capabilities, search, trigger labels, recents, favorites.
+// Keep side-effect free except optional localStorage helpers for recents and the host-keyed favorites cache.
 
-import { ALL_PROVIDERS, ChatProvider, providerDisplayName } from "../contract/types";
+import {
+  ALL_PROVIDERS,
+  ChatProvider,
+  type RuntimeFavorite,
+  providerDisplayName,
+} from "../contract/types";
 
 export interface ProviderModelOption {
   model: string;
@@ -27,6 +32,13 @@ export type RuntimeRecentSource = "catalog" | "custom";
 /** A persisted selection. `source` is absent on recents written by older builds. */
 export interface RuntimeRecentSelection extends RuntimeSelection {
   source?: RuntimeRecentSource;
+}
+
+/** A stable, user-curated model identity. Effort and speed remain separate choices. */
+export type RuntimeFavoriteSelection = RuntimeFavorite;
+
+export function modelIdentityKey(selection: Pick<RuntimeSelection, "provider" | "model">): string {
+  return `${selection.provider}|${selection.model || "Default"}`;
 }
 
 export function preferredModel(models: ProviderModelOption[]): string {
@@ -339,10 +351,96 @@ export function selectionKey(selection: RuntimeSelection): string {
   ].join("|");
 }
 
+const FAVORITES_CACHE_KEY = "maxx.runtime.favorites-cache.v1";
 const LEGACY_RECENTS_STORAGE_KEY = "maxx.runtime.recents.v1";
 const RECENTS_STORAGE_KEY = "maxx.runtime.recents.v2";
 const DEFAULT_RECENTS_CONTEXT = "__legacy_global__";
 export const MAX_RECENTS = 3;
+
+function sanitizeFavorites(value: unknown): RuntimeFavoriteSelection[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const candidate = item as RuntimeFavoriteSelection;
+    if (!ALL_PROVIDERS.includes(candidate.provider) || typeof candidate.model !== "string") return [];
+    const favorite: RuntimeFavoriteSelection = {
+      provider: candidate.provider,
+      model: candidate.model || "Default",
+      ...(candidate.source === "catalog" || candidate.source === "custom"
+        ? { source: candidate.source }
+        : {}),
+    };
+    const key = modelIdentityKey(favorite);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [favorite];
+  });
+}
+
+function favoriteHostKey(hostId: string | null | undefined): string {
+  return hostId?.trim() || "local";
+}
+
+interface StoredFavoriteCache {
+  version: 1;
+  hosts: Record<string, RuntimeFavoriteSelection[]>;
+}
+
+/** Load the last host-confirmed favorites for instant picker rendering. */
+export function loadFavorites(hostId?: string | null): RuntimeFavoriteSelection[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(FAVORITES_CACHE_KEY);
+    if (!raw) return [];
+    const cache = JSON.parse(raw) as Partial<StoredFavoriteCache>;
+    return sanitizeFavorites(cache.hosts?.[favoriteHostKey(hostId)]);
+  } catch {
+    return [];
+  }
+}
+
+/** Cache only host-confirmed favorites; the host remains the source of truth. */
+export function storeFavorites(
+  hostId: string | null | undefined,
+  favorites: RuntimeFavoriteSelection[],
+): RuntimeFavoriteSelection[] {
+  const sanitized = sanitizeFavorites(favorites);
+  try {
+    if (typeof localStorage === "undefined") return sanitized;
+    const raw = localStorage.getItem(FAVORITES_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) as Partial<StoredFavoriteCache> : {};
+    const cache: StoredFavoriteCache = {
+      version: 1,
+      hosts: {
+        ...(parsed.hosts && typeof parsed.hosts === "object" ? parsed.hosts : {}),
+        [favoriteHostKey(hostId)]: sanitized,
+      },
+    };
+    localStorage.setItem(FAVORITES_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignore quota / private mode. The host still owns the durable value.
+  }
+  return sanitized;
+}
+
+/** Apply an optimistic favorite state while preserving explicit order. */
+export function setFavorite(
+  selection: RuntimeFavoriteSelection,
+  isFavorite: boolean,
+  existing: RuntimeFavoriteSelection[],
+): RuntimeFavoriteSelection[] {
+  const favorite: RuntimeFavoriteSelection = {
+    provider: selection.provider,
+    model: selection.model || "Default",
+    ...(selection.source === "catalog" || selection.source === "custom"
+      ? { source: selection.source }
+      : {}),
+  };
+  const key = modelIdentityKey(favorite);
+  const without = existing.filter((item) => modelIdentityKey(item) !== key);
+  return isFavorite ? [...without, favorite] : without;
+}
 
 interface StoredRecentContexts {
   version: 2;

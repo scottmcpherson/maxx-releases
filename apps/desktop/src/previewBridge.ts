@@ -238,6 +238,7 @@ let localWorkspace: WorkspaceDocument = {
     },
   ],
   providerProfiles: profiles,
+  runtimeFavorites: [],
   agents,
   computerUse: DEFAULT_COMPUTER_USE_SETTINGS,
   browser: DEFAULT_BROWSER_SETTINGS,
@@ -268,7 +269,7 @@ const remoteHost: RemoteHostStatus = {
 let hostStatus: HostStatus = {
   id: "browser-preview",
   name: "This computer",
-  protocolVersion: 7,
+  protocolVersion: 8,
   listening: true,
   bindAddress: "127.0.0.1:7422",
   shareAddress: "this-mac.tailnet.ts.net:7422",
@@ -398,6 +399,23 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
           })),
         })),
       };
+      break;
+    }
+    case "runtime_favorites": {
+      const workspace = params.hostId === remoteHost.id ? remoteWorkspace : localWorkspace;
+      result = workspace.runtimeFavorites ?? [];
+      break;
+    }
+    case "set_runtime_favorite": {
+      const remote = params.hostId === remoteHost.id;
+      const workspace = remote ? remoteWorkspace : localWorkspace;
+      const favorite = params.favorite as NonNullable<WorkspaceDocument["runtimeFavorites"]>[number];
+      const key = `${favorite.provider}|${favorite.model || "Default"}`;
+      const existing = (workspace.runtimeFavorites ?? []).filter(
+        (item) => `${item.provider}|${item.model || "Default"}` !== key,
+      );
+      workspace.runtimeFavorites = params.isFavorite ? [...existing, favorite] : existing;
+      result = workspace.runtimeFavorites;
       break;
     }
     case "thread_snapshot": {

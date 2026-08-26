@@ -6,7 +6,7 @@ function status(): HostStatus {
   return {
     id: "host-1",
     name: "Scott's Mac",
-    protocolVersion: 7,
+    protocolVersion: 8,
     listening: true,
     bindAddress: "0.0.0.0:7422",
     shareAddress: "maxx.tailnet.ts.net:7422",
@@ -25,7 +25,7 @@ describe("mobilePairingPayload", () => {
     expect(mobilePairingPayload(status())).toEqual({
       kind: "maxx-mobile-pairing",
       version: 1,
-      protocolVersion: 7,
+      protocolVersion: 8,
       host: { id: "host-1", name: "Scott's Mac", address: "maxx.tailnet.ts.net:7422" },
       pairing: {
         code: "ABCD-EFGH",

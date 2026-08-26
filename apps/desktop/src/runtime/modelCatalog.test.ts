@@ -5,12 +5,16 @@ import {
   filterRuntimeCatalog,
   filterUnavailableProvidersForQuery,
   formatTriggerText,
+  loadFavorites,
   loadRecents,
+  modelIdentityKey,
   normalizeEffort,
   preferredModel,
   pushRecent,
   resolveModels,
   selectionKey,
+  setFavorite,
+  storeFavorites,
   type ProviderModelOption,
   type SearchableProviderRow,
 } from "./modelCatalog";
@@ -354,5 +358,67 @@ describe("recents", () => {
     ]);
     expect(loadRecents("project-b")).toEqual([]);
     expect(storage.has("maxx.runtime.recents.v1")).toBe(false);
+  });
+});
+
+describe("favorites", () => {
+  const storage = new Map<string, string>();
+
+  beforeEach(() => {
+    storage.clear();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+      clear: () => storage.clear(),
+    });
+  });
+
+  it("appends favorites without shifting the existing order", () => {
+    let favorites = setFavorite({ provider: "claude", model: "sonnet" }, true, []);
+    favorites = setFavorite({ provider: "grok", model: "grok-4.5" }, true, favorites);
+    storeFavorites("mini", favorites);
+
+    expect(favorites.map(modelIdentityKey)).toEqual([
+      "claude|sonnet",
+      "grok|grok-4.5",
+    ]);
+    expect(loadFavorites("mini")).toEqual(favorites);
+  });
+
+  it("removes an existing favorite by provider and model", () => {
+    const favorite = { provider: "claude" as const, model: "sonnet", source: "catalog" as const };
+    const favorites = setFavorite(favorite, false, [favorite]);
+    storeFavorites("mini", favorites);
+
+    expect(favorites).toEqual([]);
+    expect(loadFavorites("mini")).toEqual([]);
+  });
+
+  it("sanitizes malformed and duplicate persisted favorites", () => {
+    storage.set("maxx.runtime.favorites-cache.v1", JSON.stringify({
+      version: 1,
+      hosts: {
+        mini: [
+          { provider: "claude", model: "sonnet" },
+          { provider: "claude", model: "sonnet", source: "custom" },
+          { provider: "not-a-provider", model: "bad" },
+          { provider: "grok", model: "" },
+        ],
+      },
+    }));
+
+    expect(loadFavorites("mini")).toEqual([
+      { provider: "claude", model: "sonnet" },
+      { provider: "grok", model: "Default" },
+    ]);
+  });
+
+  it("keeps caches isolated by host", () => {
+    storeFavorites("mini", [{ provider: "claude", model: "sonnet" }]);
+    storeFavorites("local", [{ provider: "grok", model: "grok-4.5" }]);
+
+    expect(loadFavorites("mini")).toEqual([{ provider: "claude", model: "sonnet" }]);
+    expect(loadFavorites("local")).toEqual([{ provider: "grok", model: "grok-4.5" }]);
   });
 });

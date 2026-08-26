@@ -330,6 +330,15 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
         }
         "workspace_snapshot" => value(crate::commands::workspace_snapshot(state.app.clone()).await),
         "workspace_catalog" => value(crate::commands::workspace_catalog(state.app.clone()).await),
+        "runtime_favorites" => value(crate::commands::runtime_favorites(state.app.clone()).await),
+        "set_runtime_favorite" => value(
+            crate::commands::set_runtime_favorite(
+                state.app.clone(),
+                required(&params, "favorite")?,
+                required(&params, "isFavorite")?,
+            )
+            .await,
+        ),
         "mark_thread_read" => value(
             crate::commands::mark_thread_read(
                 state.app.clone(),

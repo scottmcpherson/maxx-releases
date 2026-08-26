@@ -55,6 +55,7 @@ import {
   ProviderCommandCatalog,
   ProviderModelCatalog,
   ProviderProfile,
+  RuntimeFavorite,
   PromptAdmission,
   RuntimeEventEnvelope,
   RuntimeInteractionDecision,
@@ -148,6 +149,16 @@ export const ipc = {
     invokeOnHost<WorkspaceDocument>(hostId, "workspace_snapshot"),
   workspaceCatalog: (hostId?: string | null) =>
     invokeOnHost<WorkspaceDocument>(hostId, "workspace_catalog"),
+  runtimeFavorites: (hostId?: string | null) =>
+    invokeOnHost<RuntimeFavorite[]>(hostId, "runtime_favorites"),
+  setRuntimeFavorite: (
+    favorite: RuntimeFavorite,
+    isFavorite: boolean,
+    hostId?: string | null,
+  ) => invokeOnHost<RuntimeFavorite[]>(hostId, "set_runtime_favorite", {
+    favorite,
+    isFavorite,
+  }),
   markThreadRead: (
     projectId: string,
     threadId: string,
@@ -673,6 +684,24 @@ export const ipc = {
     handler: (envelope: WorkspaceCatalogChangedEnvelope) => void,
   ): Promise<UnlistenFn> =>
     listen<WorkspaceCatalogChangedEnvelope>("workspace://catalog-changed", handler),
+  onRuntimeFavoritesChanged: (
+    hostId: string | null | undefined,
+    handler: (favorites: RuntimeFavorite[]) => void,
+  ): Promise<UnlistenFn> => {
+    const remote = !isLocalHost(hostId);
+    const localListener = remote
+      ? Promise.resolve<UnlistenFn>(() => {})
+      : listen<RuntimeFavorite[]>("runtime-favorites://changed", handler);
+    const remoteListener = remote
+      ? listen<{ hostId: string; event: string; payload: unknown }>("host://event", (payload) => {
+          if (payload.hostId !== hostId || payload.event !== "runtime-favorites://changed") return;
+          handler(payload.payload as RuntimeFavorite[]);
+        })
+      : Promise.resolve<UnlistenFn>(() => {});
+    return Promise.all([localListener, remoteListener]).then((unlisteners) => () => {
+      for (const unlisten of unlisteners) unlisten();
+    });
+  },
   onDelegationUpdated: (handler: (envelope: AgentDelegationUpdatedEnvelope) => void): Promise<UnlistenFn> =>
     listen<AgentDelegationUpdatedEnvelope>("delegation://updated", handler),
 };

@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { isProtectedHost, parseEndpoint, parsePairingPayload } from "./pairingPayload";
+import {
+  MAXX_PROTOCOL_VERSION,
+  isProtectedHost,
+  parseEndpoint,
+  parsePairingPayload,
+} from "./pairingPayload";
 
 const invitation = {
   kind: "maxx-mobile-pairing",
   version: 1,
-  protocolVersion: 7,
+  protocolVersion: MAXX_PROTOCOL_VERSION,
   host: { id: "host-1", name: "Studio Mac", address: "studio.tailnet.ts.net:7422" },
   pairing: {
     code: "ABCD-EFGH",
