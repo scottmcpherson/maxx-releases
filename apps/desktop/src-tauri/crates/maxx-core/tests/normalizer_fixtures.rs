@@ -181,7 +181,8 @@ fn codex_operational_noise_does_not_render_unknown_warnings() {
     let lines = [
         br#"{"method":"account/rateLimits/updated","params":{}}"#.as_slice(),
         br#"{"method":"item/autoApprovalReview/started","params":{}}"#.as_slice(),
-        br#"{"method":"item/completed","params":{"item":{"id":"reasoning-1","type":"reasoning"}}}"#.as_slice(),
+        br#"{"method":"item/completed","params":{"item":{"id":"reasoning-1","type":"reasoning"}}}"#
+            .as_slice(),
     ];
     let drafts = lines
         .into_iter()
@@ -760,6 +761,72 @@ fn opencode_does_not_repeat_aggregate_after_streaming_deltas() {
     )
     .unwrap();
     assert_eq!(assistant_text(&aggregate_only), "Complete only");
+}
+
+#[test]
+fn opencode_surfaces_nested_assistant_errors_before_zero_token_usage() {
+    let mut state = NormalizerState::default();
+    let error = normalize(
+        br#"{"type":"message.updated","properties":{"sessionID":"session","info":{"id":"assistant-message","role":"assistant","tokens":{"input":0,"output":0},"error":{"name":"UnknownError","data":{"message":"Cannot find module '@e2b/desktop' from '.opencode/tools/e2b.ts'"}}}}}"#,
+        ChatProvider::Opencode,
+        &mut state,
+    )
+    .expect_err("the assistant error must not be discarded in favor of usage");
+
+    assert!(error
+        .to_string()
+        .contains("Cannot find module '@e2b/desktop'"));
+}
+
+#[test]
+fn opencode_idle_without_assistant_output_is_a_failed_prompt() {
+    let mut state = NormalizerState::default();
+    normalize(
+        br#"{"type":"message.updated","properties":{"sessionID":"session","info":{"id":"assistant-message","role":"assistant","tokens":{"input":0,"output":0}}}}"#,
+        ChatProvider::Opencode,
+        &mut state,
+    )
+    .expect("zero-token assistant bookkeeping is valid");
+
+    let error = normalize(
+        br#"{"type":"session.status","properties":{"sessionID":"session","status":{"type":"idle"}}}"#,
+        ChatProvider::Opencode,
+        &mut state,
+    )
+    .expect_err("an empty idle transition must not complete silently");
+
+    assert!(error
+        .to_string()
+        .contains("OpenCode stopped without returning a response"));
+}
+
+#[test]
+fn opencode_active_status_uses_the_shared_harness_wording() {
+    let mut state = NormalizerState::default();
+    let drafts = normalize(
+        br#"{"type":"session.status","properties":{"sessionID":"session","status":{"type":"busy"}}}"#,
+        ChatProvider::Opencode,
+        &mut state,
+    )
+    .expect("a busy status should normalize");
+
+    assert_eq!(
+        drafts,
+        vec![ProviderEventDraft::Status("OpenCode is working...".into())]
+    );
+}
+
+#[test]
+fn opencode_nested_session_error_uses_its_actionable_message() {
+    let mut state = NormalizerState::default();
+    let error = normalize(
+        br#"{"type":"session.error","properties":{"sessionID":"session","error":{"name":"APIError","data":{"message":"Vision input is unsupported","statusCode":400}}}}"#,
+        ChatProvider::Opencode,
+        &mut state,
+    )
+    .expect_err("session errors must fail the turn");
+
+    assert_eq!(error.to_string(), "Vision input is unsupported");
 }
 
 #[test]

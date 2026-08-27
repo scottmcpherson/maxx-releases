@@ -59,6 +59,7 @@ pub struct NormalizerState {
     pub part_types: HashMap<String, String>,
     pub streamed_assistant_item_ids: HashSet<String>,
     pub streamed_reasoning_item_ids: HashSet<String>,
+    opencode_assistant_output_emitted: bool,
     pub pending_terminal_state: Option<ProviderTurnTerminalState>,
     pub agents: HashMap<String, RuntimeAgentActivity>,
     /// Context window of the session's active model, captured from ACP
@@ -240,7 +241,9 @@ fn normalize_codex(
                 ProviderEventDraft::Status("Codex session ready".into()),
             ])
         }
-        "turn/started" => Ok(vec![ProviderEventDraft::Status("Codex is working…".into())]),
+        "turn/started" => Ok(vec![ProviderEventDraft::Status(
+            ChatProvider::Codex.working_status(),
+        )]),
         "item/agentMessage/delta" => {
             let Some(delta) = s(params, &["delta", "text"]).filter(|d| !d.is_empty()) else {
                 return Ok(Vec::new());
@@ -2290,6 +2293,7 @@ fn normalize_opencode(
             }
             if part_type == "text" {
                 if let Some(delta) = s(properties, &["delta"]).filter(|d| !d.is_empty()) {
+                    state.opencode_assistant_output_emitted = true;
                     if let Some(id) = &part_id {
                         state.streamed_assistant_item_ids.insert(id.clone());
                     }
@@ -2303,6 +2307,7 @@ fn normalize_opencode(
                 let Some(text) = s(part, &["text"]).filter(|t| !t.is_empty()) else {
                     return Ok(Vec::new());
                 };
+                state.opencode_assistant_output_emitted = true;
                 return Ok(vec![ProviderEventDraft::AssistantDelta(text)]);
             }
             if part_type == "reasoning" {
@@ -2442,6 +2447,7 @@ fn normalize_opencode(
                 )]);
             }
             state.streamed_assistant_item_ids.insert(part_id);
+            state.opencode_assistant_output_emitted = true;
             Ok(vec![ProviderEventDraft::AssistantDelta(delta)])
         }
         "permission.asked" => {
@@ -2532,6 +2538,12 @@ fn normalize_opencode(
             if let (Some(message_id), Some(role)) = (s(info, &["id"]), s(info, &["role"])) {
                 state.message_roles.insert(message_id, role);
             }
+            if let Some(error) = info.get("error") {
+                return Err(CoreError::CommandFailed(
+                    opencode_error_message(error)
+                        .unwrap_or_else(|| "OpenCode reported an assistant error.".into()),
+                ));
+            }
             if let Some(tokens) = info.get("tokens").and_then(Value::as_object) {
                 return Ok(vec![payload_draft(
                     RuntimeEventKind::usage(),
@@ -2553,30 +2565,40 @@ fn normalize_opencode(
                 .unwrap_or(properties);
             let status = s(status_object, &["type", "status"]).map(|s| s.to_lowercase());
             if status.as_deref() == Some("idle") {
+                if !state.opencode_assistant_output_emitted {
+                    return Err(CoreError::CommandFailed(
+                        "OpenCode stopped without returning a response. Its async prompt may have failed before OpenCode could publish an error; check the OpenCode log for the underlying provider or project-tool error."
+                            .into(),
+                    ));
+                }
                 return Ok(vec![ProviderEventDraft::Completed]);
             }
             if matches!(
                 status.as_deref(),
                 Some("retry") | Some("busy") | Some("active")
             ) {
-                return Ok(vec![ProviderEventDraft::Status(format!(
-                    "OpenCode session {}",
-                    status.as_deref().unwrap_or("active")
-                ))]);
+                return Ok(vec![ProviderEventDraft::Status(
+                    ChatProvider::Opencode.working_status(),
+                )]);
             }
             Ok(Vec::new())
         }
-        "session.error" => {
-            let error_object = properties
+        "session.error" => Err(CoreError::CommandFailed(
+            properties
                 .get("error")
-                .and_then(Value::as_object)
-                .unwrap_or(properties);
-            Err(CoreError::CommandFailed(
-                s(error_object, &["message", "name"])
-                    .unwrap_or_else(|| "OpenCode session failed".into()),
-            ))
+                .and_then(opencode_error_message)
+                .or_else(|| opencode_error_message(&Value::Object(properties.clone())))
+                .unwrap_or_else(|| "OpenCode session failed".into()),
+        )),
+        "session.idle" => {
+            if !state.opencode_assistant_output_emitted {
+                return Err(CoreError::CommandFailed(
+                    "OpenCode stopped without returning a response. Its async prompt may have failed before OpenCode could publish an error; check the OpenCode log for the underlying provider or project-tool error."
+                        .into(),
+                ));
+            }
+            Ok(vec![ProviderEventDraft::Completed])
         }
-        "session.idle" => Ok(vec![ProviderEventDraft::Completed]),
         "step-start" => Ok(Vec::new()),
         "step-finish" => {
             let Some(tokens) = properties.get("tokens").and_then(Value::as_object) else {
@@ -2605,6 +2627,21 @@ fn normalize_opencode(
         | "integration.updated" => Ok(Vec::new()),
         other => Ok(unknown(object, "opencode-server", Some(other))),
     }
+}
+
+fn opencode_error_message(error: &Value) -> Option<String> {
+    if let Some(message) = error.as_str().filter(|message| !message.trim().is_empty()) {
+        return Some(message.to_string());
+    }
+    let object = error.as_object()?;
+    s(object, &["message"])
+        .or_else(|| {
+            object
+                .get("data")
+                .and_then(Value::as_object)
+                .and_then(|data| s(data, &["message", "responseBody"]))
+        })
+        .or_else(|| s(object, &["name"]))
 }
 
 fn normalize_pi(
@@ -2652,7 +2689,9 @@ fn normalize_pi(
         }
         "agent_start" => {
             state.pending_terminal_state = None;
-            Ok(vec![ProviderEventDraft::Status("Pi is working…".into())])
+            Ok(vec![ProviderEventDraft::Status(
+                ChatProvider::Pi.working_status(),
+            )])
         }
         "agent_end" => {
             if object.get("willRetry").and_then(Value::as_bool) == Some(true) {

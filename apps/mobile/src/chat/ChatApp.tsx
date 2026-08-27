@@ -1,10 +1,12 @@
 import * as Haptics from "expo-haptics";
+import MaskedView from "@react-native-masked-view/masked-view";
 import { SymbolView } from "expo-symbols";
 import { MenuView, type MenuAction } from "@expo/ui/community/menu";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Animated,
+  AccessibilityInfo,
   BackHandler,
   Easing,
   FlatList,
@@ -59,14 +61,24 @@ import {
   type ComposerAttachment,
 } from "./attachments";
 import { canPreviewAsNativeImage } from "./attachmentTypes";
+import {
+  emptyActivityExpansionState,
+  setActivityExpanded,
+  setActivityGroupExpanded,
+  setSingleActivityExpanded,
+} from "./activityExpansion";
 import { scheduleMobileMediaLoad } from "./mediaLoadQueue";
 import {
+  activityGroupPresentation,
   activityPresentation,
   cleanAssistantText,
   mobileTimeline,
   shouldRenderLiveTurnFooter,
   shouldRenderLiveTurn,
   type MobileActivity,
+  type MobileActivityGroup,
+  type MobileActivityIcon,
+  type MobileActivityPresentation,
 } from "./runtime";
 import {
   attentionThreads,
@@ -582,6 +594,9 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
   const [optimisticMessage, setOptimisticMessage] = useState<OptimisticMessage | null>(null);
   const [uploading, setUploading] = useState(false);
   const [runtimeUpdating, setRuntimeUpdating] = useState(false);
+  const [activityExpansion, setActivityExpansion] = useState(
+    emptyActivityExpansionState,
+  );
   const runtimeUpdateQueueRef = useRef<Promise<void>>(Promise.resolve());
   const runtimeUpdateCountRef = useRef(0);
   const [composerHeight, setComposerHeight] = useState(insets.bottom + 66);
@@ -1132,6 +1147,7 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
       <FlatList
         ref={listRef}
         data={timelineItems}
+        extraData={activityExpansion}
         keyExtractor={(item) => item.id}
         initialNumToRender={10}
         maxToRenderPerBatch={8}
@@ -1237,7 +1253,46 @@ function LoadedConversation({ project, thread, presentation, headerHeight, showP
               ? <Text style={styles.turnStatus}>{item.text}</Text>
           : item.type === "subagent"
             ? <SubagentStatusRow run={item.run} onOpen={() => onOpenSubagent(item.run.displayID)} />
-            : <ActivityDisclosure activity={item.activity} />}
+            : item.type === "activityGroup"
+              ? (
+                <ActivityGroupDisclosure
+                  group={item.group}
+                  expanded={activityExpansion.groupIDs.has(item.id)}
+                  expandedActivityIDs={activityExpansion.activityIDs}
+                  onExpandedChange={(expanded) => {
+                    const currentActivity = activityGroupPresentation(item.group).current;
+                    setActivityExpansion((current) => setActivityGroupExpanded(
+                      current,
+                      item.id,
+                      currentActivity.id,
+                      item.group.live,
+                      expanded,
+                    ));
+                  }}
+                  onActivityExpandedChange={(activityID, expanded) => {
+                    if (item.group.activities.length === 1) {
+                      setActivityExpansion((current) => setSingleActivityExpanded(
+                        current,
+                        item.id,
+                        activityID,
+                        item.group.live,
+                        expanded,
+                      ));
+                    } else {
+                      setActivityExpansion((current) => setActivityExpanded(current, activityID, expanded));
+                    }
+                  }}
+                />
+              )
+              : (
+                <ActivityDisclosure
+                  activity={item.activity}
+                  expanded={activityExpansion.activityIDs.has(item.activity.id)}
+                  onExpandedChange={(expanded) => {
+                    setActivityExpansion((current) => setActivityExpanded(current, item.activity.id, expanded));
+                  }}
+                />
+              )}
         ListEmptyComponent={<EmptyTranscript />}
         ListFooterComponent={(
           <View style={styles.transcriptFooter}>
@@ -2317,9 +2372,103 @@ function attachmentSymbol(mimeType: string) {
   return "doc.fill" as const;
 }
 
-function ActivityDisclosure({ activity }: { activity: MobileActivity }) {
-  const [expanded, setExpanded] = useState(false);
-  const rotation = useRef(new Animated.Value(0)).current;
+function ActivityGroupDisclosure({
+  group,
+  expanded,
+  expandedActivityIDs,
+  onExpandedChange,
+  onActivityExpandedChange,
+}: {
+  group: MobileActivityGroup;
+  expanded: boolean;
+  expandedActivityIDs: ReadonlySet<string>;
+  onExpandedChange: (expanded: boolean) => void;
+  onActivityExpandedChange: (activityID: string, expanded: boolean) => void;
+}) {
+  const groupPresentation = activityGroupPresentation(group);
+  const current = groupPresentation.current;
+
+  if (group.activities.length === 1) {
+    return (
+      <ActivityDisclosure
+        activity={current}
+        expanded={expandedActivityIDs.has(current.id)}
+        onExpandedChange={(nextExpanded) => {
+          onActivityExpandedChange(current.id, nextExpanded);
+        }}
+      />
+    );
+  }
+
+  const toggle = () => {
+    const nextExpanded = !expanded;
+    configureDisclosureLayout();
+    onExpandedChange(nextExpanded);
+    if (nextExpanded && group.live) onActivityExpandedChange(current.id, true);
+  };
+  const accessibilityLabel = group.live
+    ? activityAccessibilityLabel(groupPresentation.currentPresentation, groupPresentation.activeCount)
+    : groupPresentation.completedLabel;
+
+  return (
+    <View style={styles.activityDisclosure}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}
+        accessibilityState={{ expanded }}
+        onPress={toggle}
+        style={({ pressed }) => [styles.activitySummary, pressed && styles.activityPressed]}
+      >
+        <ActivityGlyph icon={group.live ? groupPresentation.currentPresentation.icon : groupPresentation.completedIcon} />
+        {group.live ? (
+          <ActivitySummaryContent
+            presentation={groupPresentation.currentPresentation}
+            activeCount={groupPresentation.activeCount}
+          />
+        ) : (
+          <View style={styles.activitySummaryContent}>
+            <Text numberOfLines={1} style={styles.activityVerb}>{groupPresentation.completedLabel}</Text>
+            {groupPresentation.failedCount > 0 ? (
+              <Text style={styles.activityFailed}>{groupPresentation.failedCount} failed</Text>
+            ) : null}
+            {groupPresentation.waitingCount > 0 ? (
+              <Text style={styles.activityState}>{groupPresentation.waitingCount} waiting</Text>
+            ) : null}
+          </View>
+        )}
+        {expanded ? (
+          <View style={styles.activityChevronSlot}>
+            <ActivityChevron expanded />
+          </View>
+        ) : null}
+      </Pressable>
+      {expanded ? (
+        <View style={styles.activityGroupBody}>
+          {group.activities.map((activity) => (
+            <ActivityDisclosure
+              key={activity.id}
+              activity={activity}
+              expanded={expandedActivityIDs.has(activity.id)}
+              onExpandedChange={(nextExpanded) => {
+                onActivityExpandedChange(activity.id, nextExpanded);
+              }}
+            />
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function ActivityDisclosure({
+  activity,
+  expanded,
+  onExpandedChange,
+}: {
+  activity: MobileActivity;
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
+}) {
   const presentation = activityPresentation(activity);
   const hasBody = !!(
     presentation.detail
@@ -2328,42 +2477,26 @@ function ActivityDisclosure({ activity }: { activity: MobileActivity }) {
   );
   const toggle = () => {
     if (!hasBody) return;
-    const next = !expanded;
-    LayoutAnimation.configureNext({
-      duration: 170,
-      update: { type: LayoutAnimation.Types.easeInEaseOut },
-      create: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
-      delete: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
-    });
-    setExpanded(next);
-    Animated.timing(rotation, {
-      toValue: next ? 1 : 0,
-      duration: 150,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true,
-    }).start();
+    configureDisclosureLayout();
+    onExpandedChange(!expanded);
   };
   return (
     <View style={styles.activityDisclosure}>
       <Pressable
         accessibilityRole={hasBody ? "button" : undefined}
-        accessibilityLabel={presentation.verb}
+        accessibilityLabel={activityAccessibilityLabel(presentation)}
         accessibilityState={hasBody ? { expanded } : undefined}
         disabled={!hasBody}
         onPress={toggle}
         style={({ pressed }) => [styles.activitySummary, pressed && styles.activityPressed]}
       >
-        <View style={styles.activityChevronSlot}>
-          {hasBody ? (
-            <Animated.View style={{ transform: [{ rotate: rotation.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "90deg"] }) }] }}>
-              <SymbolView name="chevron.right" size={12} tintColor={colors.tertiary} />
-            </Animated.View>
-          ) : null}
-        </View>
-        <Text numberOfLines={1} style={styles.activityVerb}>{presentation.verb}</Text>
-        {presentation.title ? <Text numberOfLines={1} style={styles.activityTitle}>{presentation.title}</Text> : null}
-        {presentation.state === "running" ? <Text style={styles.activityState}>working</Text> : null}
-        {presentation.state === "failed" ? <Text style={styles.activityFailed}>failed</Text> : null}
+        <ActivityGlyph icon={presentation.icon} />
+        <ActivitySummaryContent presentation={presentation} />
+        {hasBody && expanded ? (
+          <View style={styles.activityChevronSlot}>
+            <ActivityChevron expanded />
+          </View>
+        ) : null}
       </Pressable>
       {expanded ? (
         <View style={styles.activityBody}>
@@ -2379,6 +2512,182 @@ function ActivityDisclosure({ activity }: { activity: MobileActivity }) {
       ) : null}
     </View>
   );
+}
+
+function ActivitySummaryContent({
+  presentation,
+  activeCount = 0,
+}: {
+  presentation: MobileActivityPresentation;
+  activeCount?: number;
+}) {
+  const working = presentation.state === "pending" || presentation.state === "running";
+  return (
+    <View style={styles.activitySummaryContent}>
+      {working ? (
+        <ActivityTextShimmer presentation={presentation} />
+      ) : (
+        <ActivityText presentation={presentation} />
+      )}
+      {presentation.state === "waiting" ? <Text style={styles.activityState}>waiting</Text> : null}
+      {presentation.state === "failed" ? <Text style={styles.activityFailed}>failed</Text> : null}
+      {activeCount > 1 ? <Text style={styles.activityState}>{activeCount} active</Text> : null}
+    </View>
+  );
+}
+
+function ActivityText({
+  presentation,
+  mask = false,
+}: {
+  presentation: MobileActivityPresentation;
+  mask?: boolean;
+}) {
+  return (
+    <View style={styles.activityTextRow}>
+      <Text
+        numberOfLines={1}
+        style={[styles.activityVerb, mask && styles.activityTextMask]}
+      >
+        {presentation.verb}
+      </Text>
+      {presentation.title ? (
+        <Text
+          numberOfLines={1}
+          style={[styles.activityTitle, mask && styles.activityTextMask]}
+        >
+          {presentation.title}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function ActivityGlyph({ icon }: { icon: MobileActivityIcon }) {
+  return (
+    <View style={styles.activityIconSlot}>
+      <SymbolView
+        name={activitySymbol(icon)}
+        size={14}
+        weight="regular"
+        tintColor={colors.tertiary}
+      />
+    </View>
+  );
+}
+
+function activitySymbol(icon: MobileActivityIcon) {
+  if (icon === "command") return "terminal" as const;
+  if (icon === "diff") return "doc.text.magnifyingglass" as const;
+  if (icon === "edit") return "pencil" as const;
+  if (icon === "error") return "xmark.octagon" as const;
+  if (icon === "plan") return "list.bullet" as const;
+  if (icon === "read") return "book.closed" as const;
+  if (icon === "reasoning") return "brain.head.profile" as const;
+  if (icon === "warning") return "exclamationmark.triangle" as const;
+  return "wrench" as const;
+}
+
+function ActivityTextShimmer({ presentation }: { presentation: MobileActivityPresentation }) {
+  const progress = useRef(new Animated.Value(0)).current;
+  const { width } = useWindowDimensions();
+  const [reduceMotion, setReduceMotion] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
+      if (mounted) setReduceMotion(enabled);
+    });
+    const subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", setReduceMotion);
+    return () => {
+      mounted = false;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reduceMotion) {
+      progress.stopAnimation();
+      progress.setValue(0);
+      return undefined;
+    }
+    const animation = Animated.loop(Animated.timing(progress, {
+      toValue: 1,
+      duration: 2_000,
+      easing: Easing.linear,
+      useNativeDriver: true,
+    }));
+    animation.start();
+    return () => animation.stop();
+  }, [progress, reduceMotion]);
+
+  if (reduceMotion) return <ActivityText presentation={presentation} />;
+  return (
+    <MaskedView
+      accessibilityElementsHidden
+      importantForAccessibility="no-hide-descendants"
+      maskElement={<ActivityText presentation={presentation} mask />}
+      pointerEvents="none"
+      style={styles.activityTextShimmer}
+    >
+      <View style={styles.activityTextShimmerBase} />
+      <Animated.View
+        style={[
+          styles.activityTextShimmerBand,
+          {
+            transform: [{
+              translateX: progress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [-110, Math.max(width - 40, 280)],
+              }),
+            }],
+          },
+        ]}
+      />
+    </MaskedView>
+  );
+}
+
+function ActivityChevron({ expanded }: { expanded: boolean }) {
+  const rotation = useRef(new Animated.Value(expanded ? 1 : 0)).current;
+  useEffect(() => {
+    Animated.timing(rotation, {
+      toValue: expanded ? 1 : 0,
+      duration: 150,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [expanded, rotation]);
+  return (
+    <Animated.View style={{ transform: [{ rotate: rotation.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "90deg"] }) }] }}>
+      <SymbolView name="chevron.right" size={12} tintColor={colors.tertiary} />
+    </Animated.View>
+  );
+}
+
+function configureDisclosureLayout() {
+  LayoutAnimation.configureNext({
+    duration: 170,
+    update: { type: LayoutAnimation.Types.easeInEaseOut },
+    create: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
+    delete: { type: LayoutAnimation.Types.easeInEaseOut, property: LayoutAnimation.Properties.opacity },
+  });
+}
+
+function activityAccessibilityLabel(presentation: MobileActivityPresentation, activeCount = 0) {
+  const status = presentation.state === "pending" || presentation.state === "running"
+    ? "working"
+    : presentation.state === "waiting"
+      ? "waiting"
+      : presentation.state === "failed"
+        ? "failed"
+        : undefined;
+  return [
+    presentation.verb,
+    presentation.title,
+    status,
+    activeCount > 1 ? `${activeCount} active` : undefined,
+  ].filter(Boolean).join(", ");
 }
 
 function RemoteAttachmentImage({ attachment }: { attachment: ChatAttachment }) {
@@ -2596,13 +2905,21 @@ const styles = StyleSheet.create({
   errorLabel: { color: colors.danger },
   activityDisclosure: { width: "100%", paddingHorizontal: 2 },
   activitySummary: { minHeight: 26, flexDirection: "row", alignItems: "center", gap: 6 },
+  activitySummaryContent: { flex: 1, minWidth: 0, minHeight: 24, flexDirection: "row", alignItems: "center", gap: 6 },
+  activityTextRow: { flex: 1, minWidth: 0, minHeight: 24, flexDirection: "row", alignItems: "center", gap: 6 },
+  activityTextMask: { color: "#000000" },
+  activityTextShimmer: { flex: 1, minWidth: 0, minHeight: 24 },
+  activityTextShimmerBase: { ...StyleSheet.absoluteFill, backgroundColor: colors.tertiary },
+  activityTextShimmerBand: { position: "absolute", top: 0, bottom: 0, width: 96, experimental_backgroundImage: "linear-gradient(to right, transparent 0%, rgba(255,255,255,0.92) 50%, transparent 100%)" },
   activityPressed: { opacity: 0.58 },
+  activityIconSlot: { width: 16, alignItems: "center", justifyContent: "center" },
   activityChevronSlot: { width: 14, alignItems: "center", justifyContent: "center" },
   activityVerb: { color: colors.secondary, fontSize: 12, fontWeight: "600", flexShrink: 0 },
   activityTitle: { color: colors.tertiary, fontSize: 12, flex: 1 },
   activityState: { color: colors.tertiary, fontSize: 10 },
   activityFailed: { color: colors.danger, fontSize: 10, fontWeight: "600" },
   activityBody: { marginLeft: 20, paddingTop: 4, paddingBottom: 5, gap: 6 },
+  activityGroupBody: { marginLeft: 14, paddingTop: 2, paddingBottom: 5, gap: 2 },
   activityReasoning: { color: colors.tertiary, fontSize: 13, lineHeight: 19 },
   activityCode: { color: colors.secondary, fontSize: 12, lineHeight: 17, fontFamily: Platform.select({ ios: "Menlo", default: "monospace" }), backgroundColor: colors.elevated, borderRadius: 9, padding: 9 },
   activityFile: { minHeight: 26, flexDirection: "row", alignItems: "center", gap: 8 },

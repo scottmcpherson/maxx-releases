@@ -513,7 +513,7 @@ async fn begin(
     }
     yield_draft(
         &sink,
-        ProviderEventDraft::Status("Starting Claude streaming session…".into()),
+        ProviderEventDraft::Status(ChatProvider::Claude.working_status()),
     )
     .await;
 

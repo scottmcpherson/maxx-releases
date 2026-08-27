@@ -53,6 +53,7 @@ export function estimateTimelineRowHeight(row: TimelineRow, width = 720): number
         return estimatedTextHeight(item.text, width, 36, 22);
       }
       if (item.type === "card") return item.event.payload.artifacts?.length ? 280 : 48;
+      if (item.type === "activityGroup") return 48;
       return 36;
     }
   }

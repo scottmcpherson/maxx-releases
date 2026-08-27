@@ -1355,7 +1355,7 @@ async fn begin(
 
     yield_draft(
         &sink,
-        ProviderEventDraft::Status(format!("{} is working…", session.provider.display_name())),
+        ProviderEventDraft::Status(session.provider.working_status()),
     )
     .await;
     let mut prompt = Vec::new();

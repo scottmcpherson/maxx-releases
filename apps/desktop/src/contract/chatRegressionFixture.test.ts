@@ -5,6 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { ChatThread, WorkspaceDocument } from "./types";
+import { EventKind } from "./types";
+import { isManagedAgentControl } from "./activityGroups";
 import { buildTimeline } from "./timeline";
 import { buildRows } from "./timelineRows";
 
@@ -138,6 +140,36 @@ describe("tournament chat regression fixture", () => {
       );
       expect(rows.filter((row) => row.kind === "delegation")).toHaveLength(thread.delegations?.length ?? 0);
     }
+  });
+
+  it("compacts activity rows without dropping any visible activity card", () => {
+    const activityKinds = new Set<string>([
+      EventKind.command,
+      EventKind.tool,
+      EventKind.fileChange,
+      EventKind.diff,
+    ]);
+    let canonicalActivityCards = 0;
+    let projectedActivityCards = 0;
+    let projectedActivityRows = 0;
+
+    for (const thread of workspace.projects[0].threads) {
+      const timeline = buildTimeline(thread.runtimeEvents);
+      const rows = buildRows(thread, timeline);
+      canonicalActivityCards += timeline.filter((item) => (
+        item.type === "card"
+        && activityKinds.has(item.kind)
+        && !isManagedAgentControl(item)
+      )).length;
+      for (const row of rows) {
+        if (row.kind !== "item" || row.item.type !== "activityGroup") continue;
+        projectedActivityRows += 1;
+        projectedActivityCards += row.item.items.length;
+      }
+    }
+
+    expect(projectedActivityCards).toBe(canonicalActivityCards);
+    expect(projectedActivityRows).toBeLessThan(canonicalActivityCards);
   });
 
   it("retains every referenced artifact as a valid same-geometry PNG", () => {

@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@e2b/desktop": "2.3.3",
+    "@opencode-ai/plugin": "1.18.23"
+  }
+}

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RuntimeEvent } from "../types";
 import {
+  activityGroupPresentation,
   activityPresentation,
   cleanAssistantText,
   latestTurn,
@@ -116,7 +117,7 @@ describe("cleanAssistantText", () => {
 
 describe("mobileTimeline", () => {
   it("preserves status, text, tool, managed subagent, and later text order", () => {
-    const status = event("session.state", { detail: "Codex is working…" }, "status");
+    const status = event("session.state", { detail: "Codex is working..." }, "status");
     status.occurredAt = 1;
     const firstText = event("assistant.text.delta", { text: "I’ll delegate to Charlie." }, "first-text");
     firstText.occurredAt = 2;
@@ -157,10 +158,11 @@ describe("mobileTimeline", () => {
       if (item.type === "status") return `status:${item.text}`;
       if (item.type === "assistantText") return `text:${item.text}`;
       if (item.type === "activity") return `tool:${item.activity.event.payload.tool?.name}`;
+      if (item.type === "activityGroup") return `tool:${item.group.activities[0]?.event.payload.tool?.name}`;
       if (item.type === "subagent") return `subagent:${item.run.title}`;
       return item.id;
     })).toEqual([
-      "status:Codex is working…",
+      "status:Codex is working...",
       "text:I’ll delegate to Charlie.",
       "tool:list_agents",
       "subagent:Charlie",
@@ -202,7 +204,7 @@ describe("mobileTimeline", () => {
     tool.itemID = "tool-1";
     expect(mobileTimeline(messages, [tool]).map((item) => item.id)).toEqual([
       "message:user",
-      "activity:turn:tool-1",
+      "activity-group:turn:activity:turn:tool-1",
       "message:assistant",
     ]);
   });
@@ -221,8 +223,91 @@ describe("mobileTimeline", () => {
     thoughtTwo.occurredAt = 4;
     const items = mobileTimeline([], [running, completed, thoughtOne, thoughtTwo]);
     expect(items).toHaveLength(2);
-    expect(items[0].type === "activity" && items[0].activity.event.payload.tool?.state).toBe("completed");
+    expect(items[0].type === "activityGroup" && items[0].group.activities[0]?.event.payload.tool?.state).toBe("completed");
     expect(items[1].type === "activity" && items[1].activity.reasoning).toBe("Check the types.");
+  });
+
+  it("keeps one stable live group as sequential calls arrive", () => {
+    const first = event("command", {
+      command: "git status --short",
+      state: "completed",
+    }, "first");
+    first.itemID = "first";
+    const second = event("tool", {
+      tool: { name: "read_file", input: "SidePanel.tsx", state: "running" },
+    }, "second");
+    second.itemID = "second";
+    second.occurredAt = 2;
+
+    const before = mobileTimeline([], [first]);
+    const after = mobileTimeline([], [first, second]);
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({
+      type: "activityGroup",
+      id: before[0]?.id,
+      group: {
+        live: true,
+        activities: [{ id: "activity:turn:first" }, { id: "activity:turn:second" }],
+      },
+    });
+    if (after[0]?.type !== "activityGroup") throw new Error("Expected an activity group");
+    expect(activityGroupPresentation(after[0].group)).toMatchObject({
+      current: { id: "activity:turn:second" },
+      currentPresentation: { icon: "read" },
+      activeCount: 1,
+    });
+  });
+
+  it("finalizes only at an explicit boundary and keeps one-offs specific", () => {
+    const command = event("command", { command: "git status", state: "completed" }, "command");
+    command.itemID = "command";
+    const terminal = event("turn.terminal", { terminalState: "completed" }, "terminal");
+    terminal.occurredAt = 2;
+
+    expect(mobileTimeline([], [command, terminal])).toMatchObject([{
+      type: "activityGroup",
+      group: { live: false, activities: [{ id: "activity:turn:command" }] },
+    }]);
+  });
+
+  it("keeps invisible usage inside a chain and splits at an approval request", () => {
+    const first = event("command", { command: "git status", state: "completed" }, "first");
+    first.itemID = "first";
+    const usage = event("usage", { detail: "tokens" }, "usage");
+    usage.occurredAt = 2;
+    const second = event("tool", { tool: { name: "read_file", state: "completed" } }, "second");
+    second.itemID = "second";
+    second.occurredAt = 3;
+    const approval = event("request.approval", { title: "Approve command" }, "approval");
+    approval.occurredAt = 4;
+    const third = event("command", { command: "pnpm test", state: "running" }, "third");
+    third.itemID = "third";
+    third.occurredAt = 5;
+
+    const items = mobileTimeline([], [first, usage, second, approval, third]);
+    expect(items).toMatchObject([
+      { type: "activityGroup", group: { live: false, activities: [{ id: "activity:turn:first" }, { id: "activity:turn:second" }] } },
+      { type: "activityGroup", group: { live: true, activities: [{ id: "activity:turn:third" }] } },
+    ]);
+  });
+
+  it("summarizes normalized categories and parallel activity", () => {
+    const command = event("command", { command: "pnpm test", state: "running" }, "command");
+    command.itemID = "command";
+    const read = event("tool", { tool: { name: "read-file", state: "running" } }, "read");
+    read.itemID = "read";
+    read.occurredAt = 2;
+    const edit = event("tool", { tool: { name: "apply_patch", state: "completed" } }, "edit");
+    edit.itemID = "edit";
+    edit.occurredAt = 3;
+
+    const item = mobileTimeline([], [command, read, edit])[0];
+    if (item?.type !== "activityGroup") throw new Error("Expected an activity group");
+    expect(activityGroupPresentation(item.group)).toMatchObject({
+      activeCount: 2,
+      completedLabel: "Edited files, read files, ran commands",
+      completedIcon: "tool",
+    });
   });
 
   it("hides provider diagnostics by default and reveals them on request", () => {
@@ -306,6 +391,7 @@ describe("activityPresentation", () => {
   it("presents a command as a subdued disclosure row", () => {
     const command = event("command", { title: "process list", command: "ps aux", output: "ok", state: "completed" });
     expect(activityPresentation({ id: "command", occurredAt: 1, event: command })).toEqual({
+      icon: "command",
       verb: "Run",
       title: "process list",
       detail: "ps aux",
@@ -323,6 +409,7 @@ describe("activityPresentation", () => {
       tool: { name: "read: /workspace/package.json", state: "pending" },
     });
     expect(activityPresentation({ id: "read", occurredAt: 1, event: read })).toMatchObject({
+      icon: "read",
       verb: "read",
       title: "/workspace/package.json",
       detail: "/workspace/package.json",

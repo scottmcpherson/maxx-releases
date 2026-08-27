@@ -384,7 +384,7 @@ async fn begin(
     .await;
     yield_draft(
         &sink,
-        ProviderEventDraft::Status("Codex is working…".into()),
+        ProviderEventDraft::Status(ChatProvider::Codex.working_status()),
     )
     .await;
 

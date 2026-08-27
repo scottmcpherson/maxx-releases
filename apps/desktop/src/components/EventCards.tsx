@@ -3,6 +3,14 @@
 
 import { useEffect, useState } from "react";
 import {
+  BookOpenIcon,
+  FileDiffIcon,
+  PencilIcon,
+  SquareTerminalIcon,
+  WrenchIcon,
+  type LucideIcon,
+} from "lucide-react";
+import {
   EventKind,
   ProviderRuntimeEvent,
   RuntimeArtifact,
@@ -10,6 +18,10 @@ import {
   RuntimeInteractionDecision,
   RuntimeQuestion,
 } from "../contract/types";
+import type {
+  ActivityGroupTimelineItem,
+  ActivityTimelineItem,
+} from "../contract/activityGroups";
 import { ipc } from "../ipc";
 import { browserArtifactDataURL } from "../browser";
 import { objectURLFromBase64, scheduleMediaLoad, type RevocableMediaURL } from "../mediaLifecycle";
@@ -21,7 +33,6 @@ import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
 import { Input } from "./ui/input";
 import { Skeleton } from "./ui/skeleton";
-import { Spinner } from "./ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group";
 import { TimelineDisclosure } from "./TimelineDisclosure";
 import { useViewportMedia } from "./useViewportMedia";
@@ -42,7 +53,14 @@ const ROW_KINDS = new Set<string>([
   EventKind.diff,
 ]);
 
-export function ActivityCard({ event, threadID }: { event: ProviderRuntimeEvent; threadID: string }) {
+interface ActivityCardProps {
+  event: ProviderRuntimeEvent;
+  threadID: string;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}
+
+export function ActivityCard({ event, threadID, open, onOpenChange }: ActivityCardProps) {
   const payload = event.payload;
   if (event.kind === EventKind.usage) return null;
   if (event.kind === EventKind.plan && payload.plan) {
@@ -62,7 +80,16 @@ export function ActivityCard({ event, threadID }: { event: ProviderRuntimeEvent;
       </Card>
     );
   }
-  if (ROW_KINDS.has(event.kind)) return <ActivityRow event={event} threadID={threadID} />;
+  if (ROW_KINDS.has(event.kind)) {
+    return (
+      <ActivityRow
+        event={event}
+        threadID={threadID}
+        open={open}
+        onOpenChange={onOpenChange}
+      />
+    );
+  }
 
   const title = event.kind === EventKind.error
     ? payload.error?.message ?? "Error"
@@ -78,43 +105,108 @@ export function ActivityCard({ event, threadID }: { event: ProviderRuntimeEvent;
   );
 }
 
-function ActivityRow({ event, threadID }: { event: ProviderRuntimeEvent; threadID: string }) {
+interface ActivityGroupCardProps {
+  group: ActivityGroupTimelineItem;
+  threadID: string;
+  open: boolean;
+  openItemKeys: ReadonlySet<string>;
+  onOpenChange: (open: boolean) => void;
+  onItemOpenChange: (key: string, open: boolean) => void;
+}
+
+export function ActivityGroupCard({
+  group,
+  threadID,
+  open,
+  openItemKeys,
+  onOpenChange,
+  onItemOpenChange,
+}: ActivityGroupCardProps) {
+  const current = currentActivity(group.items);
+  if (!current) return null;
+
+  const sharedData = {
+    "data-activity-group": group.key,
+    "data-activity-group-live": group.live ? "true" : "false",
+    "data-activity-count": group.items.length,
+  } as const;
+
+  if (group.items.length === 1) {
+    return (
+      <div {...sharedData}>
+        <ActivityCard
+          event={current.event}
+          threadID={threadID}
+          open={openItemKeys.has(current.key)}
+          onOpenChange={(nextOpen) => {
+            onItemOpenChange(current.key, nextOpen);
+            if (group.live) onOpenChange(nextOpen);
+          }}
+        />
+      </div>
+    );
+  }
+
+  const activeCount = group.items.filter(isActiveActivity).length;
+  const summary = group.live
+    ? <ActivitySummary event={current.event} activeCount={activeCount} />
+    : <CompletedActivitySummary items={group.items} />;
+
+  return (
+    <div {...sharedData}>
+      <TimelineDisclosure
+        summary={summary}
+        leadingIcon={(
+          <ActivityGlyph
+            category={group.live
+              ? activityCategoryForEvent(current.event)
+              : groupActivityCategory(group.items)}
+          />
+        )}
+        open={open}
+        onOpenChange={(nextOpen) => {
+          onOpenChange(nextOpen);
+          if (nextOpen && group.live) onItemOpenChange(current.key, true);
+        }}
+        contentClassName="flex flex-col gap-1.5"
+      >
+        {group.items.map((item) => (
+          <ActivityCard
+            key={item.key}
+            event={item.event}
+            threadID={threadID}
+            open={openItemKeys.has(item.key)}
+            onOpenChange={(nextOpen) => onItemOpenChange(item.key, nextOpen)}
+          />
+        ))}
+      </TimelineDisclosure>
+    </div>
+  );
+}
+
+function ActivityRow({ event, threadID, open, onOpenChange }: ActivityCardProps) {
   const payload = event.payload;
-  const verb = event.kind === EventKind.command
-    ? "Run"
-    : event.kind === EventKind.fileChange
-      ? "Edit"
-      : event.kind === EventKind.diff
-        ? "Diff"
-        : formatActivityName(payload.tool?.name ?? "Tool") || "Tool";
-  const rawTitle = event.kind === EventKind.command
-    ? payload.title ?? payload.command
-    : event.kind === EventKind.tool
-      ? payload.title ?? payload.tool?.input
-      : payload.title ?? payload.files?.map((file) => file.path).join(", ");
-  const summaryTitle = firstLine(rawTitle);
-  const title = summaryTitle && formatActivityName(summaryTitle) !== verb ? summaryTitle : undefined;
   const detail = payload.command ?? payload.tool?.input ?? payload.detail;
   const output = payload.output ?? payload.tool?.output ?? payload.diff;
   const files = payload.files;
   const imageArtifacts = (payload.artifacts ?? []).filter((artifact) => artifact.mimeType.startsWith("image/"));
-  const state = payload.state;
   const hasBody = !!(detail || output || (files && files.length > 0));
-
-  const summary = (
-    <>
-      <span className="shrink-0 font-medium">{verb}</span>
-      {title && <span className="min-w-0 truncate text-muted-foreground/75">{title}</span>}
-      {state === "running" && <Spinner className="size-3 shrink-0" />}
-      {state === "failed" && <Badge variant="destructive">failed</Badge>}
-      {state === "waiting" && <Badge variant="secondary">waiting</Badge>}
-    </>
-  );
+  const summary = <ActivitySummary event={event} />;
+  const leadingIcon = <ActivityGlyph category={activityCategoryForEvent(event)} />;
 
   const row = !hasBody ? (
-    <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">{summary}</div>
+    <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+      {leadingIcon}
+      {summary}
+    </div>
   ) : (
-    <TimelineDisclosure summary={summary} contentClassName="flex flex-col gap-1.5">
+    <TimelineDisclosure
+      summary={summary}
+      leadingIcon={leadingIcon}
+      contentClassName="flex flex-col gap-1.5"
+      open={open}
+      onOpenChange={onOpenChange}
+    >
       {detail && <pre className={cn("max-h-64 max-w-full overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted p-2 font-mono text-xs text-muted-foreground", event.kind === EventKind.command && "before:content-['$ ']")}>{detail}</pre>}
       {files && files.length > 0 && (
         <ul className="flex list-none flex-col gap-1 p-0 text-xs">
@@ -133,6 +225,147 @@ function ActivityRow({ event, threadID }: { event: ProviderRuntimeEvent; threadI
         {imageArtifacts.map((artifact) => <BrowserArtifactImage key={artifact.id} artifact={artifact} threadID={threadID} />)}
       </div>
     </div>
+  );
+}
+
+function ActivitySummary({
+  event,
+  activeCount = 0,
+}: {
+  event: ProviderRuntimeEvent;
+  activeCount?: number;
+}) {
+  const payload = event.payload;
+  const verb = event.kind === EventKind.command
+    ? "Run"
+    : event.kind === EventKind.fileChange
+      ? "Edit"
+      : event.kind === EventKind.diff
+        ? "Diff"
+        : formatActivityName(payload.tool?.name ?? "Tool") || "Tool";
+  const rawTitle = event.kind === EventKind.command
+    ? payload.title ?? payload.command
+    : event.kind === EventKind.tool
+      ? payload.title ?? payload.tool?.input
+      : payload.title ?? payload.files?.map((file) => file.path).join(", ");
+  const summaryTitle = firstLine(rawTitle);
+  const title = summaryTitle && formatActivityName(summaryTitle) !== verb ? summaryTitle : undefined;
+  const state = payload.state ?? payload.tool?.state;
+  const active = state === "pending" || state === "running";
+
+  return (
+    <span
+      className="flex min-w-0 flex-1 items-center gap-1.5"
+      data-activity-shimmer={active ? "true" : undefined}
+    >
+      <span className={cn("flex min-w-0 items-center gap-1.5", active && "activity-text-shimmer")}>
+        <span className="shrink-0 font-medium">{verb}</span>
+        {title && (
+          <span className={cn("min-w-0 truncate", active ? "opacity-75" : "text-muted-foreground/75")}>
+            {title}
+          </span>
+        )}
+      </span>
+      {active && <span className="sr-only">working</span>}
+      {state === "failed" && <Badge variant="destructive">failed</Badge>}
+      {state === "waiting" && <Badge variant="secondary">waiting</Badge>}
+      {activeCount > 1 && <Badge variant="secondary">{activeCount} active</Badge>}
+    </span>
+  );
+}
+
+const READ_TOOL_NAMES = new Set(["read", "read_file", "read_many_files"]);
+const EDIT_TOOL_NAMES = new Set(["apply_patch", "edit_file", "write_file"]);
+const COMMAND_TOOL_NAMES = new Set(["exec_command", "shell", "bash"]);
+
+type ActivityCategory = "edited" | "read" | "ran" | "reviewed" | "used";
+
+const ACTIVITY_CATEGORY_LABELS: Array<[ActivityCategory, string]> = [
+  ["edited", "edited files"],
+  ["read", "read files"],
+  ["ran", "ran commands"],
+  ["reviewed", "reviewed diffs"],
+  ["used", "used tools"],
+];
+
+function activityCategoryForEvent(event: ProviderRuntimeEvent): ActivityCategory {
+  if (event.kind === EventKind.fileChange) return "edited";
+  if (event.kind === EventKind.command) return "ran";
+  if (event.kind === EventKind.diff) return "reviewed";
+  const toolName = (event.payload.tool?.name ?? "")
+    .split(":", 1)[0]
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (READ_TOOL_NAMES.has(toolName)) return "read";
+  if (EDIT_TOOL_NAMES.has(toolName)) return "edited";
+  if (COMMAND_TOOL_NAMES.has(toolName)) return "ran";
+  return "used";
+}
+
+function activityCategory(item: ActivityTimelineItem): ActivityCategory {
+  return activityCategoryForEvent(item.event);
+}
+
+function groupActivityCategory(items: ActivityTimelineItem[]): ActivityCategory {
+  const categories = new Set(items.map(activityCategory));
+  return categories.size === 1 ? categories.values().next().value ?? "used" : "used";
+}
+
+const ACTIVITY_ICONS: Record<ActivityCategory, LucideIcon> = {
+  edited: PencilIcon,
+  read: BookOpenIcon,
+  ran: SquareTerminalIcon,
+  reviewed: FileDiffIcon,
+  used: WrenchIcon,
+};
+
+function ActivityGlyph({ category }: { category: ActivityCategory }) {
+  const Icon = ACTIVITY_ICONS[category];
+  return (
+    <Icon
+      aria-hidden="true"
+      data-activity-icon={category}
+      size={14}
+      strokeWidth={1.8}
+      className="shrink-0 text-muted-foreground"
+    />
+  );
+}
+
+function activityState(item: ActivityTimelineItem) {
+  return item.event.payload.state ?? item.event.payload.tool?.state;
+}
+
+function isActiveActivity(item: ActivityTimelineItem): boolean {
+  const state = activityState(item);
+  return state === "pending" || state === "running" || state === "waiting";
+}
+
+function currentActivity(items: ActivityTimelineItem[]): ActivityTimelineItem | undefined {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (isActiveActivity(items[index])) return items[index];
+  }
+  return items.at(-1);
+}
+
+function CompletedActivitySummary({ items }: { items: ActivityTimelineItem[] }) {
+  const categories = new Set(items.map(activityCategory));
+  const phrases = ACTIVITY_CATEGORY_LABELS
+    .filter(([category]) => categories.has(category))
+    .map(([, label]) => label);
+  const label = phrases.join(", ");
+  const failed = items.filter((item) => activityState(item) === "failed").length;
+  const waiting = items.filter((item) => activityState(item) === "waiting").length;
+
+  return (
+    <>
+      <span className="min-w-0 truncate font-medium">
+        {label ? `${label.charAt(0).toUpperCase()}${label.slice(1)}` : "Used tools"}
+      </span>
+      {failed > 0 && <Badge variant="destructive">{failed} failed</Badge>}
+      {waiting > 0 && <Badge variant="secondary">{waiting} waiting</Badge>}
+    </>
   );
 }
 

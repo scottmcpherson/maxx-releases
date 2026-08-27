@@ -92,10 +92,23 @@ function sameTimelineItem(left: MobileTimelineItem, right: MobileTimelineItem) {
       && left.run.detail === right.run.detail
       && left.run.output === right.run.output;
   }
-  return left.type === "activity"
-    && right.type === "activity"
-    && left.activity.event === right.activity.event
-    && left.activity.reasoning === right.activity.reasoning;
+  if (left.type === "activity" && right.type === "activity") {
+    return sameActivity(left.activity, right.activity);
+  }
+  return left.type === "activityGroup"
+    && right.type === "activityGroup"
+    && left.group.live === right.group.live
+    && left.group.activities.length === right.group.activities.length
+    && left.group.activities.every((activity, index) => (
+      sameActivity(activity, right.group.activities[index])
+    ));
+}
+
+function sameActivity(
+  left: Extract<MobileTimelineItem, { type: "activity" }>["activity"],
+  right: Extract<MobileTimelineItem, { type: "activity" }>["activity"],
+) {
+  return left.event === right.event && left.reasoning === right.reasoning;
 }
 
 function mergeOrderedEvents(

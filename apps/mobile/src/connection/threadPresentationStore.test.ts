@@ -131,8 +131,8 @@ describe("MobileThreadPresentationStore", () => {
     const after = store.get("project", "thread")!;
 
     expect(after.timeline.find((item) => item.type === "message")).toBe(messageRow);
-    expect(after.timeline.find((item) => item.type === "activity")).not.toBe(
-      before.timeline.find((item) => item.type === "activity"),
+    expect(after.timeline.find((item) => item.type === "activityGroup")).not.toBe(
+      before.timeline.find((item) => item.type === "activityGroup"),
     );
   });
 

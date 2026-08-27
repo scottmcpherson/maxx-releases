@@ -115,6 +115,41 @@ body {
   user-select: none;
 }
 textarea, input { user-select: text; }
+
+@keyframes activity-line-shimmer {
+  from { background-position: 100% center, center; }
+  to { background-position: 0% center, center; }
+}
+
+.activity-text-shimmer {
+  --activity-shimmer-spread: 40px;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  background-image:
+    linear-gradient(
+      90deg,
+      transparent calc(50% - var(--activity-shimmer-spread)),
+      var(--foreground) 50%,
+      transparent calc(50% + var(--activity-shimmer-spread))
+    ),
+    linear-gradient(var(--muted-foreground), var(--muted-foreground));
+  background-position: 100% center, center;
+  background-repeat: no-repeat, no-repeat;
+  background-size: 250% 100%, auto;
+  background-clip: text;
+  -webkit-background-clip: text;
+  animation: activity-line-shimmer 2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-text-shimmer {
+    color: var(--muted-foreground);
+    -webkit-text-fill-color: currentColor;
+    background: none;
+    animation: none;
+  }
+}
+
 /* Overlay-style scrollbars: thumb hidden while idle, shown while scrolling or hovering. */
 * {
   scrollbar-width: thin;

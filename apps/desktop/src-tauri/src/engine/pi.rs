@@ -571,7 +571,11 @@ async fn begin(
         state.normalizer.session_id = Some(session_id.clone());
     }
     yield_draft(&sink, ProviderEventDraft::SessionUpdated(session_id)).await;
-    yield_draft(&sink, ProviderEventDraft::Status("Pi is working…".into())).await;
+    yield_draft(
+        &sink,
+        ProviderEventDraft::Status(ChatProvider::Pi.working_status()),
+    )
+    .await;
 
     command(
         session,

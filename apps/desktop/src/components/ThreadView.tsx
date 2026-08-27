@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { Streamdown } from "streamdown";
 import { code } from "@streamdown/code";
+import { BrainIcon } from "lucide-react";
 import { delegationAgentStatus } from "../contract/agentActivity";
 import { bylineAnchors, buildRows, rendersRow, TimelineRow } from "../contract/timelineRows";
 import type { BrowserAnnotation } from "../browser";
@@ -54,7 +55,7 @@ import {
   VoiceConversationActionButton,
   VoiceConversationControls,
 } from "./VoiceConversationControls";
-import { ActivityCard, InteractionCard } from "./EventCards";
+import { ActivityCard, ActivityGroupCard, InteractionCard } from "./EventCards";
 import { ContextRail, SummaryToggle } from "./ThreadSummary";
 import { Icons } from "./Icons";
 import { MentionMenu, useMentionMenu } from "./MentionMenu";
@@ -92,6 +93,18 @@ import { recordRendererDuration, recordRendererMeasure } from "../rendererTeleme
 // Stable references so Streamdown's memoization survives re-renders.
 const markdownPlugins = { code };
 const EMPTY_BROWSER_ANNOTATIONS = [] as const;
+
+function setMembership(
+  current: ReadonlySet<string>,
+  key: string,
+  included: boolean,
+): ReadonlySet<string> {
+  if (current.has(key) === included) return current;
+  const next = new Set(current);
+  if (included) next.add(key);
+  else next.delete(key);
+  return next;
+}
 
 interface PrimaryTextSelection {
   selection: NonNullable<ReturnType<typeof createChatTextSelection>>;
@@ -1012,6 +1025,12 @@ export function ThreadTimeline({
   const [ready, setReady] = useState(false);
   const readyRef = useRef(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
+  const [expandedActivityGroups, setExpandedActivityGroups] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [expandedActivityItems, setExpandedActivityItems] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const sendSpacerRef = useRef<HTMLDivElement>(null);
@@ -1026,6 +1045,13 @@ export function ThreadTimeline({
   const activeScrollUntilRef = useRef(0);
   const showProviderDiagnostics = useAppStore((state) => state.showProviderDiagnostics);
   const revealAgentActivity = useAppStore((state) => state.revealAgentActivity);
+
+  const setActivityGroupOpen = useCallback((key: string, open: boolean) => {
+    setExpandedActivityGroups((current) => setMembership(current, key, open));
+  }, []);
+  const setActivityItemOpen = useCallback((key: string, open: boolean) => {
+    setExpandedActivityItems((current) => setMembership(current, key, open));
+  }, []);
 
   const revealTimeline = useCallback(() => {
     if (readyRef.current) return;
@@ -1495,7 +1521,19 @@ export function ThreadTimeline({
               );
             case "reasoning":
               return (
-                <TimelineDisclosure key={row.key} summary="Thought briefly" contentClassName="leading-relaxed">
+                <TimelineDisclosure
+                  key={row.key}
+                  summary="Thought briefly"
+                  leadingIcon={(
+                    <BrainIcon
+                      data-activity-icon="reasoning"
+                      size={14}
+                      strokeWidth={1.8}
+                      className="shrink-0 text-muted-foreground"
+                    />
+                  )}
+                  contentClassName="leading-relaxed"
+                >
                   <Markdown text={item.text} isAnimating={activeTurnID === item.turnID} tone="muted" />
                 </TimelineDisclosure>
               );
@@ -1525,6 +1563,18 @@ export function ThreadTimeline({
               return <Badge key={row.key} variant={item.state === "failed" ? "destructive" : "secondary"} className="w-fit">Turn {item.state}</Badge>;
             case "card":
               return <ActivityCard key={row.key} event={item.event} threadID={threadID} />;
+            case "activityGroup":
+              return (
+                <ActivityGroupCard
+                  key={row.key}
+                  group={item}
+                  threadID={threadID}
+                  open={expandedActivityGroups.has(item.key)}
+                  openItemKeys={expandedActivityItems}
+                  onOpenChange={(open) => setActivityGroupOpen(item.key, open)}
+                  onItemOpenChange={setActivityItemOpen}
+                />
+              );
             default:
               return null;
           }

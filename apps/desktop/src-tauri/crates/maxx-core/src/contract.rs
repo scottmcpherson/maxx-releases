@@ -232,6 +232,10 @@ impl ChatProvider {
         }
     }
 
+    pub fn working_status(self) -> String {
+        format!("{} is working...", self.display_name())
+    }
+
     pub fn executable_name(self) -> &'static str {
         match self {
             ChatProvider::Cursor => "cursor-agent",
@@ -730,6 +734,30 @@ pub struct ProviderModelCapabilities {
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatProvider;
+
+    #[test]
+    fn every_harness_uses_the_same_working_status() {
+        let statuses = ChatProvider::ALL.map(ChatProvider::working_status);
+        assert_eq!(
+            statuses,
+            [
+                "Codex is working...",
+                "Claude is working...",
+                "Grok is working...",
+                "Cursor is working...",
+                "OpenClaw is working...",
+                "OpenCode is working...",
+                "Pi is working...",
+                "OMP is working...",
+                "Hermes is working...",
+            ]
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

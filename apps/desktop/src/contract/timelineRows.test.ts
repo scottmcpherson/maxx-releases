@@ -127,6 +127,26 @@ describe("rendersRow", () => {
 });
 
 describe("buildRows", () => {
+  it("emits one compact row for a consecutive activity chain", () => {
+    const events = [
+      event({ kind: EventKind.command, itemID: "command", payload: { command: "git status", state: "completed" } }),
+      event({
+        kind: EventKind.tool,
+        itemID: "read",
+        payload: { title: "Read SidePanel.tsx", tool: { name: "read_file", state: "completed" } },
+      }),
+      event({ payload: { text: "Done." } }),
+    ];
+    const rows = buildRows(thread(events), buildTimeline(events));
+
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      kind: "item",
+      item: { type: "activityGroup", live: false, items: [{}, {}] },
+    });
+    expect(rows[1]).toMatchObject({ kind: "item", item: { type: "assistantText" } });
+  });
+
   it("renders reconciled terminal replies without duplicating event-backed replies", () => {
     const value = thread([]);
     value.messages = [
