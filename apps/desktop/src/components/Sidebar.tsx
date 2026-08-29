@@ -384,7 +384,7 @@ export function Sidebar({
       </div>
 
       <nav className="sidebar-nav" aria-label="Main navigation">
-        <Button variant="ghost" className="nav-row justify-start" onClick={() => startNewThread(null, LOCAL_HOST_ID)}>
+        <Button variant="ghost" className="nav-row nav-row-new-chat justify-start" onClick={() => startNewThread(null, LOCAL_HOST_ID)}>
           <Icons.compose data-icon="inline-start" />
           <span>New chat</span>
           <kbd>⌘N</kbd>

@@ -274,8 +274,11 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--bg-sidebar);
-  border-right: 1px solid rgba(0,0,0,.2);
+  background:
+    radial-gradient(circle at 18% 0%, color-mix(in srgb, var(--link) 6%, transparent) 0, transparent 28%),
+    linear-gradient(180deg, color-mix(in srgb, var(--foreground) 1.8%, var(--bg-sidebar)) 0%, var(--bg-sidebar) 42%, color-mix(in srgb, #000 4%, var(--bg-sidebar)) 100%);
+  border-right: 1px solid color-mix(in srgb, var(--foreground) 7%, transparent);
+  box-shadow: inset -1px 0 rgba(0, 0, 0, .16);
   font-size: var(--sidebar-font-size);
   font-weight: var(--sidebar-font-weight);
   --sidebar-text: #dedede;
@@ -283,6 +286,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   --sidebar-label: var(--text-secondary);
   --sidebar-meta: var(--text-meta);
   --sidebar-row-hover-bg: color-mix(in srgb, var(--foreground) 5.5%, var(--bg-sidebar));
+  --sidebar-row-selected-bg: color-mix(in srgb, var(--foreground) 8%, var(--bg-sidebar));
 }
 .sidebar-titlebar {
   position: relative;
@@ -328,6 +332,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   border: 0; border-radius: 6px; background: transparent;
   color: var(--sidebar-text); text-align: left; cursor: default;
   line-height: 1;
+  transition: background-color 130ms ease, color 130ms ease, box-shadow 130ms ease;
 }
 .nav-row svg { flex: 0 0 auto; display: block; }
 .nav-row span { flex: 1; line-height: 1; }
@@ -340,6 +345,18 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   opacity: 1;
 }
 .nav-row:hover, .nav-row.active { background: var(--bg-hover); color: var(--text); }
+.nav-row-new-chat {
+  height: 32px;
+  background: color-mix(in srgb, var(--foreground) 4.5%, var(--bg-sidebar));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 5%, transparent), inset 0 1px rgba(255, 255, 255, .025);
+  color: var(--text);
+  font-weight: 500;
+}
+.nav-row-new-chat > svg { color: color-mix(in srgb, var(--link) 78%, var(--sidebar-text)); }
+.nav-row-new-chat:hover {
+  background: color-mix(in srgb, var(--foreground) 7%, var(--bg-sidebar));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 7.5%, transparent), inset 0 1px rgba(255, 255, 255, .035);
+}
 
 .repositories-section { min-height: 0; flex: 1; display: flex; flex-direction: column; }
 .sidebar-navigation-scroll { min-height: 0; overflow-y: auto; flex: 1; padding: 2px 0 12px; }
@@ -351,6 +368,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   min-width: 0; height: 26px; flex: 1; padding: 0;
   display: flex; align-items: center; gap: 6px;
   border: 0; background: transparent; color: inherit; text-align: left; cursor: default;
+  font-size: 11.5px; font-weight: 600; letter-spacing: .018em;
 }
 .repositories-disclosure:disabled,
 .project-disclosure:disabled { opacity: 1; color: inherit; cursor: default; }
@@ -455,7 +473,9 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .sidebar-section-label {
   padding: 5px var(--sidebar-content-inset) 4px;
   color: var(--sidebar-label);
-  font-size: 13px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: .018em;
   line-height: 26px;
 }
 .pinned-section { margin-bottom: 8px; min-width: 0; }
@@ -468,6 +488,7 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   height: var(--sidebar-row-height); padding: 0 3px 0 0;
   position: relative;
   display: flex; align-items: center; gap: 2px; border-radius: 6px;
+  transition: background-color 130ms ease;
 }
 .project-header:hover { background: var(--bg-hover); }
 .project-disclosure {
@@ -493,7 +514,8 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   box-shadow: 0 0 0 1px var(--project-folder-badge-background);
   pointer-events: none;
 }
-.project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sidebar-text); }
+.project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sidebar-text); font-weight: 500; }
+.project:has(.thread-row.selected) .project-name { color: var(--text); }
 .project-host-label {
   flex: 0 0 auto; max-width: 78px;
   min-width: 0; display: flex; align-items: center; gap: 3px; white-space: nowrap;
@@ -526,14 +548,21 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .thread-row {
   width: 100%; max-width: 100%; min-width: 0; height: var(--sidebar-row-height); padding: 0 3px 0 0;
   position: relative;
-  border: 0; border-radius: 6px; background: transparent;
+  --thread-row-background: transparent;
+  border: 0; border-radius: 6px; background: var(--thread-row-background);
   display: flex; align-items: center;
   color: var(--sidebar-text); text-align: left;
+  transition: background-color 130ms ease, color 130ms ease, box-shadow 130ms ease;
 }
 .thread-row:hover,
-.thread-row:has(:focus-visible),
-.thread-row.selected { background: var(--sidebar-row-hover-bg); color: var(--sidebar-text-hover); }
-.thread-row.selected { color: var(--text); }
+.thread-row:has(:focus-visible) {
+  --thread-row-background: var(--sidebar-row-hover-bg);
+  color: var(--sidebar-text-hover);
+}
+.thread-row.selected {
+  --thread-row-background: var(--sidebar-row-selected-bg);
+  color: var(--text);
+}
 .thread-row-select {
   min-width: 0; height: 100%; flex: 1; padding: 0 0 0 11px;
   display: flex; align-items: center; gap: 7px;
@@ -562,13 +591,14 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
   background: currentColor;
 }
 .thread-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-row.selected .thread-title { font-weight: 500; }
 .thread-time { flex: 0 0 auto; margin-right: 4px; font-size: 11px; color: var(--sidebar-meta); }
 .thread-actions {
   position: absolute; top: 0; right: 0; bottom: 0;
   display: flex; align-items: center;
   padding: 0 3px 0 4px;
   border-radius: 0 6px 6px 0;
-  background: var(--sidebar-row-hover-bg);
+  background: var(--thread-row-background);
   opacity: 0; pointer-events: none;
 }
 .thread-row:hover .thread-time { display: none; }
@@ -579,10 +609,21 @@ kbd { font-family: inherit; font-size: 10.5px; color: var(--text-faint); backgro
 .thread-actions .thread-delete:hover { color: var(--red); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .sidebar-footer {
-  padding: 4px 8px 9px;
+  position: relative;
+  padding: 10px 8px 9px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  background: linear-gradient(180deg, transparent, rgba(0, 0, 0, .055));
+}
+.sidebar-footer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: var(--sidebar-content-inset);
+  left: var(--sidebar-content-inset);
+  height: 1px;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
 }
 .sidebar-update-button {
   color: var(--link);
