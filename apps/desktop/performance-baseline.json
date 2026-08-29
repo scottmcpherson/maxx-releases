@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "architecture": "arm64",
+  "acceptedAt": "2026-08-29",
+  "sourceReport": "performance-results/final.json",
+  "metrics": {
+    "installedLogicalBytes": 291657040,
+    "compressedZipBytes": 125207987,
+    "applicationPayloadBytes": 13302755,
+    "initialRendererJavaScriptGzipBytes": 465296,
+    "coldFirstFrameMedianMs": 352.9,
+    "coldUsableShellMedianMs": 374.9,
+    "warmUsableShellMedianMs": 352.4,
+    "coldMaximumStartupLongTaskMs": 0,
+    "idlePhysicalFootprintMedianBytes": 168580616,
+    "idleSummedRssMedianBytes": 495403008,
+    "idleCpuMedianPercent": 0.4
+  },
+  "packagedDependencies": [
+    "argparse",
+    "builder-util-runtime",
+    "debug",
+    "electron-updater",
+    "fs-extra",
+    "graceful-fs",
+    "js-yaml",
+    "jsonfile",
+    "lazy-val",
+    "lodash.escaperegexp",
+    "lodash.isequal",
+    "ms",
+    "sax",
+    "semver",
+    "tiny-typed-emitter",
+    "universalify"
+  ]
+}

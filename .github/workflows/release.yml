@@ -54,6 +54,17 @@ jobs:
           pnpm test
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --workspace
 
+      - name: Verify packaged performance budgets
+        run: pnpm benchmark:desktop --enforce --output=performance-results/release.json
+
+      - name: Upload packaged performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-performance-${{ runner.arch }}
+          path: apps/desktop/performance-results/release.json
+          if-no-files-found: error
+
       - name: Import Developer ID certificate
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -104,6 +115,8 @@ jobs:
           lipo -archs "$APP/Contents/Resources/bin/maxx-runtime" | grep -q arm64
           lipo -archs "$APP/Contents/Resources/bin/maxx-runtime" | grep -q x86_64
           codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --verify --strict --verbose=2 "$APP/Contents/Resources/bin/cua-driver"
+          "$APP/Contents/Resources/bin/cua-driver" --version
           xcrun stapler validate "$APP"
           spctl --assess --type execute --verbose=2 "$APP"
 
@@ -150,6 +163,8 @@ jobs:
           lipo -archs "$APP/Contents/Resources/bin/maxx-runtime" | grep -q arm64
           lipo -archs "$APP/Contents/Resources/bin/maxx-runtime" | grep -q x86_64
           codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign --verify --strict --verbose=2 "$APP/Contents/Resources/bin/cua-driver"
+          "$APP/Contents/Resources/bin/cua-driver" --version
           xcrun stapler validate "$APP"
           spctl --assess --type execute --verbose=2 "$APP"
           "$APP/Contents/MacOS/Maxx" --app-smoke

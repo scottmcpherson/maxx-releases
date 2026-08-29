@@ -12,6 +12,7 @@
 /apps/desktop/release/
 /.pnpm-store/
 /coverage/
+performance-results/
 *.tsbuildinfo
 
 # Rust and Tauri generated output
