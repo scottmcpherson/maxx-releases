@@ -7,11 +7,15 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { shell, systemPreferences } from "electron";
-import type { MacOSPermissionStatus } from "@trycua/cua-driver/electron";
+import { desktopCapturer, shell, systemPreferences } from "electron";
 import { computerUseMcpArgs, computerUseServeArgs } from "./computer-use-launch.js";
 
 const execFileAsync = promisify(execFile);
+
+interface MacOSPermissionStatus {
+  accessibility: boolean;
+  screenRecording: boolean;
+}
 
 interface EmbeddedConnection {
   driverVersion: string;
@@ -66,6 +70,22 @@ export class ComputerUseHost {
     };
   }
 
+  async #requestPermissions(): Promise<MacOSPermissionStatus> {
+    if (process.platform !== "darwin") return this.#permissions();
+    systemPreferences.isTrustedAccessibilityClient(true);
+    if (systemPreferences.getMediaAccessStatus("screen") !== "granted") {
+      // Electron has no askForMediaAccess("screen") API. Requesting a screen
+      // source is the system-supported trigger for Maxx's Screen Recording TCC
+      // prompt; the result is discarded and no capture is retained.
+      await desktopCapturer.getSources({
+        types: ["screen"],
+        thumbnailSize: { width: 1, height: 1 },
+        fetchWindowIcons: false,
+      }).catch(() => []);
+    }
+    return this.#permissions();
+  }
+
   status(enabled: boolean): ComputerUseHostStatus {
     const supported = process.platform === "darwin";
     const permissions = this.#permissions();
@@ -92,11 +112,8 @@ export class ComputerUseHost {
     existingBrowserProfiles: boolean,
   ): Promise<ComputerUseStartResult> {
     const initial = this.status(enabled);
-    const permissionAPI = requestPermissions
-      ? await import("@trycua/cua-driver/electron")
-      : null;
-    const permissions = enabled && permissionAPI
-      ? permissionAPI.requestMacOSPermissions()
+    const permissions = enabled && requestPermissions
+      ? await this.#requestPermissions()
       : initial.permissions;
     const status = { ...initial, permissions };
     if (!enabled || !status.supported || !existsSync(this.#binaryPath)
@@ -176,8 +193,7 @@ export class ComputerUseHost {
     if (!status.permissions.accessibility) {
       await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
     } else if (!status.permissions.screenRecording) {
-      const { openMacOSScreenRecordingSettings } = await import("@trycua/cua-driver/electron");
-      await openMacOSScreenRecordingSettings();
+      await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
     }
     return status;
   }

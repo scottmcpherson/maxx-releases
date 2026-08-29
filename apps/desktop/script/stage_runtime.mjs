@@ -24,4 +24,7 @@ if (universal) {
   console.log("Staged the native Maxx runtime.");
 }
 
+// Release artifacts do not need local symbol tables. Removing them before
+// packaging reduces both installed and compressed size without changing code.
+execFileSync("strip", ["-x", output], { stdio: "inherit" });
 chmodSync(output, 0o755);

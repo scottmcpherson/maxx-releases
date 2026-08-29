@@ -31,7 +31,7 @@ pkill -f "$RUNTIME_BINARY_PATTERN" >/dev/null 2>&1 || true
 cd "$DESKTOP_DIR"
 cargo build --release --manifest-path src-tauri/Cargo.toml
 node script/stage_runtime.mjs
-node script/stage_cua_driver.mjs
+node script/stage_cua_driver.mjs --arch="$(uname -m)"
 "$DESKTOP_DIR/node_modules/.bin/tsc" --noEmit
 "$DESKTOP_DIR/node_modules/.bin/vite" build
 "$DESKTOP_DIR/node_modules/.bin/tsc" -p electron/tsconfig.json
@@ -40,12 +40,16 @@ CSC_IDENTITY_AUTO_DISCOVERY=false "$DESKTOP_DIR/node_modules/.bin/electron-build
   --config.appId="$BUNDLE_ID"
 /usr/bin/codesign --force --deep --sign - "$APP_BUNDLE"
 /usr/bin/codesign --verify --deep --strict "$APP_BUNDLE"
+/usr/bin/codesign --verify --strict "$APP_BUNDLE/Contents/Resources/bin/cua-driver"
+"$APP_BUNDLE/Contents/Resources/bin/cua-driver" --version >/dev/null
 
 open_app() {
   /usr/bin/open -n "$APP_BUNDLE" --args --checkout-build "--bundle-id=$BUNDLE_ID"
 }
 
 case "$MODE" in
+  build)
+    ;;
   run)
     open_app
     ;;
@@ -70,7 +74,7 @@ case "$MODE" in
     "$APP_BINARY" --hermes-browser-smoke "--bundle-id=$BUNDLE_ID"
     ;;
   *)
-    echo "usage: $0 [run|--debug|--logs|--telemetry|--verify|--browser-smoke|--hermes-browser-smoke]" >&2
+    echo "usage: $0 [build|run|--debug|--logs|--telemetry|--verify|--browser-smoke|--hermes-browser-smoke]" >&2
     exit 2
     ;;
 esac

@@ -54,3 +54,8 @@ security-framework = "3.7"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
