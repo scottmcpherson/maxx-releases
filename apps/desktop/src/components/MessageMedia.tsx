@@ -83,13 +83,14 @@ export function MessageMedia({
       const browserArtifact = browserArtifactID(destination);
       if (browserArtifact) {
         const content = await ipc.browserUiArtifact(threadID, browserArtifact);
-        browserArtifactDataURL(content);
-        const resource = objectURLFromBase64(content.mimeType, content.dataBase64);
         return {
-          url: resource.url,
+          // The artifact bytes and destination are immutable. A deterministic
+          // data URL lets Chromium reuse one decoded image across transcript
+          // remounts instead of filling its cache with a fresh blob URL each
+          // time the user revisits the thread.
+          url: browserArtifactDataURL(content),
           kind: "image",
           displayName: content.title ?? altText ?? "Browser screenshot",
-          resource,
           dimensions: content.mimeType.toLowerCase() === "image/png"
             ? pngDimensionsFromBase64(content.dataBase64) ?? undefined
             : undefined,

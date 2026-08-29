@@ -1342,7 +1342,11 @@ export function ThreadTimeline({
       initialStableBottomFrames = !waitingForVisibleMedia && Math.abs(bottomDistance) <= 1
         ? initialStableBottomFrames + 1
         : 0;
-      if (initialStableBottomFrames < 4 && initialBottomAttempts < 120) {
+      // Virtualized rows can report their last measured sizes a frame after
+      // the bottom itself first appears stable. Keep the incoming transcript
+      // hidden through that trailing measurement so a thread switch never
+      // exposes one corrected frame after the atomic layer swap.
+      if (initialStableBottomFrames < 8 && initialBottomAttempts < 120) {
         scrollFrame = requestAnimationFrame(commitBottomWrite);
       } else {
         revealTimeline();

@@ -10,6 +10,8 @@ interface ChatRegressionSmokeOptions {
   enforcePerformance: boolean;
   enforceCompatibility: boolean;
   stressCycles: number;
+  soakMs: number;
+  onSoakStarted: () => void;
   rendererHealthSnapshot: () => {
     failures: number;
     unresponsive: number;
@@ -337,8 +339,7 @@ export async function runChatRegressionSmoke(options: ChatRegressionSmokeOptions
     : shortGeometry;
   functional.switchBackToTournamentAtBottom = longSwitch.selected && Math.abs(parentGeometry.bottomDistance) <= 2;
 
-  let repeatedThreadSwitchesStable = true;
-  for (let cycle = 1; cycle < options.stressCycles; cycle += 1) {
+  const switchThreadsOnce = async (): Promise<boolean> => {
     const shortSelected = await evaluate<boolean>(window, `(() => {
       const button = [...document.querySelectorAll('button')].find((candidate) => candidate.getAttribute('aria-label') === ${JSON.stringify(options.shortThreadLabel)});
       if (!(button instanceof HTMLElement)) return false;
@@ -361,10 +362,12 @@ export async function runChatRegressionSmoke(options: ChatRegressionSmokeOptions
       ...${geometrySource},
       selected: document.querySelector('button[aria-current="page"]')?.getAttribute('aria-label') !== ${JSON.stringify(options.shortThreadLabel)}
     }))()`, (value) => value.selected && value.found && value.visible && value.scrollHeight > value.clientHeight, 30_000);
-    if (!shortCycle || Math.abs(shortCycle.bottomDistance) > 2
-      || !parentCycle || Math.abs(parentCycle.bottomDistance) > 2) {
-      repeatedThreadSwitchesStable = false;
-    }
+    if (!shortCycle || !parentCycle) return false;
+    return Math.abs(shortCycle.bottomDistance) <= 2 && Math.abs(parentCycle.bottomDistance) <= 2;
+  };
+  let repeatedThreadSwitchesStable = true;
+  for (let cycle = 1; cycle < options.stressCycles; cycle += 1) {
+    repeatedThreadSwitchesStable &&= await switchThreadsOnce();
   }
   performance.threadSwitchStressCycles = options.stressCycles;
   functional.repeatedThreadSwitchesStable = repeatedThreadSwitchesStable;
@@ -859,6 +862,82 @@ export async function runChatRegressionSmoke(options: ChatRegressionSmokeOptions
   functional.sentMessagePersistsWithoutDuplicate = persistence.domCount === 1
     && persistence.persistedCount === 1
     && persistence.attachmentCount === options.attachmentCount;
+
+  if (options.soakMs > 0) {
+    const soakStartedAt = Date.now();
+    let eventSequence = 0;
+    const emitStreamingBurst = () => {
+      for (let index = 0; index < 20 && childThreadIDs.length > 0; index += 1) {
+        eventSequence += 1;
+        const childThreadID = childThreadIDs[eventSequence % childThreadIDs.length];
+        options.emitRenderer("runtime://event", {
+          projectID: options.projectID,
+          threadID: childThreadID,
+          event: {
+            schemaVersion: 1,
+            id: `88888888-8888-4888-8888-${String(eventSequence).padStart(12, "0")}`,
+            providerInstanceID: "00000000-0000-4000-8000-000000000003",
+            threadID: childThreadID,
+            turnID: `88888888-8888-4888-8888-${childThreadID.slice(0, 12)}`,
+            sequence: eventSequence,
+            occurredAt: Date.now() / 1_000 + index / 10_000,
+            kind: "assistant.text.delta",
+            payload: { text: "x" },
+          },
+        });
+      }
+    };
+    options.onSoakStarted();
+    emitStreamingBurst();
+    const streamingTimer = setInterval(emitStreamingBurst, 10_000);
+    let soakResult: { stable: boolean; cycles: number };
+    try {
+      // Install one long-lived program instead of compiling several injected
+      // scripts per cycle. Repeated executeJavaScript calls themselves retain
+      // Chromium script metadata and would contaminate renderer memory results.
+      soakResult = await evaluate(window, `(async () => {
+        const shortLabel = ${JSON.stringify(options.shortThreadLabel)};
+        const parentLabel = document.querySelector('button[aria-current="page"]')?.getAttribute('aria-label');
+        const deadline = Date.now() + ${String(options.soakMs)};
+        let stable = typeof parentLabel === 'string';
+        let cycles = 0;
+        const sleep = (duration) => new Promise((resolve) => setTimeout(resolve, duration));
+        const select = async (label) => {
+          const button = [...document.querySelectorAll('button')]
+            .find((candidate) => candidate.getAttribute('aria-label') === label);
+          if (!(button instanceof HTMLElement)) return null;
+          button.click();
+          for (let frame = 0; frame < 60; frame += 1) {
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+            const selected = document.querySelector('button[aria-current="page"]')?.getAttribute('aria-label') === label;
+            const log = document.querySelector('[role="log"]');
+            const viewport = log?.firstElementChild;
+            if (selected && log instanceof HTMLElement && viewport instanceof HTMLElement
+              && getComputedStyle(log).visibility !== 'hidden' && viewport.clientHeight > 0) {
+              return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+            }
+          }
+          return null;
+        };
+        while (Date.now() < deadline) {
+          const shortBottom = await select(shortLabel);
+          const parentBottom = await select(parentLabel);
+          stable = stable && shortBottom !== null && Math.abs(shortBottom) <= 2
+            && parentBottom !== null && Math.abs(parentBottom) <= 2;
+          cycles += 1;
+          await sleep(Math.min(5_000, Math.max(0, deadline - Date.now())));
+        }
+        return { stable, cycles };
+      })()`);
+    } finally {
+      clearInterval(streamingTimer);
+    }
+    repeatedThreadSwitchesStable &&= soakResult.stable;
+    performance.soakDurationMs = Date.now() - soakStartedAt;
+    performance.soakNavigationCycles = soakResult.cycles;
+    performance.threadSwitchStressCycles = options.stressCycles + soakResult.cycles;
+    functional.repeatedThreadSwitchesStable = repeatedThreadSwitchesStable;
+  }
 
   const rendererHealth = options.rendererHealthSnapshot();
   performance.rendererFailureEvents = rendererHealth.failures;

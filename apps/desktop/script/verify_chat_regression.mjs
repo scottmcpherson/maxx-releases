@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -27,6 +27,21 @@ const requestedStressCycles = Number(
 const stressCycles = Number.isSafeInteger(requestedStressCycles)
   ? Math.max(1, Math.min(10, requestedStressCycles))
   : 3;
+const requestedSoakMinutes = Number(
+  process.argv.find((argument) => argument.startsWith("--soak-minutes="))?.slice("--soak-minutes=".length) ?? "0",
+);
+const soakMinutes = Number.isFinite(requestedSoakMinutes) ? Math.max(0, Math.min(30, requestedSoakMinutes)) : 0;
+const soakMs = Math.round(soakMinutes * 60_000);
+const soakStabilizationMs = soakMs > 0
+  ? Math.min(60_000, Math.max(1_000, Math.floor(soakMs / 3)))
+  : 0;
+const soakSampleIntervalMs = soakMs > 0
+  ? Math.min(60_000, Math.max(1_000, Math.floor((soakMs - soakStabilizationMs) / 6)))
+  : 60_000;
+const soakOutput = path.resolve(
+  process.argv.find((argument) => argument.startsWith("--soak-output="))?.slice("--soak-output=".length)
+    ?? path.join(desktopDirectory, "performance-results", "chat-soak.json"),
+);
 const keepUserData = process.argv.includes("--keep-user-data");
 const userData = mkdtempSync(path.join(os.tmpdir(), "maxx-chat-regression-"));
 const projectDirectory = path.join(userData, "project");
@@ -39,6 +54,14 @@ mkdirSync(attachmentDirectory, { recursive: true });
 function fail(message) {
   process.stderr.write(`${message}\n`);
   process.exitCode = 1;
+}
+
+function median(values) {
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? Math.round((sorted[middle - 1] + sorted[middle]) / 2)
+    : sorted[middle];
 }
 
 function writeWave(filePath) {
@@ -148,6 +171,158 @@ function prepareMedia() {
   return [imagePath, audioPath, videoPath, textPath];
 }
 
+function processTreeSnapshot(rootPID) {
+  const result = spawnSync("ps", ["-axo", "pid=,ppid=,rss=,%cpu=,command="], { encoding: "utf8" });
+  if (result.status !== 0) throw new Error(`Could not inspect soak process tree: ${result.stderr || result.stdout}`);
+  const rows = result.stdout.split("\n").flatMap((line) => {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(.*)$/u);
+    return match ? [{
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      rssKiB: Number(match[3]),
+      cpuPercent: Number(match[4]),
+      command: match[5],
+    }] : [];
+  });
+  const included = new Set([rootPID]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const row of rows) {
+      if (included.has(row.ppid) && !included.has(row.pid)) {
+        included.add(row.pid);
+        changed = true;
+      }
+    }
+  }
+  const processes = rows.filter((row) => included.has(row.pid));
+  const groupFootprint = spawnSync(
+    "/usr/bin/footprint",
+    ["-s", "-f", "bytes", ...processes.map((process) => String(process.pid))],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  const groupTotals = groupFootprint.status === 0
+    ? groupFootprint.stdout.split("\n").flatMap((line) => {
+      const match = line.trim().match(/^(\d+) B\s+.*\sTOTAL$/u);
+      return match ? [Number(match[1])] : [];
+    })
+    : [];
+  for (const process of processes) {
+    const footprint = spawnSync("/usr/bin/footprint", ["-p", String(process.pid), "-s", "-f", "bytes"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    const match = footprint.status === 0 ? footprint.stdout.match(/phys_footprint:\s+(\d+)/u) : null;
+    process.physicalFootprintBytes = match ? Number(match[1]) : null;
+  }
+  return {
+    recordedAt: new Date().toISOString(),
+    processCount: processes.length,
+    physicalFootprintBytes: processes.reduce(
+      (total, process) => total + (process.physicalFootprintBytes ?? 0),
+      0,
+    ),
+    groupPhysicalFootprintBytes: groupTotals.at(-1) ?? null,
+    summedRssBytes: processes.reduce((total, process) => total + process.rssKiB * 1024, 0),
+    summedCpuPercent: Math.round(processes.reduce((total, process) => total + process.cpuPercent, 0) * 10) / 10,
+    processes,
+  };
+}
+
+async function runElectron(electronBinary, args) {
+  const child = spawn(electronBinary, args, {
+    cwd: desktopDirectory,
+    env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: "true" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  const appendBounded = (current, chunk) => `${current}${chunk}`.slice(-2 * 1024 ** 2);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  let soakSamplingStarted = false;
+  const startSoakSampling = () => {
+    if (soakSamplingStarted || soakMs <= 0) return;
+    soakSamplingStarted = true;
+    const sample = () => {
+      if (child.exitCode === null) samples.push(processTreeSnapshot(child.pid));
+    };
+    initialSampler = setTimeout(() => {
+      sample();
+      sampler = setInterval(sample, soakSampleIntervalMs);
+    }, soakStabilizationMs);
+  };
+  child.stdout.on("data", (chunk) => {
+    stdout = appendBounded(stdout, chunk);
+    if (stdout.includes("MAXX_CHAT_SOAK_STARTED")) startSoakSampling();
+  });
+  child.stderr.on("data", (chunk) => { stderr = appendBounded(stderr, chunk); });
+  const samples = [];
+  let sampler = null;
+  let initialSampler = null;
+  const timeoutMs = Math.max(120_000, soakMs + 120_000);
+  const status = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      child.kill("SIGTERM");
+      reject(new Error(`Chat regression smoke exceeded ${timeoutMs} ms`));
+    }, timeoutMs);
+    child.once("error", (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timeout);
+      resolve(code);
+    });
+  }).finally(() => {
+    if (initialSampler) clearTimeout(initialSampler);
+    if (sampler) clearInterval(sampler);
+  });
+  if (soakMs > 0 && samples.length < 6) {
+    throw new Error(`The chat soak completed with only ${String(samples.length)} process-tree samples`);
+  }
+  if (soakMs > 0) {
+    const physicalValues = samples.map((sample) => sample.physicalFootprintBytes);
+    const rssValues = samples.map((sample) => sample.summedRssBytes);
+    const comparisonWindow = samples.length >= 10 ? 5 : 3;
+    const initialPhysicalMedian = median(physicalValues.slice(0, comparisonWindow));
+    const finalPhysicalMedian = median(physicalValues.slice(-comparisonWindow));
+    const initialRssMedian = median(rssValues.slice(0, comparisonWindow));
+    const finalRssMedian = median(rssValues.slice(-comparisonWindow));
+    const monotonicallyIncreasing = physicalValues.length > 1
+      && physicalValues.every((value, index) => index === 0 || value > physicalValues[index - 1]);
+    const report = {
+      schemaVersion: 1,
+      recordedAt: new Date().toISOString(),
+      requestedDurationMs: soakMs,
+      stabilizationMs: soakStabilizationMs,
+      sampleIntervalMs: soakSampleIntervalMs,
+      comparison: `median of first ${String(comparisonWindow)} steady-state samples versus median of final ${String(comparisonWindow)} samples`,
+      samples,
+      summary: {
+        initialPhysicalFootprintMedianBytes: initialPhysicalMedian,
+        finalPhysicalFootprintMedianBytes: finalPhysicalMedian,
+        physicalFootprintDeltaBytes: finalPhysicalMedian - initialPhysicalMedian,
+        initialSummedRssMedianBytes: initialRssMedian,
+        finalSummedRssMedianBytes: finalRssMedian,
+        summedRssDeltaBytes: finalRssMedian - initialRssMedian,
+        monotonicallyIncreasing,
+        retainedGrowthWithin10MiB: finalPhysicalMedian - initialPhysicalMedian <= 10 * 1024 ** 2,
+      },
+    };
+    mkdirSync(path.dirname(soakOutput), { recursive: true });
+    writeFileSync(soakOutput, `${JSON.stringify(report, null, 2)}\n`);
+    process.stdout.write(`MAXX_CHAT_SOAK ${JSON.stringify({ output: soakOutput, summary: report.summary })}\n`);
+    if (report.summary.monotonicallyIncreasing) {
+      throw new Error("Chat soak physical footprint increased at every sample");
+    }
+    if (!report.summary.retainedGrowthWithin10MiB) {
+      throw new Error(`Chat soak retained ${String(report.summary.physicalFootprintDeltaBytes)} bytes, exceeding 10 MiB`);
+    }
+  }
+  return { status, stdout, stderr };
+}
+
 try {
   const prepared = prepareWorkspace();
   for (const artifact of manifest.artifacts) {
@@ -168,18 +343,13 @@ try {
     `--chat-regression-short-thread-label=${prepared.shortThread.title}`,
     `--chat-regression-attachments=${encodedAttachments}`,
     `--chat-regression-stress-cycles=${stressCycles}`,
+    `--chat-regression-soak-ms=${soakMs}`,
   ];
   if (enforcePerformance) args.push("--chat-regression-enforce-performance");
   if (enforceCompatibility) args.push("--chat-regression-enforce-compatibility");
-  const result = spawnSync(electronBinary, args, {
-    cwd: desktopDirectory,
-    encoding: "utf8",
-    env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: "true" },
-    timeout: 120_000,
-  });
-  process.stdout.write(result.stdout ?? "");
-  process.stderr.write(result.stderr ?? "");
-  if (result.error) fail(result.error.stack ?? result.error.message);
+  const result = await runElectron(electronBinary, args);
+  process.stdout.write(result.stdout);
+  process.stderr.write(result.stderr);
   if (result.status !== 0) fail(`Chat regression smoke exited with status ${String(result.status)}`);
 } catch (error) {
   fail(error instanceof Error ? error.stack ?? error.message : String(error));

@@ -1,16 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { shouldShowBrowserContent, MIN_BROWSER_WIDTH } from "./browser";
-import { AgentsView } from "./components/AgentsView";
-import { AutomationsView } from "./components/AutomationsView";
-import { SidePanel } from "./components/SidePanel";
 import { BrowserResizer, useBrowserWidth } from "./components/BrowserResizer";
 import { Sidebar } from "./components/Sidebar";
 import { SidebarResizer, useSidebarWidth } from "./components/SidebarResizer";
 import { SidebarToggle } from "./components/SidebarToggle";
 import { ThreadView } from "./components/ThreadView";
-import { SettingsPanel } from "./components/SettingsPanel";
-import { SearchPalette } from "./components/SearchPalette";
-import { RenameThreadDialog } from "./components/RenameThreadDialog";
 import { ZoomControls, type ZoomControlsHandle } from "./components/ZoomControls";
 import { matchesKeyboardShortcut } from "./keyboardShortcuts";
 import { useLayoutWidth } from "./layout";
@@ -22,6 +16,13 @@ import { ipc } from "./ipc";
 import { useAppStore } from "./store/appStore";
 import { Tabs } from "@/components/ui/tabs";
 import type { SettingsSection } from "./components/SettingsNavigation";
+
+const AgentsView = lazy(() => import("./components/AgentsView").then((module) => ({ default: module.AgentsView })));
+const AutomationsView = lazy(() => import("./components/AutomationsView").then((module) => ({ default: module.AutomationsView })));
+const RenameThreadDialog = lazy(() => import("./components/RenameThreadDialog").then((module) => ({ default: module.RenameThreadDialog })));
+const SearchPalette = lazy(() => import("./components/SearchPalette").then((module) => ({ default: module.SearchPalette })));
+const SettingsPanel = lazy(() => import("./components/SettingsPanel").then((module) => ({ default: module.SettingsPanel })));
+const SidePanel = lazy(() => import("./components/SidePanel").then((module) => ({ default: module.SidePanel })));
 
 /** Cmd+= / Cmd++ / Cmd+- / Cmd+0 (and Ctrl on non-mac layouts). */
 function isZoomModifier(event: KeyboardEvent): boolean {
@@ -117,7 +118,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void bootstrap();
+    void bootstrap().then(async () => {
+      await ipc.startupMilestone("initialWorkspaceDataReady");
+      await ipc.startupMilestone("shellInteractive");
+    }).catch(() => undefined);
   }, [bootstrap]);
 
   useEffect(() => {
@@ -343,11 +347,13 @@ export default function App() {
             hidden={!sidebarOpen}
           />
           {settingsOpen ? (
-            <SettingsPanel section={settingsSection} query={settingsQuery} />
+            <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}>
+              <SettingsPanel section={settingsSection} query={settingsQuery} />
+            </Suspense>
           ) : automationsOpen ? (
-            <AutomationsView />
+            <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}><AutomationsView /></Suspense>
           ) : agentsOpen ? (
-            <AgentsView />
+            <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}><AgentsView /></Suspense>
           ) : (
             <ThreadView summaryFits={summaryFits} browserExpanded={browserExpandedActive} />
           )}
@@ -372,18 +378,22 @@ export default function App() {
             {/* Closing keeps the native webview alive until the shell reaches
                 zero width. Overlays hide it without tearing down the page. */}
             {browserPresent && browserThreadID && (
-              <SidePanel
-                key={browserThreadID}
-                threadID={browserThreadID}
-                showContent={browserVisible}
-                animating={browserAnimating}
-                expanded={browserExpandedActive}
-                onToggleExpanded={() => setBrowserExpanded((current) => !current)}
-              />
+              <Suspense fallback={null}>
+                <SidePanel
+                  key={browserThreadID}
+                  threadID={browserThreadID}
+                  showContent={browserVisible}
+                  animating={browserAnimating}
+                  expanded={browserExpandedActive}
+                  onToggleExpanded={() => setBrowserExpanded((current) => !current)}
+                />
+              </Suspense>
             )}
           </div>
-          {searchOpen && <SearchPalette />}
-          {renameOpen && <RenameThreadDialog />}
+          <Suspense fallback={null}>
+            {searchOpen && <SearchPalette />}
+            {renameOpen && <RenameThreadDialog />}
+          </Suspense>
         </Tabs>
       </div>
       {/* HUD stays outside the scaled surface so fixed positioning tracks the real window. */}
