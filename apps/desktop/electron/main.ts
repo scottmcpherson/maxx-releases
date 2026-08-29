@@ -39,6 +39,14 @@ import { RendererRecoveryMonitor } from "./renderer-health.js";
 import { SidecarClient } from "./sidecar-client.js";
 import { MaxxUpdater } from "./updater.js";
 import { OpenProjectFolderQueue } from "./open-project-folders.js";
+import {
+  isStartupMilestoneName,
+  recordStartupLongTask,
+  recordStartupMilestone,
+  startupLongTasks,
+  startupMilestones,
+  writeStartupReport,
+} from "./startup-performance.js";
 
 const diagnosticStdout = createDiagnosticOutput(process.stdout);
 const diagnosticStderr = createDiagnosticOutput(process.stderr);
@@ -67,6 +75,10 @@ const chatRegressionStressCycles = Math.max(1, Math.min(10, Number(
   process.argv.find((argument) => argument.startsWith("--chat-regression-stress-cycles="))
     ?.slice("--chat-regression-stress-cycles=".length) ?? "1",
 ) || 1));
+const chatRegressionSoakMs = Math.max(0, Math.min(30 * 60_000, Number(
+  process.argv.find((argument) => argument.startsWith("--chat-regression-soak-ms="))
+    ?.slice("--chat-regression-soak-ms=".length) ?? "0",
+) || 0));
 const chatRegressionProjectID = process.argv.find((argument) => argument.startsWith("--chat-regression-project-id="))
   ?.slice("--chat-regression-project-id=".length) ?? "";
 const chatRegressionParentThreadID = process.argv.find((argument) => argument.startsWith("--chat-regression-parent-thread-id="))
@@ -85,7 +97,16 @@ const chatRegressionAttachmentPaths = (() => {
 const terminalUiSmoke = process.argv.includes("--terminal-ui-smoke");
 const terminalUiProject = process.argv.find((argument) => argument.startsWith("--terminal-ui-project="))
   ?.slice("--terminal-ui-project=".length) || process.cwd();
-const smokeMode = appSmoke || browserSmoke || hermesBrowserSmoke || rendererRecoverySmoke || chatRegressionSmoke || terminalUiSmoke;
+const performanceBenchmark = process.argv.includes("--performance-benchmark");
+const performanceOutput = process.argv.find((argument) => argument.startsWith("--performance-output="))
+  ?.slice("--performance-output=".length);
+const performanceUserData = process.argv.find((argument) => argument.startsWith("--performance-user-data="))
+  ?.slice("--performance-user-data=".length);
+const performanceIdleMs = Math.max(0, Math.min(120_000, Number(
+  process.argv.find((argument) => argument.startsWith("--performance-idle-ms="))
+    ?.slice("--performance-idle-ms=".length) ?? "0",
+) || 0));
+const smokeMode = appSmoke || browserSmoke || hermesBrowserSmoke || rendererRecoverySmoke || chatRegressionSmoke || terminalUiSmoke || performanceBenchmark;
 const smokeUserData = process.argv.find((argument) => argument.startsWith("--browser-smoke-user-data="))?.slice("--browser-smoke-user-data=".length);
 const BEST_BUY_BENCHMARK = "https://www.bestbuy.com/site/searchpage.jsp?browsedCategory=pcmcat335400050008&id=pcat17071&qp=brand_facet%3DBrand%7EBambu+Lab%5Estorepickupstores_facet%3DStore+Availability+-+In+Store+Pickup%7E885&st=categoryid%24pcmcat335400050008";
 const HERMES_SMOKE_MODEL = "custom:vllm-spark:unsloth/Qwen3.6-35B-A3B-NVFP4";
@@ -115,7 +136,11 @@ const buildInstance = buildInstanceSettings(
   checkoutBuild,
 );
 
-if (smokeMode) app.setPath("userData", smokeUserData || path.join(app.getPath("temp"), `maxx-browser-smoke-${process.pid}`));
+if (performanceBenchmark) {
+  app.setPath("userData", performanceUserData || path.join(app.getPath("temp"), `maxx-performance-${process.pid}`));
+} else if (smokeMode) {
+  app.setPath("userData", smokeUserData || path.join(app.getPath("temp"), `maxx-browser-smoke-${process.pid}`));
+}
 else if (buildInstance.userDataPath) app.setPath("userData", buildInstance.userDataPath);
 if (development || checkoutBuild) app.setName(applicationDisplayName);
 
@@ -143,11 +168,14 @@ let rendererUnresponsiveAt: number | null = null;
 let rendererFailureEvents = 0;
 let rendererUnresponsiveEvents = 0;
 let rendererPerformanceEntries = 0;
+let benchmarkShellResolve: (() => void) | null = null;
+const benchmarkShellReady = new Promise<void>((resolve) => { benchmarkShellResolve = resolve; });
 const rendererRuntimeRequests = new Map<string, { calls: number; totalBytes: number; maxBytes: number }>();
 let rendererContext: { threadID?: string; presentationRevision?: number } = {};
 const authorizedMedia = new Set<string>();
 const reportedChatRegressionWarnings = new Set<string>();
 const openProjectFolders = new OpenProjectFolderQueue();
+
 // Keep this list aligned with the renderer and Rust validators.
 const supportedAttachmentExtensions = [
   "pdf", "docx", "xlsx", "txt", "md", "markdown", "csv", "json", "zip",
@@ -177,6 +205,7 @@ const RUNTIME_METHODS = new Set([
   "list_automations", "create_automation", "update_automation", "delete_automation", "run_automation",
   "add_project", "remove_project", "add_thread", "add_chat",
   "add_thread_with_runtime", "remove_thread", "update_thread", "update_profiles",
+  "mark_thread_read",
   "update_title_generation_runtime", "update_agents", "import_agent_image", "send_prompt",
   "create_side_chat", "start_side_thread", "send_agent_prompt", "steer_prompt", "cancel_turn", "resolve_request", "provider_health",
   "terminal_support", "terminal_start", "terminal_status", "terminal_input", "terminal_resize",
@@ -286,6 +315,7 @@ async function loadApplicationRenderer(safeMode: boolean): Promise<void> {
   if (!window || window.isDestroyed()) return;
   rendererSafeMode = safeMode;
   rendererLoadStartedAt = Date.now();
+  recordStartupMilestone("rendererNavigationStart");
   const query = safeMode ? { "maxx-renderer-safe-mode": "1" } : undefined;
   if (development) {
     const url = new URL(developmentRendererURL);
@@ -444,6 +474,7 @@ function installTray(): void {
 }
 
 async function createWindow(): Promise<void> {
+  recordStartupMilestone("browserWindowCreation");
   const preload = path.join(sourceDirectory, "preload.cjs");
   mainWindow = new BrowserWindow({
     show: !chatRegressionSmoke,
@@ -463,6 +494,9 @@ async function createWindow(): Promise<void> {
   });
   mainWindow.webContents.on("did-start-loading", () => {
     rendererLoadStartedAt = Date.now();
+  });
+  mainWindow.webContents.on("dom-ready", () => {
+    recordStartupMilestone("domReady");
   });
   mainWindow.webContents.on("did-finish-load", () => {
     const contextKey = rendererContextKey();
@@ -665,6 +699,7 @@ async function createWindow(): Promise<void> {
       throw Object.assign(new Error(`Unknown host method ${method}`), { code: "host.unknown-method" });
     },
     onLog: (line) => diagnosticStderr.write(`[maxx-runtime] ${line}\n`),
+    onReady: () => recordStartupMilestone("rustRuntimeReady"),
   });
   await loadApplicationRenderer(false);
 }
@@ -1083,15 +1118,22 @@ async function runAppSmoke(): Promise<void> {
     const row = document.querySelector('[aria-label="Projectless smoke chat"]');
     row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   })()`);
-  await mainWindow!.webContents.executeJavaScript(`(() => {
-    const input = document.querySelector('[aria-label="Chat name"]');
-    if (!(input instanceof HTMLInputElement)) return false;
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    setter?.call(input, 'Renamed projectless smoke chat');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    input.closest('form')?.requestSubmit();
-    return true;
+  const renameSubmitted = await mainWindow!.webContents.executeJavaScript(`(async () => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const input = document.querySelector('[aria-label="Chat name"]');
+      if (input instanceof HTMLInputElement) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, 'Renamed projectless smoke chat');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.closest('form')?.requestSubmit();
+        return true;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return false;
   })()`);
+  if (!renameSubmitted) throw new Error("projectless rename dialog did not load");
   const renameDeadline = Date.now() + 5_000;
   while (Date.now() < renameDeadline) {
     projectlessUI.renamed = await mainWindow!.webContents.executeJavaScript(
@@ -1552,6 +1594,28 @@ function registerIPC(): void {
       case "renderer_performance":
         recordRendererPerformance(params.entries);
         return null;
+      case "startup_milestone": {
+        if (!isStartupMilestoneName(params.name)) throw new Error("Unknown startup milestone");
+        recordStartupMilestone(params.name);
+        if (params.name === "shellInteractive") {
+          diagnosticStderr.write(`MAXX_STARTUP_MILESTONES ${JSON.stringify({ milestones: startupMilestones(), longTasks: startupLongTasks() })}\n`);
+          if (performanceBenchmark && performanceOutput) {
+            writeStartupReport(performanceOutput, {
+              appName: applicationDisplayName,
+              appVersion: app.getVersion(),
+              bundleID,
+              packaged: app.isPackaged,
+              userData: app.getPath("userData"),
+            });
+          }
+          benchmarkShellResolve?.();
+          benchmarkShellResolve = null;
+        }
+        return null;
+      }
+      case "startup_long_task":
+        recordStartupLongTask(Number(params.startTimeMs), Number(params.durationMs));
+        return null;
       case "renderer_recovery_resume":
         rendererRecovery.reset();
         setTimeout(() => { void loadApplicationRenderer(false); }, 0);
@@ -1745,6 +1809,7 @@ else {
     mainWindow.focus();
   });
   app.whenReady().then(async () => {
+    recordStartupMilestone("electronReady");
     if (rendererRecoverySmoke) {
       let exitCode = 0;
       try { await runRendererRecoverySmoke(); }
@@ -1785,6 +1850,8 @@ else {
           enforcePerformance: chatRegressionEnforcePerformance,
           enforceCompatibility: chatRegressionEnforceCompatibility,
           stressCycles: chatRegressionStressCycles,
+          soakMs: chatRegressionSoakMs,
+          onSoakStarted: () => diagnosticStdout.write("MAXX_CHAT_SOAK_STARTED\n"),
           rendererHealthSnapshot,
           rendererRuntimeSnapshot,
           emitRenderer,
@@ -1833,6 +1900,39 @@ else {
       stoppingRuntime?.terminate();
       if (stoppingRuntime && !await stoppingRuntime.waitForExit()) {
         diagnosticStderr.write("MAXX_APP_SMOKE_FAILED runtime did not exit after verification\n");
+        exitCode = 1;
+      }
+      runtime = null;
+      app.exit(exitCode);
+      return;
+    }
+    if (performanceBenchmark) {
+      let exitCode = 0;
+      try {
+        if (!performanceOutput) throw new Error("Performance benchmark requires --performance-output");
+        registerMediaProtocol();
+        registerIPC();
+        installMenu();
+        await createWindow();
+        await initializeUpdater();
+        await Promise.race([
+          benchmarkShellReady,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Shell did not become interactive within 30 seconds")), 30_000)),
+        ]);
+        if (performanceIdleMs > 0) await new Promise((resolve) => setTimeout(resolve, performanceIdleMs));
+      } catch (error) {
+        diagnosticStderr.write(`MAXX_PERFORMANCE_BENCHMARK_FAILED ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+        exitCode = 1;
+      }
+      quitting = true;
+      browser?.shutdown();
+      browser = null;
+      mainWindow?.destroy();
+      mainWindow = null;
+      const stoppingRuntime = runtime;
+      stoppingRuntime?.shutdown();
+      if (stoppingRuntime && !await stoppingRuntime.waitForExit()) {
+        stoppingRuntime.terminate();
         exitCode = 1;
       }
       runtime = null;

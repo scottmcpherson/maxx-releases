@@ -8,9 +8,19 @@ import "streamdown/styles.css";
 import "./streamdown.css";
 import "./styles.css";
 import { installRendererPerformanceTelemetry, recordRendererMeasure } from "./rendererTelemetry";
+import { ipc } from "./ipc";
 
 const rendererBootstrapStartedAt = performance.now();
 installRendererPerformanceTelemetry();
+const startupLongTaskObserver = typeof PerformanceObserver === "undefined"
+  ? null
+  : new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        if (entry.duration >= 50) void ipc.startupLongTask(entry.startTime, entry.duration).catch(() => undefined);
+      }
+    });
+startupLongTaskObserver?.observe({ type: "longtask", buffered: true });
+window.setTimeout(() => startupLongTaskObserver?.disconnect(), 10_000);
 installBrowserPreviewBridge();
 
 /** Show custom scrollbars only while an element is actively scrolling. */
@@ -43,7 +53,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     </TooltipProvider>
   </React.StrictMode>,
 );
+void ipc.startupMilestone("reactMount").catch(() => undefined);
 
 requestAnimationFrame(() => requestAnimationFrame(() => {
   recordRendererMeasure("maxx.renderer.bootstrap", rendererBootstrapStartedAt);
+  void ipc.startupMilestone("firstFrame").catch(() => undefined);
 }));

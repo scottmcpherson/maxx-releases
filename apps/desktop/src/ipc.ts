@@ -145,6 +145,10 @@ export interface ResolvedMediaSource {
 }
 
 export const ipc = {
+  startupLongTask: (startTimeMs: number, durationMs: number) => invoke<void>("startup_long_task", { startTimeMs, durationMs }),
+  startupMilestone: (
+    name: "reactMount" | "firstFrame" | "shellInteractive" | "initialWorkspaceDataReady",
+  ) => invoke<void>("startup_milestone", { name }),
   workspaceSnapshot: (hostId?: string | null) =>
     invokeOnHost<WorkspaceDocument>(hostId, "workspace_snapshot"),
   workspaceCatalog: (hostId?: string | null) =>

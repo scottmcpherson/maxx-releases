@@ -23,6 +23,7 @@ interface SidecarClientOptions {
   onEvent: (event: string, payload: JsonValue) => void;
   onHostRequest: (method: string, params: JsonValue) => Promise<JsonValue>;
   onLog?: (line: string) => void;
+  onReady?: () => void;
 }
 
 export class SidecarClient {
@@ -30,6 +31,7 @@ export class SidecarClient {
   readonly #pending = new Map<number, PendingRequest>();
   readonly #onEvent: SidecarClientOptions["onEvent"];
   readonly #onHostRequest: SidecarClientOptions["onHostRequest"];
+  readonly #onReady: SidecarClientOptions["onReady"];
   readonly #exitPromise: Promise<void>;
   readonly #stderrLines: string[] = [];
   #resolveExit: (() => void) | null = null;
@@ -42,6 +44,7 @@ export class SidecarClient {
   constructor(options: SidecarClientOptions) {
     this.#onEvent = options.onEvent;
     this.#onHostRequest = options.onHostRequest;
+    this.#onReady = options.onReady;
     this.#exitPromise = new Promise((resolve) => { this.#resolveExit = resolve; });
     this.#process = spawn(options.executable, ["--sidecar"], {
       cwd: options.cwd,
@@ -132,6 +135,9 @@ export class SidecarClient {
     }
     if (message.type === "ready") {
       this.#ready = true;
+      // Record readiness before draining queued renderer bootstrap requests.
+      // This keeps startup timing tied to the runtime handshake itself.
+      this.#onReady?.();
       for (const buffered of this.#bufferedWrites.splice(0)) this.#process.stdin.write(buffered);
       return;
     }
