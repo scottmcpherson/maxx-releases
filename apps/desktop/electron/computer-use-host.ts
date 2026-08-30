@@ -17,6 +17,13 @@ interface MacOSPermissionStatus {
   screenRecording: boolean;
 }
 
+export type ComputerUsePermission = "accessibility" | "screenRecording";
+
+export interface ComputerUseTestResult {
+  ok: boolean;
+  message: string;
+}
+
 interface EmbeddedConnection {
   driverVersion: string;
   mcp: {
@@ -70,10 +77,14 @@ export class ComputerUseHost {
     };
   }
 
-  async #requestPermissions(): Promise<MacOSPermissionStatus> {
-    if (process.platform !== "darwin") return this.#permissions();
-    systemPreferences.isTrustedAccessibilityClient(true);
-    if (systemPreferences.getMediaAccessStatus("screen") !== "granted") {
+  async requestPermission(
+    permission: ComputerUsePermission,
+    enabled: boolean,
+  ): Promise<ComputerUseHostStatus> {
+    if (process.platform !== "darwin") return this.status(enabled);
+    if (permission === "accessibility") {
+      systemPreferences.isTrustedAccessibilityClient(true);
+    } else if (systemPreferences.getMediaAccessStatus("screen") !== "granted") {
       // Electron has no askForMediaAccess("screen") API. Requesting a screen
       // source is the system-supported trigger for Maxx's Screen Recording TCC
       // prompt; the result is discarded and no capture is retained.
@@ -83,7 +94,12 @@ export class ComputerUseHost {
         fetchWindowIcons: false,
       }).catch(() => []);
     }
-    return this.#permissions();
+    const status = this.status(enabled);
+    if (!status.permissions[permission]) {
+      const pane = permission === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture";
+      await shell.openExternal(`x-apple.systempreferences:com.apple.preference.security?${pane}`);
+    }
+    return status;
   }
 
   status(enabled: boolean): ComputerUseHostStatus {
@@ -108,14 +124,9 @@ export class ComputerUseHost {
 
   async start(
     enabled: boolean,
-    requestPermissions: boolean,
     existingBrowserProfiles: boolean,
   ): Promise<ComputerUseStartResult> {
-    const initial = this.status(enabled);
-    const permissions = enabled && requestPermissions
-      ? await this.#requestPermissions()
-      : initial.permissions;
-    const status = { ...initial, permissions };
+    const status = this.status(enabled);
     if (!enabled || !status.supported || !existsSync(this.#binaryPath)
       || !status.permissions.accessibility || !status.permissions.screenRecording) {
       return { ready: false, status };
@@ -188,14 +199,22 @@ export class ComputerUseHost {
     }
   }
 
-  async openSettings(enabled: boolean): Promise<ComputerUseHostStatus> {
+  async test(enabled: boolean): Promise<ComputerUseTestResult> {
     const status = this.status(enabled);
-    if (!status.permissions.accessibility) {
-      await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
-    } else if (!status.permissions.screenRecording) {
-      await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+    if (!enabled) return { ok: false, message: "Enable Computer Use before checking access." };
+    if (!status.supported) return { ok: false, message: "Built-in Computer Use currently requires macOS." };
+    if (!status.permissions.accessibility || !status.permissions.screenRecording) {
+      return { ok: false, message: "Finish both macOS permission steps, then check again." };
     }
-    return status;
+    if (!status.running) return { ok: false, message: "The Computer Use runtime did not start." };
+    const sources = await desktopCapturer.getSources({
+      types: ["screen"],
+      thumbnailSize: { width: 1, height: 1 },
+      fetchWindowIcons: false,
+    }).catch(() => []);
+    return sources.length > 0
+      ? { ok: true, message: "Maxx can see and control your Mac." }
+      : { ok: false, message: "Screen access is enabled, but Maxx could not read the display." };
   }
 
   async stop(): Promise<void> {

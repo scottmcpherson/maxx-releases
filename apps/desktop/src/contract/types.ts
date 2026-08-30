@@ -514,6 +514,13 @@ export interface ComputerUseStatus {
   message?: string;
 }
 
+export type ComputerUsePermission = "accessibility" | "screenRecording";
+
+export interface ComputerUseTestResult {
+  ok: boolean;
+  message: string;
+}
+
 export interface BrowserSettings {
   enabled: boolean;
 }

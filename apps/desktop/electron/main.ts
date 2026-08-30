@@ -23,7 +23,11 @@ import { BrowserManager } from "./browser-manager.js";
 import { buildInstanceSettings } from "./build-instance.js";
 import { runChatRegressionSmoke } from "./chat-regression-smoke.js";
 import { ChromeImporter } from "./chrome-importer.js";
-import { ComputerUseHost, computerUseBinaryPath } from "./computer-use-host.js";
+import {
+  ComputerUseHost,
+  computerUseBinaryPath,
+  type ComputerUsePermission,
+} from "./computer-use-host.js";
 import { createDiagnosticOutput } from "./diagnostic-output.js";
 import type {
   BrowserAnnotationSelection,
@@ -246,7 +250,8 @@ const RUNTIME_METHODS = new Set([
   "terminal_read", "terminal_stop", "shell_terminal_start", "shell_terminal_status",
   "shell_terminal_input", "shell_terminal_resize", "shell_terminal_read", "shell_terminal_stop",
   "list_provider_models", "list_provider_commands", "resolve_media_source", "voice_status", "voice_test_stt", "voice_list_models", "voice_list_voices", "update_voice_settings",
-  "computer_use_status", "update_computer_use_settings", "update_browser_settings", "computer_use_open_settings",
+  "computer_use_status", "update_computer_use_settings", "update_browser_settings",
+  "computer_use_request_permission", "computer_use_test",
   "voice_start", "voice_send_audio", "voice_stop", "voice_interrupt_turn", "voice_tts_start", "voice_tts_read", "voice_tts_cancel", "browser_ui_tabs", "browser_ui_open_tab",
   "browser_ui_select_tab", "browser_ui_close_tab", "browser_ui_reorder_tabs", "browser_ui_navigate", "browser_ui_back",
   "browser_ui_forward", "browser_ui_reload", "browser_ui_artifact",
@@ -722,17 +727,25 @@ async function createWindow(): Promise<void> {
       }
       if (method === "computer.start") {
         const value = params as {
-          requestPermissions?: unknown;
           settings?: { enabled?: unknown; existingBrowserProfiles?: unknown };
         };
         return await computerUseHost!.start(
           Boolean(value.settings?.enabled),
-          Boolean(value.requestPermissions),
           Boolean(value.settings?.existingBrowserProfiles),
         ) as unknown as JsonValue;
       }
-      if (method === "computer.open-settings") {
-        return await computerUseHost!.openSettings(true) as unknown as JsonValue;
+      if (method === "computer.request-permission") {
+        const value = params as { enabled?: unknown; permission?: unknown };
+        if (value.permission !== "accessibility" && value.permission !== "screenRecording") {
+          throw new Error("Unknown Computer Use permission");
+        }
+        return await computerUseHost!.requestPermission(
+          value.permission as ComputerUsePermission,
+          Boolean(value.enabled),
+        ) as unknown as JsonValue;
+      }
+      if (method === "computer.test") {
+        return await computerUseHost!.test(Boolean((params as { enabled?: unknown }).enabled)) as unknown as JsonValue;
       }
       if (method === "computer.stop") {
         await computerUseHost!.stop();
@@ -928,12 +941,14 @@ async function runAppSmoke(): Promise<void> {
       tabs: [...document.querySelectorAll('[aria-label="Settings sections"] button')].map((button) => button.textContent?.trim()),
       heading: document.querySelector('main h1')?.textContent?.trim(),
       masterChecked: master?.getAttribute('aria-checked'),
+      permissionSetupHidden: !document.querySelector('[aria-label="Computer Use permission setup"]'),
       harnessesHidden: !document.querySelector('[aria-label="Computer Use harness settings"]'),
       capabilitiesHidden: !document.querySelector('[aria-label="Computer Use capabilities"]'),
     };
-  })()`) as { master: boolean; computerButton: boolean; tabs: string[]; heading?: string; masterChecked: string | null; harnessesHidden: boolean; capabilitiesHidden: boolean };
+  })()`) as { master: boolean; computerButton: boolean; tabs: string[]; heading?: string; masterChecked: string | null; permissionSetupHidden: boolean; harnessesHidden: boolean; capabilitiesHidden: boolean };
   if (!computerUseSettingsUI.master || computerUseSettingsUI.masterChecked !== "false"
-    || !computerUseSettingsUI.harnessesHidden || !computerUseSettingsUI.capabilitiesHidden) {
+    || !computerUseSettingsUI.permissionSetupHidden || !computerUseSettingsUI.harnessesHidden
+    || !computerUseSettingsUI.capabilitiesHidden) {
     throw new Error(`packaged Computer Use settings controls did not render with smart defaults: ${JSON.stringify(computerUseSettingsUI)}`);
   }
   smokeStage("computer-settings-complete");
@@ -1778,6 +1793,10 @@ function registerIPC(): void {
         status = systemPreferences.getMediaAccessStatus("microphone");
         return { granted, status };
       }
+      case "computer_use_relaunch":
+        app.relaunch({ args: process.argv.slice(1) });
+        setTimeout(() => app.quit(), 0);
+        return null;
       case "window_toggle_maximize":
         if (mainWindow?.isMaximized()) mainWindow.unmaximize(); else mainWindow?.maximize();
         return null;

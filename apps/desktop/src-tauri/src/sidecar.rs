@@ -778,8 +778,15 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
             )
             .await,
         ),
-        "computer_use_open_settings" => {
-            value(crate::computer_use::computer_use_open_settings(state.app.clone()).await)
+        "computer_use_request_permission" => value(
+            crate::computer_use::computer_use_request_permission(
+                state.app.clone(),
+                required(&params, "permission")?,
+            )
+            .await,
+        ),
+        "computer_use_test" => {
+            value(crate::computer_use::computer_use_test(state.app.clone()).await)
         }
         "voice_start" => value(
             crate::voice::voice_start(

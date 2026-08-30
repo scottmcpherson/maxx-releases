@@ -1,9 +1,17 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { REGEXP_ONLY_DIGITS_AND_CHARS } from "input-otp";
 import { ipc } from "../ipc";
 import { ALL_PROVIDERS, DEFAULT_BROWSER_SETTINGS, DEFAULT_COMPUTER_USE_SETTINGS, providerDisplayName } from "../contract/types";
-import type { BrowserSettings, ComputerUseSettings, ComputerUseStatus, ProviderHealth, ProviderProfile } from "../contract/types";
+import type {
+  BrowserSettings,
+  ComputerUsePermission,
+  ComputerUseSettings,
+  ComputerUseStatus,
+  ComputerUseTestResult,
+  ProviderHealth,
+  ProviderProfile,
+} from "../contract/types";
 import {
   disableUnavailableProfiles,
   providerCanBeEnabled,
@@ -39,6 +47,7 @@ import type {
 } from "../voice/types";
 import { VoiceTtsPlayer } from "../voice/tts";
 import { beginWindowDrag } from "../windowDrag";
+import { ComputerUsePermissionSetup } from "./ComputerUsePermissionSetup";
 import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
 import { ProviderSettingsRow } from "./ProviderSettingsRow";
@@ -54,7 +63,6 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription } from "@/components/ui/card";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   Combobox,
   ComboboxContent,
@@ -480,21 +488,38 @@ function ComputerUseSettingsSection() {
   const stored = workspace?.computerUse ?? DEFAULT_COMPUTER_USE_SETTINGS;
   const [settings, setSettings] = useState<ComputerUseSettings>(stored);
   const [status, setStatus] = useState<ComputerUseStatus | null>(null);
+  const [busyPermission, setBusyPermission] = useState<ComputerUsePermission | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [testResult, setTestResult] = useState<ComputerUseTestResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => setSettings(stored), [stored]);
 
-  const refreshStatus = async () => {
+  const refreshStatus = useCallback(async () => {
     try {
       setStatus(await ipc.computerUseStatus());
       setActionError(null);
     } catch (error) {
       setActionError(String(error));
     }
-  };
+  }, []);
 
-  useEffect(() => { void refreshStatus(); }, []);
+  useEffect(() => { void refreshStatus(); }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!settings.enabled) return;
+    let cancelled = false;
+    const interval = window.setInterval(() => {
+      void ipc.computerUseStatus().then((nextStatus) => {
+        if (!cancelled) setStatus(nextStatus);
+      }).catch(() => undefined);
+    }, 1_500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [settings.enabled]);
 
   const update = async (patch: Partial<ComputerUseSettings>) => {
     const next = {
@@ -505,6 +530,7 @@ function ComputerUseSettingsSection() {
         : {}),
     };
     setSettings(next);
+    setTestResult(null);
     setBusy(true);
     setActionError(null);
     try {
@@ -525,12 +551,38 @@ function ComputerUseSettingsSection() {
     void update({ disabledProviders });
   };
 
-  const openSettings = async () => {
+  const requestPermission = async (permission: ComputerUsePermission) => {
+    setBusyPermission(permission);
     setActionError(null);
+    setTestResult(null);
     try {
-      setStatus(await ipc.computerUseOpenSettings());
+      setStatus(await ipc.computerUseRequestPermission(permission));
     } catch (error) {
       setActionError(String(error));
+    } finally {
+      setBusyPermission(null);
+    }
+  };
+
+  const relaunchApplication = async () => {
+    try {
+      await ipc.computerUseRelaunch();
+    } catch (error) {
+      setActionError(String(error));
+    }
+  };
+
+  const testComputerUse = async () => {
+    setChecking(true);
+    setActionError(null);
+    try {
+      const result = await ipc.computerUseTest();
+      setTestResult(result);
+      await refreshStatus();
+    } catch (error) {
+      setTestResult({ ok: false, message: String(error) });
+    } finally {
+      setChecking(false);
     }
   };
 
@@ -552,6 +604,7 @@ function ComputerUseSettingsSection() {
   ];
 
   const needsPermissions = settings.enabled && status && (!status.permissions.accessibility || !status.permissions.screenRecording);
+  const statusProblem = settings.enabled && !needsPermissions ? status?.message : null;
 
   return (
     <>
@@ -562,71 +615,69 @@ function ComputerUseSettingsSection() {
         </div>
       </header>
 
-      {(actionError || status?.message || needsPermissions) && (
-        <Alert>
-          <AlertDescription className="flex items-center justify-between gap-3">
-            <span>{actionError ?? status?.message ?? "Allow Accessibility and Screen Recording for Maxx to use the desktop."}</span>
-            {needsPermissions && <Button type="button" variant="secondary" size="sm" onClick={() => void openSettings()}>Open System Settings</Button>}
-          </AlertDescription>
+      {(actionError || statusProblem) && (
+        <Alert variant={actionError ? "destructive" : "default"}>
+          <AlertDescription>{actionError ?? statusProblem}</AlertDescription>
         </Alert>
       )}
 
-      <Collapsible open={settings.enabled} onOpenChange={(enabled) => void update({ enabled })}>
-        <Card className={settingsCardClass} aria-label="Computer Use settings">
-          <CardContent className="p-0">
-            <Field orientation="horizontal" className="items-center p-3">
-              <FieldContent>
-                <FieldLabel htmlFor="computer-use-enabled">Enable Computer Use</FieldLabel>
-                <FieldDescription>Expose <code>maxx_computer</code> globally to enabled harnesses. Changes apply to existing chats automatically.</FieldDescription>
-              </FieldContent>
-              <CollapsibleTrigger
-                nativeButton={false}
-                role="switch"
-                aria-checked={settings.enabled}
-                render={(
-                  <Switch
-                    id="computer-use-enabled"
-                    aria-label="Enable Computer Use"
-                    checked={settings.enabled}
-                    disabled={busy || status?.supported === false}
-                  />
-                )}
-              />
-            </Field>
-            <CollapsibleContent
-              className="h-[var(--collapsible-panel-height)] overflow-hidden transition-[height,opacity] duration-200 ease-out data-ending-style:h-0 data-ending-style:opacity-0 data-starting-style:h-0 data-starting-style:opacity-0 motion-reduce:transition-none [&[hidden]:not([hidden='until-found'])]:hidden"
-              aria-label="Computer Use harness settings"
-            >
-              <div className="border-t border-border/50">
-                {ALL_PROVIDERS.map((provider) => (
-                  <div className={settingsCompactControlRowClass} key={provider}>
-                    <div className="flex min-w-0 items-center gap-3">
-                      <span className="flex shrink-0" aria-hidden="true">
-                        <ProviderIcon provider={provider} size={20} />
-                      </span>
-                      <div className={settingsRowCopyClass}>
-                        <strong>{providerDisplayName(provider)}</strong>
-                        <small>{provider === "openclaw"
-                          ? "Uses computer tools configured in the OpenClaw Gateway; ACP cannot accept Maxx-injected tools."
-                          : `Computer Use is available in every ${providerDisplayName(provider)} chat.`}</small>
-                      </div>
-                    </div>
-                    <Switch
-                      checked={provider !== "openclaw" && !settings.disabledProviders.includes(provider)}
-                      disabled={busy || provider === "openclaw"}
-                      aria-label={`Enable Computer Use for ${providerDisplayName(provider)}`}
-                      onCheckedChange={(enabled) => toggleProvider(provider, enabled)}
-                    />
-                  </div>
-                ))}
-              </div>
-            </CollapsibleContent>
-          </CardContent>
-        </Card>
-      </Collapsible>
+      <Card className={settingsCardClass} aria-label="Computer Use settings">
+        <CardContent className="p-0">
+          <Field orientation="horizontal" className="items-center p-3">
+            <FieldContent>
+              <FieldLabel htmlFor="computer-use-enabled">Enable Computer Use</FieldLabel>
+              <FieldDescription>Expose <code>maxx_computer</code> globally to enabled harnesses. Changes apply to existing chats automatically.</FieldDescription>
+            </FieldContent>
+            <Switch
+              id="computer-use-enabled"
+              aria-label="Enable Computer Use"
+              checked={settings.enabled}
+              disabled={busy || status?.supported === false}
+              onCheckedChange={(enabled) => void update({ enabled })}
+            />
+          </Field>
+        </CardContent>
+      </Card>
 
       {settings.enabled && (
-        <div className="animate-in fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none">
+        <div className="flex flex-col gap-4 animate-in fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none">
+          <ComputerUsePermissionSetup
+            status={status}
+            busyPermission={busyPermission}
+            checking={checking}
+            testResult={testResult}
+            onRequestPermission={(permission) => void requestPermission(permission)}
+            onRelaunch={() => void relaunchApplication()}
+            onTest={() => void testComputerUse()}
+          />
+
+          <h2 className="mb-2 text-sm font-medium">Harnesses</h2>
+          <Card className={settingsCardClass} aria-label="Computer Use harness settings">
+            <CardContent className="p-0">
+              {ALL_PROVIDERS.map((provider) => (
+                <div className={settingsCompactControlRowClass} key={provider}>
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex shrink-0" aria-hidden="true">
+                      <ProviderIcon provider={provider} size={20} />
+                    </span>
+                    <div className={settingsRowCopyClass}>
+                      <strong>{providerDisplayName(provider)}</strong>
+                      <small>{provider === "openclaw"
+                        ? "Uses computer tools configured in the OpenClaw Gateway; ACP cannot accept Maxx-injected tools."
+                        : `Computer Use is available in every ${providerDisplayName(provider)} chat.`}</small>
+                    </div>
+                  </div>
+                  <Switch
+                    checked={provider !== "openclaw" && !settings.disabledProviders.includes(provider)}
+                    disabled={busy || provider === "openclaw"}
+                    aria-label={`Enable Computer Use for ${providerDisplayName(provider)}`}
+                    onCheckedChange={(enabled) => toggleProvider(provider, enabled)}
+                  />
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
           <h2 className="mb-2 text-sm font-medium">Capabilities</h2>
           <Card className={settingsCardClass} aria-label="Computer Use capabilities">
             <CardContent className="px-0">

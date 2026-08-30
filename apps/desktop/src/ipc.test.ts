@@ -20,6 +20,29 @@ describe("clipboard IPC", () => {
   });
 });
 
+describe("Computer Use permission IPC", () => {
+  it("targets each macOS permission", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({
+      supported: true,
+      enabled: true,
+      running: false,
+      permissions: { accessibility: false, screenRecording: false },
+    });
+    vi.stubGlobal("window", { maxx: { invoke } });
+
+    await ipc.computerUseRequestPermission("accessibility");
+    await ipc.computerUseRequestPermission("screenRecording");
+    await ipc.computerUseTest();
+
+    expect(invoke.mock.calls).toEqual([
+      ["computer_use_request_permission", { permission: "accessibility" }],
+      ["computer_use_request_permission", { permission: "screenRecording" }],
+      ["computer_use_test", {}],
+    ]);
+  });
+});
+
 describe("host status IPC", () => {
   it("subscribes to successful inbound pairing changes", async () => {
     const listen = vi.fn(() => () => {});

@@ -51,6 +51,13 @@ pub struct ComputerUseStatus {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
 impl ComputerUseStatus {
     fn unavailable(enabled: bool, message: impl Into<String>) -> Self {
         Self {
@@ -117,7 +124,6 @@ impl ComputerUseService {
     pub async fn configure(
         &self,
         mut settings: ComputerUseSettings,
-        request_permissions: bool,
     ) -> Result<ComputerUseSettings, String> {
         settings.normalize();
         self.gateway.revoke_all().await;
@@ -128,7 +134,7 @@ impl ComputerUseService {
             .write()
             .expect("computer use settings lock poisoned") = settings.clone();
         if settings.enabled {
-            let _ = self.ensure_launch(request_permissions).await?;
+            let _ = self.ensure_launch().await?;
         }
         Ok(settings)
     }
@@ -147,19 +153,38 @@ impl ComputerUseService {
         }
     }
 
-    pub async fn open_settings(&self) -> Result<ComputerUseStatus, String> {
+    pub async fn request_permission(&self, permission: &str) -> Result<ComputerUseStatus, String> {
+        if permission != "accessibility" && permission != "screenRecording" {
+            return Err("Unknown Computer Use permission".into());
+        }
         let value = self
             .host
-            .request("computer.open-settings", Value::Null)
+            .request(
+                "computer.request-permission",
+                json!({
+                    "enabled": self.settings().enabled,
+                    "permission": permission,
+                }),
+            )
             .await
             .map_err(|error| error.to_string())?;
         serde_json::from_value(value).map_err(|error| error.to_string())
     }
 
-    async fn ensure_launch(
-        &self,
-        request_permissions: bool,
-    ) -> Result<Option<DriverMcpLaunch>, String> {
+    pub async fn test(&self) -> Result<ComputerUseTestResult, String> {
+        let enabled = self.settings().enabled;
+        if enabled {
+            let _ = self.ensure_launch().await?;
+        }
+        let value = self
+            .host
+            .request("computer.test", json!({ "enabled": enabled }))
+            .await
+            .map_err(|error| error.to_string())?;
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+
+    async fn ensure_launch(&self) -> Result<Option<DriverMcpLaunch>, String> {
         if let Some(launch) = self.launch.lock().await.clone() {
             return Ok(Some(launch));
         }
@@ -172,7 +197,6 @@ impl ComputerUseService {
             .request(
                 "computer.start",
                 json!({
-                    "requestPermissions": request_permissions,
                     "settings": settings,
                 }),
             )
@@ -208,7 +232,7 @@ impl ComputerUseService {
         if !settings.provider_enabled(provider) {
             return Ok(None);
         }
-        let Some(launch) = self.ensure_launch(false).await? else {
+        let Some(launch) = self.ensure_launch().await? else {
             return Ok(None);
         };
         Ok(Some(Arc::new(
@@ -237,7 +261,7 @@ pub async fn update_computer_use_settings(
         .runtime
         .computer_use_service()
         .ok_or("Computer Use is not initialized")?;
-    let settings = service.configure(settings, true).await?;
+    let settings = service.configure(settings).await?;
     {
         let mut workspace = state.workspace.lock().await;
         workspace.computer_use = settings.clone();
@@ -256,12 +280,23 @@ pub async fn computer_use_status(state: Arc<AppState>) -> Result<ComputerUseStat
     Ok(service.status().await)
 }
 
-pub async fn computer_use_open_settings(state: Arc<AppState>) -> Result<ComputerUseStatus, String> {
+pub async fn computer_use_request_permission(
+    state: Arc<AppState>,
+    permission: String,
+) -> Result<ComputerUseStatus, String> {
     let service = state
         .runtime
         .computer_use_service()
         .ok_or("Computer Use is not initialized")?;
-    service.open_settings().await
+    service.request_permission(&permission).await
+}
+
+pub async fn computer_use_test(state: Arc<AppState>) -> Result<ComputerUseTestResult, String> {
+    let service = state
+        .runtime
+        .computer_use_service()
+        .ok_or("Computer Use is not initialized")?;
+    service.test().await
 }
 
 struct ComputerGateway {

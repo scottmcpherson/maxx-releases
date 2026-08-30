@@ -131,7 +131,8 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         | "computer_use_status"
         | "update_computer_use_settings"
         | "update_browser_settings"
-        | "computer_use_open_settings" => Some(Capability::SettingsManage),
+        | "computer_use_request_permission"
+        | "computer_use_test" => Some(Capability::SettingsManage),
         "voice_status"
         | "voice_test_stt"
         | "voice_list_models"

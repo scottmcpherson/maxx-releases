@@ -50,7 +50,9 @@ import {
   ChatSurface,
   BrowserSettings,
   ComputerUseSettings,
+  ComputerUsePermission,
   ComputerUseStatus,
+  ComputerUseTestResult,
   ProviderHealth,
   ProviderCommandCatalog,
   ProviderModelCatalog,
@@ -545,7 +547,10 @@ export const ipc = {
     invoke<ComputerUseSettings>("update_computer_use_settings", { settings }),
   updateBrowserSettings: (settings: BrowserSettings) =>
     invoke<BrowserSettings>("update_browser_settings", { settings }),
-  computerUseOpenSettings: () => invoke<ComputerUseStatus>("computer_use_open_settings"),
+  computerUseRequestPermission: (permission: ComputerUsePermission) =>
+    invoke<ComputerUseStatus>("computer_use_request_permission", { permission }),
+  computerUseRelaunch: () => invoke<void>("computer_use_relaunch"),
+  computerUseTest: () => invoke<ComputerUseTestResult>("computer_use_test"),
   voiceTestStt: (settings?: VoiceSettings, hostId?: string | null) =>
     invokeOnHost<VoiceProviderTestResult>(hostId, "voice_test_stt", settings ? { settings } : {}),
   voiceListVoices: (settings: VoiceSettings, hostId?: string | null) =>

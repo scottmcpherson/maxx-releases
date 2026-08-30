@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,11 +14,24 @@ test("macOS development apps use an isolated labeled bundle", { skip: process.pl
     const sourceExecutable = path.join(sourceApp, "Contents", "MacOS", "Electron");
     mkdirSync(path.dirname(sourceExecutable), { recursive: true });
     mkdirSync(path.join(sourceApp, "Contents", "Resources"), { recursive: true });
-    mkdirSync(path.join(sourceApp, "Contents", "Frameworks", "Example.framework", "Versions", "A"), { recursive: true });
-    symlinkSync("A", path.join(sourceApp, "Contents", "Frameworks", "Example.framework", "Versions", "Current"));
+    const sourceFramework = path.join(sourceApp, "Contents", "Frameworks", "Example.framework");
+    const sourceFrameworkVersion = path.join(sourceFramework, "Versions", "A");
+    mkdirSync(path.join(sourceFrameworkVersion, "Resources"), { recursive: true });
+    copyFileSync("/usr/bin/true", path.join(sourceFrameworkVersion, "Example"));
+    writeFileSync(path.join(sourceFrameworkVersion, "Resources", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Example</string>
+<key>CFBundleIdentifier</key><string>com.maxx.test.Example</string>
+<key>CFBundleName</key><string>Example</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+</dict></plist>\n`);
+    symlinkSync("A", path.join(sourceFramework, "Versions", "Current"));
+    symlinkSync("Versions/Current/Example", path.join(sourceFramework, "Example"));
+    symlinkSync("Versions/Current/Resources", path.join(sourceFramework, "Resources"));
+    execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", sourceFramework]);
     mkdirSync(path.join(desktopRoot, "src-tauri", "icons"), { recursive: true });
-    writeFileSync(sourceExecutable, "#!/bin/sh\n");
-    chmodSync(sourceExecutable, 0o755);
+    copyFileSync("/usr/bin/true", sourceExecutable);
     writeFileSync(path.join(desktopRoot, "src-tauri", "icons", "icon.icns"), "icon");
     writeFileSync(path.join(sourceApp, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -28,6 +41,7 @@ test("macOS development apps use an isolated labeled bundle", { skip: process.pl
 <key>CFBundleIdentifier</key><string>com.github.Electron</string>
 <key>CFBundleIconFile</key><string>electron.icns</string>
 </dict></plist>\n`);
+    execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", sourceApp]);
 
     const instance = {
       desktopName: "Maxx - mobile-chat-perf",
@@ -42,6 +56,7 @@ test("macOS development apps use an isolated labeled bundle", { skip: process.pl
     const plist = path.resolve(path.dirname(staged), "..", "Info.plist");
     assert.equal(execFileSync("/usr/bin/plutil", ["-extract", "CFBundleDisplayName", "raw", plist], { encoding: "utf8" }).trim(), instance.desktopName);
     assert.equal(execFileSync("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", plist], { encoding: "utf8" }).trim(), instance.desktopBundleID);
+    assert.doesNotThrow(() => execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", path.resolve(path.dirname(staged), "../..")], { stdio: "pipe" }));
     assert.equal(readlinkSync(path.join(path.dirname(staged), "..", "Frameworks", "Example.framework", "Versions", "Current")), "A");
     assert.equal(stageDevelopmentElectronApp({ desktopRoot, stateDirectory: path.join(root, ".maxx-dev"), instance, electronExecutable: sourceExecutable }), staged);
   } finally {

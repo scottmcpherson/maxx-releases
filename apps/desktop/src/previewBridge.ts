@@ -479,6 +479,22 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "voice_microphone_access":
       result = { granted: true, status: "granted" };
       break;
+    case "computer_use_status":
+    case "computer_use_request_permission":
+      result = {
+        supported: true,
+        enabled: Boolean(localWorkspace.computerUse?.enabled),
+        running: false,
+        permissions: { accessibility: false, screenRecording: false },
+        message: "Finish the two macOS permission steps.",
+      };
+      break;
+    case "computer_use_test":
+      result = { ok: false, message: "Permission checks require the packaged desktop app." };
+      break;
+    case "computer_use_relaunch":
+      result = undefined;
+      break;
     case "voice_test_stt":
       result = {
         provider: (params.settings as { sttProvider?: string } | undefined)?.sttProvider ?? "xai",

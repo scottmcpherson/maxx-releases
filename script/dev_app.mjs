@@ -22,7 +22,7 @@ export function stageDevelopmentElectronApp({ desktopRoot, stateDirectory, insta
   const stagedExecutable = path.join(appBundle, "Contents", "MacOS", "Electron");
   const markerPath = path.join(stageRoot, "stage.json");
   const marker = {
-    stageVersion: 2,
+    stageVersion: 3,
     sourceApp,
     sourceExecutableSize: sourceExecutable.size,
     sourceExecutableModified: sourceExecutable.mtimeMs,
@@ -55,6 +55,11 @@ export function stageDevelopmentElectronApp({ desktopRoot, stateDirectory, insta
   ]) {
     execFileSync("/usr/bin/plutil", ["-replace", key, "-string", value, plist]);
   }
+  // Customizing Electron's bundle invalidates its original signature. TCC
+  // services such as Screen Recording need a valid, bound bundle identity in
+  // order to register this labeled development app automatically.
+  execFileSync("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", appBundle]);
+  execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appBundle]);
   writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
   return stagedExecutable;
 }
