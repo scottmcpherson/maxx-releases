@@ -309,9 +309,9 @@ impl AgentDelegationService {
             child.parent_thread_id = Some(scope.parent_thread_id);
             child.working_directory = project.threads[parent_index].working_directory.clone();
             child.agent_id = Some(agent.id);
-            // Deliberately no context_seed: the coordinator's tool argument is
+            // Deliberately no context history: the coordinator's tool argument is
             // the entire task and is delivered byte-for-byte.
-            child.context_seed = None;
+            child.context_history.clear();
             let turn_id = Uuid::new_v4();
             let mut request = prepare_agent_turn(
                 &profiles,

@@ -157,7 +157,7 @@ export function mergeWorkspaceCatalog(
               messages: loaded.messages,
               runtimeEvents: loaded.runtimeEvents,
               terminalArchives: loaded.terminalArchives,
-              contextSeed: loaded.contextSeed,
+              contextHistory: loaded.contextHistory,
             }
           : entry;
       }),

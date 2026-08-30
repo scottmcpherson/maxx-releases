@@ -8,7 +8,7 @@ use crate::state::{
     apply_spoken_prefix_to_thread, find_thread, sanitize_voice_spoken_text, AppState,
 };
 use maxx_core::contract::*;
-use maxx_core::handoff::ContextHandoff;
+use maxx_core::handoff::ConversationItem;
 use maxx_core::persist::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -386,7 +386,7 @@ pub async fn update_thread(
     #[allow(non_snake_case)] updateRuntimeKnobs: Option<bool>,
 ) -> Result<(), String> {
     let update_knobs = updateRuntimeKnobs.unwrap_or(false);
-    {
+    let release = {
         let mut workspace = state.workspace.lock().await;
         let thread = find_thread(&mut workspace, project_id, thread_id).ok_or("Unknown thread")?;
         if thread.surface == ChatSurface::Terminal
@@ -394,6 +394,22 @@ pub async fn update_thread(
         {
             return Err("Return to GUI mode before changing this chat's runtime.".into());
         }
+        provider
+            .filter(|incoming| *incoming != thread.provider)
+            .map(|_| (thread.provider, thread.instance_id()))
+    };
+    if let Some((old_provider, old_instance_id)) = release {
+        // The adapter keeps an in-memory process per provider/thread. Retire it
+        // before changing the durable binding so switching away and back cannot
+        // silently revive pre-handoff native history.
+        state
+            .runtime
+            .release_thread(old_provider, old_instance_id, thread_id)
+            .await?;
+    }
+    {
+        let mut workspace = state.workspace.lock().await;
+        let thread = find_thread(&mut workspace, project_id, thread_id).ok_or("Unknown thread")?;
         if let Some(title) = title {
             thread.title = title;
         }
@@ -577,58 +593,20 @@ pub async fn update_title_generation_runtime(
     Ok(runtime)
 }
 
-/// Display name of the provider that produced the thread's existing transcript,
-/// resolved from the provider instance on the most recent runtime event.
-///
-/// `None` means "do not claim a switch": either the last events came from the
-/// thread's current runtime (a cleared stale binding rather than a handoff), or
-/// the originating profile no longer exists.
-fn previous_provider_label(
-    profiles: &[ProviderProfile],
-    thread: &ChatThread,
-) -> Option<&'static str> {
-    let instance = thread.runtime_events.last()?.provider_instance_id;
-    if instance == thread.instance_id() {
-        return None;
-    }
-    let provider = profiles
-        .iter()
-        .find(|profile| profile.id == instance)
-        .map(|profile| profile.provider)
-        // A deleted profile still leaves identifiable default instances behind.
-        .or_else(|| {
-            ChatProvider::ALL
-                .into_iter()
-                .find(|provider| provider.default_instance_id() == instance)
-        })?;
-    Some(provider.display_name())
-}
-
-/// Context to carry into the incoming provider's first prompt, with the label of
-/// the runtime that produced it.
-///
 /// A provider owns its native session, so a switched runtime (or a cleared stale
 /// binding) starts with no history even though the Maxx thread still shows the
 /// conversation. The gate is `provider_session_id.is_none()`, which is
 /// self-clearing: every engine emits a session binding before its first prompt,
 /// so a bound thread never pays for this twice.
-pub(crate) fn handoff_for_thread(
-    profiles: &[ProviderProfile],
-    agent_names: &HashMap<Uuid, String>,
-    thread: &ChatThread,
-) -> Option<(ContextHandoff, Option<&'static str>)> {
+pub(crate) fn handoff_for_thread(thread: &ChatThread) -> Vec<ConversationItem> {
     if thread.provider_session_id.is_some() {
-        return None;
+        return Vec::new();
     }
-    let from_label = previous_provider_label(profiles, thread);
     let transcript = transferable_transcript(thread);
-    let handoff = maxx_core::handoff::render_handoff_with_agents(
-        &transcript,
-        from_label,
-        maxx_core::handoff::DEFAULT_HANDOFF_BUDGET,
-        agent_names,
-    )?;
-    Some((handoff, from_label))
+    let history = maxx_core::handoff::build_history(&transcript, &thread.runtime_events);
+    maxx_core::handoff::has_transferable_history(&history)
+        .then_some(history)
+        .unwrap_or_default()
 }
 
 fn transferable_transcript(thread: &ChatThread) -> Vec<ChatMessage> {
@@ -653,7 +631,7 @@ fn transferable_transcript(thread: &ChatThread) -> Vec<ChatMessage> {
 
 fn side_chat_from_parent(
     parent: &ChatThread,
-    agent_names: &HashMap<Uuid, String>,
+    _agent_names: &HashMap<Uuid, String>,
 ) -> Result<ChatThread, String> {
     if parent.parent_thread_id.is_some() {
         return Err("Side chats cannot branch further".into());
@@ -669,21 +647,16 @@ fn side_chat_from_parent(
     thread.speed = parent.speed.clone();
     thread.working_directory = parent.working_directory.clone();
     thread.parent_thread_id = Some(parent.id);
-    thread.context_seed = maxx_core::handoff::render_side_chat_context_with_agents(
-        &transferable_transcript(parent),
-        maxx_core::handoff::DEFAULT_HANDOFF_BUDGET,
-        agent_names,
-    )
-    .map(|handoff| handoff.preamble);
+    thread.context_history =
+        maxx_core::handoff::build_history(&transferable_transcript(parent), &parent.runtime_events);
     Ok(thread)
 }
 
-fn compose_provider_prompt(
-    context_seed: Option<&str>,
-    handoff: Option<&str>,
-    prompt: &str,
-) -> String {
-    maxx_core::agents::compose_agent_user_prompt(context_seed, handoff, prompt)
+fn supports_structured_handoff(provider: ChatProvider) -> bool {
+    matches!(
+        provider,
+        ChatProvider::Codex | ChatProvider::Pi | ChatProvider::Omp
+    )
 }
 
 fn provider_attachment_context(
@@ -933,7 +906,6 @@ pub async fn send_prompt(
             .ok_or("Unknown project")?;
         let profiles = workspace.provider_profiles.clone();
         let configured_title_runtime = workspace.title_generation_runtime.clone();
-        let agent_names = agent_name_map(&workspace.agents);
         let thread = find_thread(&mut workspace, project_id, thread_id).ok_or("Unknown thread")?;
         let folder_path = thread.working_directory.clone().unwrap_or(project_folder);
         let is_first_user_message = !thread
@@ -943,30 +915,21 @@ pub async fn send_prompt(
         validate_surface_prompt(thread, is_first_user_message, has_terminal_extras)?;
         let provisional_title = thread.title.clone();
 
-        // Every engine takes `prompt` as plain text, so carrying the transcript
-        // here covers all six providers with no adapter changes.
-        let handoff = handoff_for_thread(&profiles, &agent_names, thread);
-        let context_seed = thread
-            .provider_session_id
-            .is_none()
-            .then(|| thread.context_seed.clone())
-            .flatten();
-        let first_admitted_message = thread.messages.len();
-        // Recorded before the user turn so the transcript reads in order, and as
-        // `system` so it never re-enters a later handoff as conversation.
-        if let Some((handoff, from_label)) = &handoff {
-            thread.messages.push(ChatMessage {
-                id: Uuid::new_v4(),
-                role: ChatRole::System,
-                content: handoff.notice(*from_label, thread.provider.display_name()),
-                attachments: Vec::new(),
-                annotations: Vec::new(),
-                text_selections: Vec::new(),
-                created_at: AppleDate::now(),
-                source_event_id: None,
-                agent_id: None,
-            });
+        // Build structured history before admitting the live user turn. The
+        // destination imports it natively; it is never part of this prompt.
+        let mut initial_history = if thread.provider_session_id.is_none() {
+            thread.context_history.clone()
+        } else {
+            Vec::new()
+        };
+        initial_history.extend(handoff_for_thread(thread));
+        if !initial_history.is_empty() && !supports_structured_handoff(thread.provider) {
+            return Err(format!(
+                "{} cannot import structured Maxx history with its installed harness. Start a new chat or choose Codex, Pi, or OMP.",
+                thread.provider.display_name()
+            ));
         }
+        let first_admitted_message = thread.messages.len();
 
         thread.messages.push(ChatMessage {
             id: Uuid::new_v4(),
@@ -991,15 +954,8 @@ pub async fn send_prompt(
                 profile.id = instance_id;
                 profile
             });
-        let composed_prompt = compose_provider_prompt(
-            context_seed.as_deref(),
-            handoff
-                .as_ref()
-                .map(|(handoff, _)| handoff.preamble.as_str()),
-            &provider_prompt,
-        );
         let (composed_prompt, provider_attachments) =
-            provider_attachment_context(composed_prompt, &attachments);
+            provider_attachment_context(provider_prompt, &attachments);
         let request = TurnRequest {
             turn_id,
             thread_id,
@@ -1009,8 +965,7 @@ pub async fn send_prompt(
             effort: thread.effort.clone(),
             speed: thread.speed.clone(),
             agent_instructions: None,
-            // Only the provider sees the preamble; the stored user message and
-            // the UI keep the prompt the user actually typed.
+            initial_history,
             prompt: composed_prompt,
             attachments: provider_attachments,
             working_directory: folder_path,
@@ -1125,6 +1080,7 @@ pub async fn run_automation_prompt(
             effort: thread.effort.clone(),
             speed: thread.speed.clone(),
             agent_instructions: None,
+            initial_history: Vec::new(),
             prompt,
             attachments: Vec::new(),
             working_directory: folder_path,
@@ -1270,7 +1226,7 @@ fn prune_agent_images(agents: &[AgentDefinition]) {
 /// and this agent receives it again only as the live prompt.
 pub(crate) fn prepare_agent_turn(
     profiles: &[ProviderProfile],
-    agent_names: &HashMap<Uuid, String>,
+    _agent_names: &HashMap<Uuid, String>,
     thread: &mut ChatThread,
     agent: &AgentDefinition,
     prompt: &str,
@@ -1297,19 +1253,13 @@ pub(crate) fn prepare_agent_turn(
     let fresh_session = thread.provider_session_id.is_none();
     let agent_instructions =
         maxx_core::agents::agent_instructions(&agent.name, &agent.instructions);
-    let seed = if fresh_session {
-        thread.context_seed.clone()
+    let mut initial_history = if fresh_session {
+        thread.context_history.clone()
     } else {
-        None
+        Vec::new()
     };
-    let handoff =
-        handoff_for_thread(profiles, agent_names, thread).map(|(handoff, _)| handoff.preamble);
+    initial_history.extend(handoff_for_thread(thread));
     let annotated_prompt = prompt_with_browser_annotations(prompt, annotations);
-    let provider_prompt = maxx_core::agents::compose_agent_user_prompt(
-        seed.as_deref(),
-        handoff.as_deref(),
-        &annotated_prompt,
-    );
 
     if record_user_message {
         thread.messages.push(ChatMessage {
@@ -1346,7 +1296,8 @@ pub(crate) fn prepare_agent_turn(
         effort: thread.effort.clone(),
         speed: thread.speed.clone(),
         agent_instructions: Some(agent_instructions),
-        prompt: provider_prompt,
+        initial_history,
+        prompt: annotated_prompt,
         attachments: attachments.to_vec(),
         working_directory: folder_path,
         session_id: thread.provider_session_id.clone(),
@@ -1498,13 +1449,8 @@ pub async fn start_side_thread(
         }
         // Seed from the parent transcript as it stood before this mention, so
         // the prompt itself is not duplicated into the context block.
-        let seed = maxx_core::handoff::render_handoff_with_agents(
-            &parent.messages,
-            None,
-            maxx_core::handoff::DEFAULT_HANDOFF_BUDGET,
-            &agent_names,
-        )
-        .map(|handoff| handoff.preamble);
+        let context_history =
+            maxx_core::handoff::build_history(&parent.messages, &parent.runtime_events);
         let anchor = ChatMessage {
             id: Uuid::new_v4(),
             role: ChatRole::User,
@@ -1529,7 +1475,7 @@ pub async fn start_side_thread(
         thread.working_directory = parent.working_directory.clone();
         thread.anchor_message_id = Some(anchor_id);
         thread.agent_id = Some(agent.id);
-        thread.context_seed = seed;
+        thread.context_history = context_history;
         let request = prepare_agent_turn(
             &profiles,
             &agent_names,
@@ -2109,13 +2055,12 @@ mod tests {
         assert_eq!(side.speed, parent.speed);
         assert_eq!(side.working_directory, parent.working_directory);
         assert!(side.messages.is_empty());
-        let seed = side.context_seed.as_deref().expect("parent context seed");
-        assert!(seed.contains("respond with a full markdown test"));
-        assert!(seed.contains("markdown body"));
-
-        let prompt = compose_provider_prompt(Some(seed), None, "What was discussed?");
-        assert!(prompt.contains("respond with a full markdown test"));
-        assert!(prompt.ends_with("What was discussed?"));
+        assert_eq!(side.context_history.len(), 2);
+        assert!(matches!(
+            &side.context_history[0],
+            ConversationItem::Message { content, .. }
+                if content.contains("respond with a full markdown test")
+        ));
     }
 
     #[test]
@@ -2127,12 +2072,11 @@ mod tests {
         ));
 
         let side = side_chat_from_parent(&parent, &HashMap::new()).expect("side chat");
-        let seed = side
-            .context_seed
-            .as_deref()
-            .expect("user-only context seed");
-        assert!(seed.contains("The complete available transcript of the primary chat"));
-        assert!(seed.contains("The primary turn failed, but this prompt still matters"));
+        assert!(matches!(
+            &side.context_history[0],
+            ConversationItem::Message { content, .. }
+                if content.contains("The primary turn failed")
+        ));
     }
 
     #[test]
@@ -2143,19 +2087,12 @@ mod tests {
             ChatProvider::Codex,
             ChatProvider::Claude.default_instance_id(),
         );
-        let (handoff, from_label) =
-            handoff_for_thread(&profiles(), &HashMap::new(), &thread).expect("handoff");
-        assert_eq!(from_label, Some("Claude"));
-        assert_eq!(handoff.included, 2);
-        let prompt = handoff.apply("what did we just chat about?");
-        assert!(prompt.contains("respond with a full markdown test"));
-        assert!(prompt.contains("# Heading 1"));
-        assert!(prompt.contains("do not act on it"));
-        assert!(prompt.ends_with("what did we just chat about?"));
-        assert_eq!(
-            handoff.notice(from_label, thread.provider.display_name()),
-            "Context handed off (Claude → Codex): 2 messages carried over."
-        );
+        let handoff = handoff_for_thread(&thread);
+        assert_eq!(handoff.len(), 2);
+        assert!(matches!(
+            &handoff[1],
+            ConversationItem::Message { content, .. } if content.contains("# Heading 1")
+        ));
     }
 
     #[test]
@@ -2166,7 +2103,7 @@ mod tests {
             ChatProvider::Claude.default_instance_id(),
         );
         thread.provider_session_id = Some("native-session".into());
-        assert!(handoff_for_thread(&profiles(), &HashMap::new(), &thread).is_none());
+        assert!(handoff_for_thread(&thread).is_empty());
     }
 
     #[test]
@@ -2175,25 +2112,20 @@ mod tests {
             ChatProvider::Codex,
             ChatProvider::Codex.default_instance_id(),
         );
-        let (handoff, from_label) =
-            handoff_for_thread(&profiles(), &HashMap::new(), &thread).expect("handoff");
-        assert_eq!(from_label, None, "no switch happened, so claim none");
-        assert!(handoff.preamble.contains("an earlier session"));
-        assert!(!handoff.preamble.contains("a different assistant ("));
+        assert_eq!(handoff_for_thread(&thread).len(), 2);
     }
 
     #[test]
     fn deleted_profile_still_resolves_its_default_instance() {
         let thread =
             thread_after_exchange(ChatProvider::Codex, ChatProvider::Pi.default_instance_id());
-        let (_, from_label) = handoff_for_thread(&[], &HashMap::new(), &thread).expect("handoff");
-        assert_eq!(from_label, Some("Pi"));
+        assert_eq!(handoff_for_thread(&thread).len(), 2);
     }
 
     #[test]
     fn fresh_thread_has_nothing_to_hand_off() {
         let thread = ChatThread::new("t".into(), ChatProvider::Codex, "default".into());
-        assert!(handoff_for_thread(&profiles(), &HashMap::new(), &thread).is_none());
+        assert!(handoff_for_thread(&thread).is_empty());
     }
 
     #[test]
@@ -2205,7 +2137,7 @@ mod tests {
             ChatProvider::Claude.default_instance_id(),
         );
         thread.messages.retain(|m| m.role != ChatRole::Assistant);
-        assert!(handoff_for_thread(&profiles(), &HashMap::new(), &thread).is_none());
+        assert!(handoff_for_thread(&thread).is_empty());
     }
 
     fn agent(name: &str, provider: ChatProvider) -> AgentDefinition {
@@ -2230,7 +2162,8 @@ mod tests {
         let charlie = agent("Charlie", ChatProvider::Claude);
         let mut thread = ChatThread::new("side".into(), charlie.provider, "default".into());
         thread.agent_id = Some(charlie.id);
-        thread.context_seed = Some("<maxx-handoff>PARENT CONTEXT</maxx-handoff>".into());
+        thread.context_history =
+            maxx_core::handoff::build_history(&[message(ChatRole::User, "PARENT CONTEXT")], &[]);
         let request = prepare_agent_turn(
             &profiles(),
             &HashMap::new(),
@@ -2248,8 +2181,11 @@ mod tests {
         assert!(instructions.contains("Be terse."));
         assert!(!request.prompt.contains("You are \"Charlie\""));
         assert!(!request.prompt.contains("Be terse."));
-        assert!(request.prompt.contains("PARENT CONTEXT"));
-        assert!(request.prompt.ends_with("@Charlie please review this work"));
+        assert!(matches!(
+            &request.initial_history[0],
+            ConversationItem::Message { content, .. } if content == "PARENT CONTEXT"
+        ));
+        assert_eq!(request.prompt, "@Charlie please review this work");
         assert_eq!(request.agent_id, Some(charlie.id));
         // The stored transcript keeps only what the user typed.
         assert_eq!(
@@ -2290,11 +2226,12 @@ mod tests {
             .unwrap()
             .contains("You are \"Dana\""));
         assert!(!request.prompt.contains("You are \"Dana\""));
-        assert!(
-            request.prompt.contains("Charlie's review: looks solid"),
-            "Dana must see the side-thread context"
-        );
-        assert!(request.prompt.ends_with("@Dana do you agree?"));
+        assert!(request.initial_history.iter().any(|item| matches!(
+            item,
+            ConversationItem::Message { content, .. }
+                if content.contains("Charlie's review: looks solid")
+        )));
+        assert_eq!(request.prompt, "@Dana do you agree?");
     }
 
     #[test]
@@ -2303,7 +2240,8 @@ mod tests {
         let mut thread = ChatThread::new("side".into(), charlie.provider, "default".into());
         thread.agent_id = Some(charlie.id);
         thread.provider_session_id = Some("charlie-session".into());
-        thread.context_seed = Some("SEED".into());
+        thread.context_history =
+            maxx_core::handoff::build_history(&[message(ChatRole::User, "SEED")], &[]);
         thread.messages = vec![
             message(ChatRole::User, "please review"),
             message(ChatRole::Assistant, "done"),
@@ -2327,6 +2265,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("You are \"Charlie\""));
+        assert!(request.initial_history.is_empty());
     }
 
     #[test]
@@ -2364,9 +2303,11 @@ mod tests {
             .unwrap()
             .contains("You are \"Dana\""));
         assert!(!request.prompt.contains("You are \"Dana\""));
-        // Charlie's reply is attributed so Dana does not read it as her own.
-        assert!(request.prompt.contains("[assistant (Charlie)]"));
-        assert!(request.prompt.ends_with("@Charlie @Dana say hi"));
+        assert!(request.initial_history.iter().any(|item| matches!(
+            item,
+            ConversationItem::Message { content, .. } if content.contains("CHARLIE: hi there")
+        )));
+        assert_eq!(request.prompt, "@Charlie @Dana say hi");
     }
 
     #[test]
@@ -2418,16 +2359,18 @@ mod tests {
         );
         thread.messages.push(message(
             ChatRole::System,
-            "Context handed off (Claude → Codex): 2 messages carried over.",
+            "Context handed off (Claude → Codex): 2 context items carried over.",
         ));
         thread
             .messages
             .push(message(ChatRole::Assistant, "codex reply"));
-        let (handoff, _) =
-            handoff_for_thread(&profiles(), &HashMap::new(), &thread).expect("handoff");
-        assert_eq!(handoff.included, 3, "system notice is not conversation");
-        assert!(!handoff.preamble.contains("Context handed off"));
-        assert!(handoff.preamble.contains("codex reply"));
+        let handoff = handoff_for_thread(&thread);
+        assert_eq!(handoff.len(), 3, "system notice is not conversation");
+        assert!(handoff.iter().all(|item| !matches!(
+            item,
+            ConversationItem::Message { content, .. }
+                if content.contains("Context handed off")
+        )));
     }
 
     #[test]
@@ -2460,9 +2403,10 @@ mod tests {
             started_at: AppleDate::default(),
             ended_at: AppleDate(100.0),
         });
-        let (handoff, _) =
-            handoff_for_thread(&profiles(), &HashMap::new(), &thread).expect("handoff");
-        assert!(handoff.preamble.contains("native terminal UI"));
-        assert!(handoff.preamble.contains("remember cobalt"));
+        let handoff = handoff_for_thread(&thread);
+        assert!(handoff.iter().any(|item| matches!(
+            item,
+            ConversationItem::Message { content, .. } if content.contains("remember cobalt")
+        )));
     }
 }

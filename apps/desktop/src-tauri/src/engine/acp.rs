@@ -108,7 +108,7 @@ fn cursor_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
 
 fn grok_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
     let mut arguments = Vec::new();
-    let mut rules = request.agent_instructions.clone().unwrap_or_default();
+    let mut rules = request.privileged_context();
     if let Some(policy) = crate::host_tools::computer_policy(&request.host_tools) {
         if !rules.is_empty() {
             rules.push_str("\n\n");
@@ -182,7 +182,7 @@ fn hermes_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
 
 fn omp_arguments(request: &TurnRequest) -> Result<Vec<String>, String> {
     let mut arguments = Vec::new();
-    let mut instructions = request.agent_instructions.clone().unwrap_or_default();
+    let mut instructions = request.privileged_context();
     if let Some(policy) = crate::host_tools::computer_policy(&request.host_tools) {
         if !instructions.is_empty() {
             instructions.push_str("\n\n");
@@ -262,6 +262,17 @@ impl ProviderEngine for AcpEngine {
     }
 
     async fn run_turn(&self, request: TurnRequest, sink: DraftSender) {
+        if !request.initial_history.is_empty() && self.provider != ChatProvider::Omp {
+            yield_error(
+                &sink,
+                format!(
+                    "{} cannot import structured Maxx history with its installed ACP harness.",
+                    self.provider.display_name()
+                ),
+            )
+            .await;
+            return;
+        }
         let arguments = match (self.arguments)(&request) {
             Ok(arguments) => arguments,
             Err(error) => {
@@ -273,7 +284,7 @@ impl ProviderEngine for AcpEngine {
         let (session, replaced) = {
             let mut sessions = self.sessions.lock().await;
             let replaced = request
-                .starts_fresh_agent_session()
+                .starts_fresh_context_session()
                 .then(|| sessions.remove(&key))
                 .flatten();
             let session = sessions
@@ -1119,6 +1130,17 @@ async fn begin(
         state.current_turn = Some((request.turn_id, sink.clone()));
     }
 
+    let imported_session = if session.provider == ChatProvider::Omp
+        && request.session_id.is_none()
+        && !request.initial_history.is_empty()
+    {
+        let configuration = super::launch::launch_configuration(&request.profile)?;
+        let root = super::history::pi_sessions_root(&configuration, true);
+        Some(super::history::write_omp_v3_session(request, &root, &configuration.home).await?)
+    } else {
+        None
+    };
+
     let needs_process = session.state.lock().await.process.is_none();
     if needs_process {
         let configuration = super::launch::launch_configuration(&request.profile)?;
@@ -1196,7 +1218,8 @@ async fn begin(
             "cwd": request.working_directory,
             "mcpServers": mcp_servers
         });
-        let method = if let Some(saved) = &request.session_id {
+        let method = if let Some(saved) = imported_session.as_ref().or(request.session_id.as_ref())
+        {
             let supported = session.state.lock().await.supports_load_session;
             if !supported {
                 return Err(format!(
@@ -1225,6 +1248,7 @@ async fn begin(
             .get("sessionId")
             .and_then(Value::as_str)
             .map(String::from)
+            .or_else(|| imported_session.clone())
             .or_else(|| request.session_id.clone())
             .ok_or_else(|| format!("{method} omitted result.sessionId"))?;
         {
@@ -1999,10 +2023,12 @@ fn configure_acp_environment(
     host_tools: &[Arc<HostToolAccess>],
     environment: &mut HashMap<String, String>,
 ) {
-    if provider != ChatProvider::Hermes || host_tools.is_empty() {
+    if provider != ChatProvider::Hermes {
         return;
     }
-    environment.insert("HERMES_ACP_SKIP_CONFIGURED_MCP".into(), "1".into());
+    if !host_tools.is_empty() {
+        environment.insert("HERMES_ACP_SKIP_CONFIGURED_MCP".into(), "1".into());
+    }
     let mut policies = Vec::new();
     if host_tools.iter().any(|tool| tool.name == "maxx_browser") {
         environment.insert(

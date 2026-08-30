@@ -62,7 +62,7 @@ impl ProviderEngine for PiEngine {
         let (session, replaced) = {
             let mut sessions = self.sessions.lock().await;
             let replaced = request
-                .starts_fresh_agent_session()
+                .starts_fresh_context_session()
                 .then(|| sessions.remove(&key))
                 .flatten();
             let session = sessions
@@ -541,7 +541,15 @@ async fn begin(
     }
 
     let had_session = session.state.lock().await.session_id.is_some();
-    ensure_process(session, request).await?;
+    let imported_session =
+        if !had_session && request.session_id.is_none() && !request.initial_history.is_empty() {
+            let configuration = super::launch::launch_configuration(&request.profile)?;
+            let root = super::history::pi_sessions_root(&configuration, false);
+            Some(super::history::write_pi_v3_session(request, &root).await?)
+        } else {
+            None
+        };
+    ensure_process(session, request, imported_session.as_deref()).await?;
 
     let state_response = command(session, "get_state", Map::new()).await?;
     let data = state_response
@@ -553,7 +561,7 @@ async fn begin(
         .and_then(Value::as_str)
         .ok_or("Pi get_state did not return a native session identifier.")?
         .to_string();
-    if request.session_id.is_some()
+    if (request.session_id.is_some() || imported_session.is_some())
         && !had_session
         && data.get("messageCount").and_then(Value::as_i64) == Some(0)
     {
@@ -606,12 +614,16 @@ fn pi_message_fields(
     Ok(fields)
 }
 
-async fn ensure_process(session: &Arc<PiSession>, request: &TurnRequest) -> Result<(), String> {
+async fn ensure_process(
+    session: &Arc<PiSession>,
+    request: &TurnRequest,
+    imported_session: Option<&str>,
+) -> Result<(), String> {
     if session.state.lock().await.process.is_some() {
         return Ok(());
     }
     let configuration = super::launch::launch_configuration(&request.profile)?;
-    let mut arguments = pi_arguments(request);
+    let mut arguments = pi_arguments(request, imported_session);
     let mut environment = configuration.environment;
     let host_tools_extension = (!request.host_tools.is_empty())
         .then(|| PiHostToolsExtension::create(&request.host_tools))
@@ -687,7 +699,7 @@ async fn ensure_process(session: &Arc<PiSession>, request: &TurnRequest) -> Resu
     Ok(())
 }
 
-fn pi_arguments(request: &TurnRequest) -> Vec<String> {
+fn pi_arguments(request: &TurnRequest, imported_session: Option<&str>) -> Vec<String> {
     let mut arguments = vec!["--mode".to_string(), "rpc".to_string()];
     if let Some(model) = request.selected_model() {
         arguments.extend(["--model".into(), model]);
@@ -698,7 +710,7 @@ fn pi_arguments(request: &TurnRequest) -> Vec<String> {
     if request.ephemeral {
         arguments.push("--no-session".into());
     }
-    let mut system = request.agent_instructions.clone().unwrap_or_default();
+    let mut system = request.privileged_context();
     if let Some(policy) = crate::host_tools::computer_policy(&request.host_tools) {
         if !system.is_empty() {
             system.push_str("\n\n");
@@ -714,8 +726,8 @@ fn pi_arguments(request: &TurnRequest) -> Vec<String> {
     if !system.is_empty() {
         arguments.extend(["--append-system-prompt".into(), system]);
     }
-    if let Some(session_id) = &request.session_id {
-        arguments.extend(["--session".into(), session_id.clone()]);
+    if let Some(session_id) = imported_session.or(request.session_id.as_deref()) {
+        arguments.extend(["--session".into(), session_id.to_string()]);
     }
     arguments
 }
@@ -966,7 +978,7 @@ mod browser_mcp_tests {
         let mut request = crate::engine::test_request(ChatProvider::Pi);
         request.agent_instructions = Some("You are Dana.".into());
 
-        let arguments = pi_arguments(&request);
+        let arguments = pi_arguments(&request, None);
         assert!(arguments
             .windows(2)
             .any(|pair| pair == ["--append-system-prompt", "You are Dana."]));
@@ -978,7 +990,7 @@ mod browser_mcp_tests {
         let mut request = crate::engine::test_request(ChatProvider::Pi);
         request.ephemeral = true;
 
-        assert!(pi_arguments(&request)
+        assert!(pi_arguments(&request, None)
             .iter()
             .any(|argument| argument == "--no-session"));
     }

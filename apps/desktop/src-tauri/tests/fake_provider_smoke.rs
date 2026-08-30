@@ -37,6 +37,7 @@ async fn fake_claude_turn_streams_and_terminates_exactly_once() {
         effort: None,
         speed: None,
         agent_instructions: None,
+        initial_history: Vec::new(),
         prompt: "Say hello".into(),
         attachments: Vec::new(),
         working_directory: std::env::temp_dir().to_string_lossy().to_string(),

@@ -55,6 +55,7 @@ impl TitleGenerationCandidate {
             effort: self.effort.clone(),
             speed: self.speed.clone(),
             agent_instructions: None,
+            initial_history: Vec::new(),
             prompt,
             attachments,
             working_directory,

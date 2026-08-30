@@ -308,7 +308,7 @@ async fn begin(
     // Bind the Maxx thread to a native Codex thread (start or resume).
     // A same-provider agent switch clears the persisted session identifier;
     // discard the in-memory binding too so the old persona cannot survive.
-    if request.starts_fresh_agent_session() {
+    if request.starts_fresh_context_session() {
         instance
             .state
             .lock()
@@ -364,6 +364,18 @@ async fn begin(
             .insert(request.thread_id, id.clone());
         id
     };
+
+    if !request.initial_history.is_empty() {
+        client
+            .request(
+                "thread/inject_items",
+                json!({
+                    "threadId": native_thread,
+                    "items": codex_history_items(&request.initial_history)?
+                }),
+            )
+            .await?;
+    }
 
     {
         let mut state = instance.state.lock().await;
@@ -434,6 +446,60 @@ fn codex_user_input(
             .map(|attachment| json!({"type": "localImage", "path": attachment.path})),
     );
     input
+}
+
+fn codex_history_items(
+    history: &[maxx_core::handoff::ConversationItem],
+) -> Result<Vec<Value>, String> {
+    use maxx_core::handoff::{ConversationItem, ConversationRole};
+    history
+        .iter()
+        .map(|item| match item {
+            ConversationItem::Message {
+                role,
+                content,
+                attachments,
+                ..
+            } => {
+                let role = match role {
+                    ConversationRole::User => "user",
+                    ConversationRole::Assistant => "assistant",
+                };
+                let content_type = if role == "assistant" {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
+                let mut parts = Vec::new();
+                if !content.is_empty() {
+                    parts.push(json!({"type": content_type, "text": content}));
+                }
+                parts.extend(attachments.iter().map(|attachment| {
+                    json!({"type": "input_image", "image_url": format!("file://{}", attachment.path)})
+                }));
+                Ok(json!({"type": "message", "role": role, "content": parts}))
+            }
+            ConversationItem::ToolCall {
+                id,
+                name,
+                arguments,
+                ..
+            } => Ok(json!({
+                "type": "function_call",
+                "call_id": id,
+                "name": name,
+                "arguments": serde_json::to_string(arguments)
+                    .map_err(|error| format!("Could not encode tool-call history: {error}"))?
+            })),
+            ConversationItem::ToolResult {
+                call_id, output, ..
+            } => Ok(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": output
+            })),
+        })
+        .collect()
 }
 
 fn map_missing_session(error: String, request: &TurnRequest) -> String {
@@ -1188,6 +1254,74 @@ mod browser_mcp_tests {
         assert!(!developer.contains(MAXX_BROWSER_DEVELOPER_INSTRUCTIONS));
         assert!(developer.contains("You are Dana. Reply exactly with hi."));
         assert_eq!(request.prompt, "user prompt");
+    }
+
+    #[test]
+    fn structured_history_projects_to_responses_api_items() {
+        use maxx_core::handoff::ConversationItem;
+        let items = codex_history_items(&[
+            ConversationItem::ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "sleep 3"}),
+                created_at: AppleDate(1.0),
+            },
+            ConversationItem::ToolResult {
+                id: "result-1".into(),
+                call_id: "call-1".into(),
+                name: "bash".into(),
+                output: "finished".into(),
+                is_error: false,
+                created_at: AppleDate(2.0),
+            },
+        ])
+        .unwrap();
+        assert_eq!(items[0]["type"], "function_call");
+        assert_eq!(items[0]["call_id"], "call-1");
+        assert_eq!(items[1]["type"], "function_call_output");
+        assert_eq!(items[1]["call_id"], "call-1");
+        assert!(!serde_json::to_string(&items)
+            .unwrap()
+            .contains("maxx-handoff"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the user's installed Codex CLI"]
+    async fn live_codex_accepts_injected_responses_history() {
+        use maxx_core::handoff::ConversationItem;
+        let request = crate::engine::test_request(ChatProvider::Codex);
+        let instance = Arc::new(CodexInstance::default());
+        let client = ensure_client(&instance, &request).await.unwrap();
+        let started = client
+            .request("thread/start", codex_thread_start_params(&request))
+            .await
+            .unwrap();
+        let thread_id = thread_id_from(&started).unwrap();
+        let items = codex_history_items(&[
+            ConversationItem::ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: json!({"command": "sleep 3"}),
+                created_at: AppleDate(1.0),
+            },
+            ConversationItem::ToolResult {
+                id: "result-1".into(),
+                call_id: "call-1".into(),
+                name: "bash".into(),
+                output: "finished".into(),
+                is_error: false,
+                created_at: AppleDate(2.0),
+            },
+        ])
+        .unwrap();
+        client
+            .request(
+                "thread/inject_items",
+                json!({"threadId": thread_id, "items": items}),
+            )
+            .await
+            .unwrap();
+        client.shutdown().await;
     }
 
     #[test]

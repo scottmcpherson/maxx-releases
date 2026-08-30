@@ -324,6 +324,32 @@ export interface AgentDelegation {
   updatedAt: number;
 }
 
+export type ConversationHistoryItem =
+  | {
+      type: "message";
+      id: string;
+      role: "user" | "assistant";
+      content: string;
+      attachments?: ChatAttachment[];
+      createdAt: number;
+    }
+  | {
+      type: "toolCall";
+      id: string;
+      name: string;
+      arguments: unknown;
+      createdAt: number;
+    }
+  | {
+      type: "toolResult";
+      id: string;
+      callID: string;
+      name: string;
+      output: string;
+      isError: boolean;
+      createdAt: number;
+    };
+
 export interface ChatThread {
   id: string;
   title: string;
@@ -351,8 +377,8 @@ export interface ChatThread {
   anchorMessageID?: string;
   /** Agent that most recently handled (or is handling) a turn here. */
   agentID?: string;
-  /** Parent transcript captured when the side thread was created. */
-  contextSeed?: string;
+  /** Structured parent history captured when the side thread was created. */
+  contextHistory?: ConversationHistoryItem[];
   /** Maxx-managed agents launched by this top-level chat. */
   delegations?: AgentDelegation[];
   /** Monotonic revision of the latest completion that warrants attention. */

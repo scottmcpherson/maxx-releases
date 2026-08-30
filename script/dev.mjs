@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { stageDevelopmentElectronApp } from "./dev_app.mjs";
 import { devInstanceEnvironment, loadDevInstance } from "./dev_instance.mjs";
 import { processAlive, reclaimStaleServices } from "./dev_process.mjs";
+import { createSourceChangeGate } from "./dev_watch.mjs";
 import { createSafeOutput } from "./safe_output.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,6 +25,7 @@ const services = new Map();
 const expectedExits = new WeakSet();
 const restartTimers = new Map();
 const watchers = [];
+const pendingChangeCandidates = new Set();
 const startedAt = new Date().toISOString();
 let shuttingDown = false;
 let shutdownPromise = null;
@@ -33,6 +35,20 @@ let applyingChange = false;
 const staleDevelopmentRendererExitCode = 75;
 let recoveringStaleRenderer = false;
 let developmentElectronBinary = electronBinary;
+
+const sourceChangeGates = new Map([
+  ["electron", createSourceChangeGate([
+    { directory: path.join(desktopRoot, "electron"), extensions: [".ts", ".tsx"] },
+  ])],
+  ["runtime", createSourceChangeGate([
+    { directory: path.join(desktopRoot, "src-tauri", "src"), extensions: [".rs"] },
+    {
+      directory: path.join(desktopRoot, "src-tauri", "crates"),
+      extensions: [".rs", "Cargo.toml"],
+    },
+    { file: path.join(desktopRoot, "src-tauri", "Cargo.toml") },
+  ])],
+]);
 
 mkdirSync(stateDirectory, { recursive: true });
 
@@ -191,11 +207,18 @@ async function waitForHTTP(url, timeoutMs) {
 }
 
 function queueChange(kind) {
-  pendingChange = pendingChange === "runtime" || kind === "runtime" ? "runtime" : "electron";
+  pendingChangeCandidates.add(kind);
   if (changeTimer) clearTimeout(changeTimer);
   changeTimer = setTimeout(() => {
     changeTimer = null;
-    void applyPendingChange();
+    for (const candidate of pendingChangeCandidates) {
+      if (!sourceChangeGates.get(candidate)?.consumeChange()) continue;
+      pendingChange = pendingChange === "runtime" || candidate === "runtime"
+        ? "runtime"
+        : "electron";
+    }
+    pendingChangeCandidates.clear();
+    if (pendingChange) void applyPendingChange();
   }, 180);
 }
 
@@ -238,6 +261,7 @@ function shutdown(signal) {
   shuttingDown = true;
   shutdownPromise = (async () => {
     if (changeTimer) clearTimeout(changeTimer);
+    pendingChangeCandidates.clear();
     for (const timer of restartTimers.values()) clearTimeout(timer);
     for (const watcher of watchers) watcher.close();
     const results = await Promise.allSettled([...services.keys()].map(stopService));

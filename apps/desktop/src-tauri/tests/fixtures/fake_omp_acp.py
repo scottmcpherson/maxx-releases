@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 
 def send(value):
@@ -18,6 +19,7 @@ EXPECTED_THINKINGS = os.environ.get(
 EXPECTED_AGENT_NAME = os.environ.get("FAKE_OMP_EXPECT_AGENT_NAME")
 EXPECTED_AGENT_INSTRUCTIONS = os.environ.get("FAKE_OMP_EXPECT_AGENT_INSTRUCTIONS")
 EXPECTED_AUTO_APPROVE = os.environ.get("FAKE_OMP_EXPECT_AUTO_APPROVE") == "1"
+EXPECTED_IMPORTED_COMMAND = os.environ.get("FAKE_OMP_EXPECT_IMPORTED_COMMAND")
 
 
 def config_options(model, thinking):
@@ -110,6 +112,33 @@ for line in sys.stdin:
                 "id": request_id,
                 "result": {
                     "sessionId": "fake-omp-session-1",
+                    "configOptions": config_options(model, thinking),
+                },
+            }
+        )
+    elif method == "session/load":
+        session_path = params.get("sessionId", "")
+        if EXPECTED_IMPORTED_COMMAND:
+            if not os.path.isfile(session_path):
+                matches = list(Path(os.environ["HOME"]).rglob(f"*{session_path}.jsonl"))
+                if len(matches) != 1:
+                    raise SystemExit("could not resolve native imported session ID")
+                session_path = str(matches[0])
+            with open(session_path, "r", encoding="utf-8") as imported:
+                records = [json.loads(line) for line in imported if line.strip()]
+            encoded = json.dumps(records)
+            if EXPECTED_IMPORTED_COMMAND not in encoded:
+                raise SystemExit("native imported session omitted the completed command")
+            if '"role": "toolResult"' not in encoded:
+                raise SystemExit("native imported session omitted the tool result")
+            if "LIVE PROMPT" in encoded:
+                raise SystemExit("live prompt was incorrectly written into imported history")
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "sessionId": session_path,
                     "configOptions": config_options(model, thinking),
                 },
             }

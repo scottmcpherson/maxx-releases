@@ -3,6 +3,7 @@
 //! migration, retention compaction, and interrupted-turn recovery.
 
 use crate::contract::*;
+use crate::handoff::ConversationItem;
 use crate::error::CoreError;
 use crate::order;
 use serde::{Deserialize, Serialize};
@@ -309,14 +310,10 @@ pub struct ChatThread {
     /// Agent that most recently handled (or is handling) a turn here.
     #[serde(rename = "agentID", skip_serializing_if = "Option::is_none", default)]
     pub agent_id: Option<Uuid>,
-    /// Rendered parent-thread transcript captured when the side thread was
-    /// created; replayed to any agent that starts a fresh provider session here.
-    #[serde(
-        rename = "contextSeed",
-        skip_serializing_if = "Option::is_none",
-        default
-    )]
-    pub context_seed: Option<String>,
+    /// Structured parent-thread history captured when the side thread was
+    /// created; imported natively when an agent starts a provider session here.
+    #[serde(rename = "contextHistory", default, skip_serializing_if = "Vec::is_empty")]
+    pub context_history: Vec<ConversationItem>,
     /// Monotonic revision of the latest completion that warrants attention.
     #[serde(rename = "attentionRevision", default)]
     pub attention_revision: u64,
@@ -353,7 +350,7 @@ impl ChatThread {
             parent_thread_id: None,
             anchor_message_id: None,
             agent_id: None,
-            context_seed: None,
+            context_history: Vec::new(),
             attention_revision: 0,
             read_revision: 0,
             created_at: now,
@@ -393,7 +390,7 @@ impl ChatThread {
             parent_thread_id: self.parent_thread_id,
             anchor_message_id: self.anchor_message_id,
             agent_id: self.agent_id,
-            context_seed: None,
+            context_history: Vec::new(),
             attention_revision: self.attention_revision,
             read_revision: self.read_revision,
             created_at: self.created_at,
@@ -1129,7 +1126,7 @@ mod provider_profile_tests {
             started_at: AppleDate::default(),
             ended_at: AppleDate::default(),
         });
-        thread.context_seed = Some("parent context".repeat(1_000));
+        thread.context_history = crate::handoff::build_history(&thread.messages, &[]);
         thread.attention_revision = 7;
         thread.read_revision = 5;
         let thread_id = thread.id;
@@ -1148,7 +1145,7 @@ mod provider_profile_tests {
         assert!(entry.messages.is_empty());
         assert!(entry.runtime_events.is_empty());
         assert!(entry.terminal_archives.is_empty());
-        assert!(entry.context_seed.is_none());
+        assert!(entry.context_history.is_empty());
         assert_eq!(entry.attention_revision, 7);
         assert_eq!(entry.read_revision, 5);
         assert!(serde_json::to_vec(&catalog).unwrap().len() * 10 < source.len());

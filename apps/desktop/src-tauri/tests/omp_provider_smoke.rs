@@ -1,4 +1,5 @@
 use maxx_core::contract::*;
+use maxx_core::handoff::ConversationItem;
 use maxx_core::persist::ProviderProfile;
 use maxx_lib::engine::runtime::Runtime;
 use maxx_lib::engine::TurnRequest;
@@ -53,6 +54,7 @@ async fn fake_omp_turn_configures_model_and_thinking_before_prompting() {
         effort: Some("off".into()),
         speed: None,
         agent_instructions: None,
+        initial_history: Vec::new(),
         prompt: "Confirm configuration".into(),
         attachments: Vec::new(),
         working_directory: std::env::temp_dir().to_string_lossy().to_string(),
@@ -106,6 +108,7 @@ async fn fake_omp_default_restores_the_model_thinking_default() {
         effort: Some("off".into()),
         speed: None,
         agent_instructions: None,
+        initial_history: Vec::new(),
         prompt: "Use explicit thinking".into(),
         attachments: Vec::new(),
         working_directory: std::env::temp_dir().to_string_lossy().to_string(),
@@ -143,4 +146,64 @@ async fn fake_omp_default_restores_the_model_thinking_default() {
         .filter_map(|event| event.payload.text.as_deref())
         .collect::<String>();
     assert_eq!(text, "OMP configured");
+}
+
+#[tokio::test]
+async fn fake_omp_loads_structured_history_before_the_live_prompt() {
+    let runtime = Runtime::without_browser();
+    let mut profile = fake_omp_profile();
+    let home = std::env::temp_dir().join(format!("maxx-omp-handoff-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    profile.home_directory = Some(home.to_string_lossy().into_owned());
+    profile
+        .environment
+        .insert("FAKE_OMP_EXPECT_IMPORTED_COMMAND".into(), "sleep 3".into());
+    let call_id = "maxx-call-1".to_string();
+    let request = TurnRequest {
+        turn_id: Uuid::new_v4(),
+        thread_id: Uuid::new_v4(),
+        provider_instance_id: profile.id,
+        provider: ChatProvider::Omp,
+        model: "sparky/qwen".into(),
+        effort: Some("off".into()),
+        speed: None,
+        agent_instructions: None,
+        initial_history: vec![
+            ConversationItem::ToolCall {
+                id: call_id.clone(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "sleep 3"}),
+                created_at: AppleDate(1.0),
+            },
+            ConversationItem::ToolResult {
+                id: "maxx-result-1".into(),
+                call_id,
+                name: "bash".into(),
+                output: "finished".into(),
+                is_error: false,
+                created_at: AppleDate(2.0),
+            },
+        ],
+        prompt: "LIVE PROMPT".into(),
+        attachments: Vec::new(),
+        working_directory: std::env::temp_dir().to_string_lossy().to_string(),
+        session_id: None,
+        ephemeral: false,
+        unattended: false,
+        auto_approve_tools: false,
+        agent_id: None,
+        host_tools: Vec::new(),
+        profile,
+    };
+
+    let collected = collect_turn(&runtime, request).await;
+    runtime.shutdown().await;
+    assert!(
+        collected.iter().any(|event| {
+            event.kind.is(RuntimeEventKind::TURN_TERMINAL)
+                && event.payload.terminal_state == Some(ProviderTurnTerminalState::Completed)
+        }),
+        "events: {collected:?}"
+    );
+    std::fs::remove_dir_all(home).ok();
 }

@@ -1313,6 +1313,7 @@ fn reconciliation_request(
         effort: thread.effort.clone(),
         speed: thread.speed.clone(),
         agent_instructions: None,
+        initial_history: Vec::new(),
         prompt: String::new(),
         attachments: Vec::new(),
         working_directory: working_directory.to_string(),

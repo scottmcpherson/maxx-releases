@@ -503,11 +503,12 @@ fn handoff_system_notice_round_trips_in_the_shared_workspace_schema() {
         "Context handed off (Claude → Codex): 2 messages carried over."
     );
 
-    // The reloaded notice must not re-enter the next handoff as conversation.
-    let handoff = handoff::render_handoff(messages, Some("Codex"), handoff::DEFAULT_HANDOFF_BUDGET)
-        .expect("exchange is transferable");
-    assert_eq!(handoff.included, 2);
-    assert!(!handoff.preamble.contains("Context handed off"));
+    // Application system rows must not enter structured provider history.
+    let history = handoff::build_history(messages, &[]);
+    assert_eq!(history.len(), 2);
+    assert!(!serde_json::to_string(&history)
+        .unwrap()
+        .contains("Context handed off"));
 
     std::fs::remove_dir_all(&dir).ok();
 }

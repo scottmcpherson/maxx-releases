@@ -284,6 +284,22 @@ impl Runtime {
             request.thread_id,
             request.turn_id,
         );
+        if !request.initial_history.is_empty()
+            && !matches!(
+                request.provider,
+                ChatProvider::Codex | ChatProvider::Pi | ChatProvider::Omp
+            )
+        {
+            drop(draft_tx);
+            let mut stamper = stamper;
+            for event in stamper.fail(format!(
+                "{} cannot import structured Maxx history with its installed harness.",
+                request.provider.display_name()
+            )) {
+                let _ = event_tx.send(event).await;
+            }
+            return event_rx;
+        }
         match self.engines.get(&request.provider) {
             Some(engine) => {
                 engine.run_turn(request.clone(), draft_tx).await;
@@ -556,6 +572,7 @@ mod tests {
             effort: None,
             speed: None,
             agent_instructions: None,
+            initial_history: Vec::new(),
             prompt: "hi".into(),
             attachments: Vec::new(),
             working_directory: "/tmp".into(),

@@ -779,6 +779,7 @@ async fn generate_commit_message(
             effort: thread.effort.clone(),
             speed: thread.speed.clone(),
             agent_instructions: None,
+            initial_history: Vec::new(),
             prompt: String::new(),
             attachments: Vec::new(),
             working_directory: std::env::temp_dir().to_string_lossy().into_owned(),

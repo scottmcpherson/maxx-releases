@@ -81,7 +81,7 @@ impl ProviderEngine for ClaudeEngine {
         let (session, replaced) = {
             let mut sessions = self.sessions.lock().await;
             let replaced = request
-                .starts_fresh_agent_session()
+                .starts_fresh_context_session()
                 .then(|| sessions.remove(&key))
                 .flatten();
             let session = sessions
@@ -690,7 +690,7 @@ fn claude_arguments(request: &TurnRequest) -> Vec<String> {
     if request.ephemeral {
         arguments.push("--no-session-persistence".into());
     }
-    let mut system = request.agent_instructions.clone().unwrap_or_default();
+    let mut system = request.privileged_context();
     if let Some(policy) = crate::host_tools::computer_policy(&request.host_tools) {
         if !system.is_empty() {
             system.push_str("\n\n");

@@ -459,7 +459,7 @@ fn opencode_prompt_body(request: &TurnRequest) -> Result<Value, String> {
         }));
     }
     let mut body = json!({"parts": parts});
-    let mut system = request.agent_instructions.clone().unwrap_or_default();
+    let mut system = request.privileged_context();
     if let Some(policy) = crate::host_tools::computer_policy(&request.host_tools) {
         if !system.is_empty() {
             system.push_str("\n\n");

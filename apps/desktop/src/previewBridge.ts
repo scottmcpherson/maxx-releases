@@ -395,7 +395,7 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
             messages: [],
             runtimeEvents: [],
             terminalArchives: [],
-            contextSeed: undefined,
+            contextHistory: [],
           })),
         })),
       };

@@ -18,28 +18,6 @@ pub fn agent_instructions(name: &str, instructions: &str) -> String {
     )
 }
 
-/// Compose the user-message content for one agent turn.
-///
-/// `context_seed` is the rendered parent-thread transcript a side thread was
-/// created with, `handoff` is the side thread's own transcript replay when the
-/// provider session was reset (agent switch), and `prompt` is what the user
-/// actually typed. Context may be absent; the user prompt always comes last.
-pub fn compose_agent_user_prompt(
-    context_seed: Option<&str>,
-    handoff: Option<&str>,
-    prompt: &str,
-) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    if let Some(seed) = context_seed.filter(|s| !s.is_empty()) {
-        parts.push(seed);
-    }
-    if let Some(handoff) = handoff.filter(|h| !h.is_empty()) {
-        parts.push(handoff);
-    }
-    parts.push(prompt);
-    parts.join("\n\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,20 +35,5 @@ mod tests {
         let instructions = agent_instructions("Dana", "   ");
         assert!(instructions.contains("You are \"Dana\""));
         assert!(!instructions.contains("operator-provided instructions"));
-    }
-
-    #[test]
-    fn compose_orders_seed_handoff_prompt() {
-        let composed = compose_agent_user_prompt(Some("SEED"), Some("HANDOFF"), "the question");
-        assert_eq!(composed, "SEED\n\nHANDOFF\n\nthe question");
-    }
-
-    #[test]
-    fn compose_skips_absent_parts() {
-        assert_eq!(compose_agent_user_prompt(None, None, "hi"), "hi");
-        assert_eq!(
-            compose_agent_user_prompt(Some("SEED"), None, "hi"),
-            "SEED\n\nhi"
-        );
     }
 }

@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod command_catalog;
+pub mod history;
 pub mod jsonrpc;
 pub mod launch;
 pub mod opencode;
@@ -18,6 +19,7 @@ pub mod runtime;
 
 use async_trait::async_trait;
 use maxx_core::contract::{ChatProvider, RuntimeInteractionDecision};
+use maxx_core::handoff::ConversationItem;
 use maxx_core::normalize::ProviderEventDraft;
 use maxx_core::persist::{ChatAttachment, ProviderProfile};
 use std::sync::Arc;
@@ -51,6 +53,10 @@ pub struct TurnRequest {
     /// Privileged per-agent instructions. Provider adapters must place this in
     /// a native system/developer channel and never merge it into `prompt`.
     pub agent_instructions: Option<String>,
+    /// Maxx-owned, provider-neutral history for a newly-created native session.
+    /// Adapters must import this through the harness's native history format;
+    /// it must never be rendered into system instructions or `prompt`.
+    pub initial_history: Vec<ConversationItem>,
     pub prompt: String,
     pub attachments: Vec<ChatAttachment>,
     pub working_directory: String,
@@ -83,8 +89,19 @@ pub struct SteerRequest {
 }
 
 impl TurnRequest {
-    pub fn starts_fresh_agent_session(&self) -> bool {
-        self.agent_instructions.is_some() && self.session_id.is_none()
+    pub fn starts_fresh_context_session(&self) -> bool {
+        self.session_id.is_none()
+            && (self.agent_instructions.is_some() || !self.initial_history.is_empty())
+    }
+
+    /// Provider-native privileged context, excluding adapter-specific policies.
+    pub fn privileged_context(&self) -> String {
+        [self.agent_instructions.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|section| !section.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     pub fn selected_model(&self) -> Option<String> {
@@ -115,6 +132,7 @@ pub(crate) fn test_request(provider: ChatProvider) -> TurnRequest {
         effort: None,
         speed: None,
         agent_instructions: None,
+        initial_history: Vec::new(),
         prompt: "user prompt".into(),
         attachments: Vec::new(),
         working_directory: "/tmp".into(),
