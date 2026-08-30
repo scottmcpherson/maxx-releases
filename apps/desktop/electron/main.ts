@@ -37,6 +37,7 @@ import type {
 } from "./contracts.js";
 import { RendererRecoveryMonitor } from "./renderer-health.js";
 import { SidecarClient } from "./sidecar-client.js";
+import { BackgroundQuitCoordinator } from "./background-quit.js";
 import { MaxxUpdater } from "./updater.js";
 import { OpenProjectFolderQueue } from "./open-project-folders.js";
 import {
@@ -175,6 +176,39 @@ let rendererContext: { threadID?: string; presentationRevision?: number } = {};
 const authorizedMedia = new Set<string>();
 const reportedChatRegressionWarnings = new Set<string>();
 const openProjectFolders = new OpenProjectFolderQueue();
+
+const backgroundQuit = new BackgroundQuitCoordinator({
+  queryHasActiveWork: async () => {
+    if (!runtime) return false;
+    // A prompt may be admitted while the renderer request is still resolving.
+    // Keep the host alive until every in-flight command has settled, then use
+    // the backend inventory as the authoritative turn count.
+    if (runtime.pendingRequestCount() > 0) return true;
+    const active = await runtime.request("active_turns", {}, 5_000);
+    return Array.isArray(active) && active.length > 0 || runtime.pendingRequestCount() > 0;
+  },
+  enterBackground: () => {
+    browser?.setVisible(false);
+    mainWindow?.hide();
+    app.dock?.hide();
+  },
+  leaveBackground: () => {
+    void app.dock?.show();
+  },
+  quitNow: () => {
+    quitting = true;
+    app.quit();
+  },
+});
+
+function showMainWindow(): void {
+  backgroundQuit.resume();
+  void app.dock?.show();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
 
 // Keep this list aligned with the renderer and Rust validators.
 const supportedAttachmentExtensions = [
@@ -464,13 +498,13 @@ function installTray(): void {
   tray = new Tray(icon);
   tray.setToolTip(applicationDisplayName);
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: "Show Maxx", click: () => { mainWindow?.show(); mainWindow?.focus(); } },
-    { label: "New Chat", click: () => { mainWindow?.show(); emitRenderer("menu://action", { id: "new_thread" }); } },
-    { label: "Settings…", click: () => { mainWindow?.show(); emitRenderer("menu://action", { id: "settings" }); } },
+    { label: "Show Maxx", click: showMainWindow },
+    { label: "New Chat", click: () => { showMainWindow(); emitRenderer("menu://action", { id: "new_thread" }); } },
+    { label: "Settings…", click: () => { showMainWindow(); emitRenderer("menu://action", { id: "settings" }); } },
     { type: "separator" },
     { label: "Quit Maxx", click: () => app.quit() },
   ]));
-  tray.on("click", () => { mainWindow?.show(); mainWindow?.focus(); });
+  tray.on("click", showMainWindow);
 }
 
 async function createWindow(): Promise<void> {
@@ -532,6 +566,12 @@ async function createWindow(): Promise<void> {
     })}\n`);
     rendererUnresponsiveAt = null;
   });
+  const cancelBackgroundQuit = () => {
+    backgroundQuit.resume();
+    void app.dock?.show();
+  };
+  mainWindow.on("show", cancelBackgroundQuit);
+  mainWindow.on("focus", cancelBackgroundQuit);
   if (appSmoke || chatRegressionSmoke) {
     mainWindow.webContents.on("console-message", (details) => {
       if (details.level === "warning" || details.level === "error") {
@@ -662,8 +702,10 @@ async function createWindow(): Promise<void> {
         if (!mainWindow?.isFocused() && Notification.isSupported()) {
           new Notification({ title: "Maxx", body: typeof value.title === "string" ? `${value.title} finished` : "Agent turn finished" }).show();
         }
+        backgroundQuit.activityChanged();
         return;
       }
+      if (event === "turn://finished") backgroundQuit.activityChanged();
       emitRenderer(event, payload);
     },
     onHostRequest: async (method, params) => {
@@ -1803,10 +1845,7 @@ function registerIPC(): void {
 if (!smokeMode && !app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    showMainWindow();
   });
   app.whenReady().then(async () => {
     recordStartupMilestone("electronReady");
@@ -1990,11 +2029,13 @@ else {
     }
     await initializeUpdater();
     app.on("activate", () => {
+      backgroundQuit.resume();
+      void app.dock?.show();
       if (!mainWindow || mainWindow.isDestroyed()) {
         mainWindow = null;
         void createWindow();
       } else {
-        mainWindow.show();
+        showMainWindow();
       }
     });
   }).catch((error) => {
@@ -2008,6 +2049,12 @@ else {
     app.quit();
   });
   app.on("before-quit", (event) => {
+    if (!quitting) {
+      event.preventDefault();
+      backgroundQuit.request();
+      return;
+    }
+    backgroundQuit.dispose();
     quitting = true;
     browser?.shutdown();
     runtime?.shutdown();
@@ -2016,6 +2063,9 @@ else {
     quitCleanupStarted = true;
     void computerUseHost.stop().finally(() => app.quit());
   });
-  app.on("quit", () => runtime?.terminate());
+  app.on("quit", () => {
+    backgroundQuit.dispose();
+    runtime?.terminate();
+  });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 }

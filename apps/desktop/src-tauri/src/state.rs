@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -312,6 +312,7 @@ impl AppState {
         let mut needs_attention: Option<String> = None;
         let mut failure_detail: Option<String> = None;
         let mut artifacts = Vec::<RuntimeArtifact>::new();
+        let mut last_checkpoint = Instant::now();
 
         loop {
             let next = if needs_attention.is_some() {
@@ -358,6 +359,11 @@ impl AppState {
                 self.runtime.register_route(request_id, provider).await;
             }
 
+            let checkpoint_now = event.kind.is(RuntimeEventKind::SESSION_BINDING)
+                || event.kind.is(RuntimeEventKind::APPROVAL_REQUEST)
+                || event.kind.is(RuntimeEventKind::USER_INPUT_REQUEST)
+                || last_checkpoint.elapsed() >= Duration::from_secs(2);
+
             {
                 let mut workspace = self.workspace.lock().await;
                 if let Some(thread) = find_thread(&mut workspace, project_id, thread_id) {
@@ -396,6 +402,14 @@ impl AppState {
                     event,
                 },
             );
+            if checkpoint_now {
+                last_checkpoint = Instant::now();
+                let checkpoint = self.clone();
+                // Turn streaming must not wait on a whole-workspace snapshot.
+                // The persistence writer coalesces overlapping checkpoints and
+                // the terminal path still awaits the final durable save.
+                tokio::spawn(async move { checkpoint.save().await });
+            }
             if interaction_requested {
                 needs_attention = Some(
                     "The scheduled agent requested approval or user input. Open its automation chat to continue safely."
@@ -442,12 +456,8 @@ impl AppState {
                 thread.updated_at = AppleDate::now();
                 thread_title = thread.title.clone();
             }
-            (attention_thread_id, attention_revision) = record_finished_attention(
-                &mut workspace,
-                project_id,
-                thread_id,
-                terminal_state,
-            );
+            (attention_thread_id, attention_revision) =
+                record_finished_attention(&mut workspace, project_id, thread_id, terminal_state);
         }
         self.runtime.finish_turn(turn_id).await;
         if interruption.is_some() {
@@ -655,8 +665,7 @@ fn record_finished_attention(
     };
     let records_attention = !matches!(
         terminal_state,
-        Some(ProviderTurnTerminalState::Cancelled)
-            | Some(ProviderTurnTerminalState::Interrupted)
+        Some(ProviderTurnTerminalState::Cancelled) | Some(ProviderTurnTerminalState::Interrupted)
     );
     let revision = if records_attention {
         thread.record_attention()

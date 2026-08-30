@@ -98,6 +98,10 @@ export class SidecarClient {
     this.#write({ type: "host_event", event, payload });
   }
 
+  pendingRequestCount(): number {
+    return this.#pending.size;
+  }
+
   shutdown(): void {
     if (this.#shuttingDown) return;
     this.#shuttingDown = true;
