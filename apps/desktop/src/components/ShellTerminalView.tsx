@@ -64,7 +64,7 @@ export function ShellTerminalView({
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const { terminal, fit } = createTerminalEmulator(container);
+    const { terminal, fit, disposeTheme } = createTerminalEmulator(container);
     terminalRef.current = terminal;
     fitRef.current = fit;
     const frame = requestAnimationFrame(() => fit.fit());
@@ -89,6 +89,7 @@ export function ShellTerminalView({
       cancelAnimationFrame(frame);
       resize.disconnect();
       input.dispose();
+      disposeTheme();
       terminal.dispose();
       terminalRef.current = null;
       fitRef.current = null;

@@ -97,6 +97,8 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import type { SettingsSection } from "./SettingsNavigation";
+import { loadThemeID, selectTheme, THEMES } from "../themes";
+import type { ThemeID } from "../themes";
 
 // Settings rows are a two-column form on desktop and a single-column form on
 // narrow windows. The control column has a bounded width so labels retain
@@ -262,6 +264,8 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
 
   const sectionBody = () => {
     switch (section) {
+      case "appearance":
+        return <AppearanceSettingsSection />;
       case "providers":
         return (
           <>
@@ -414,6 +418,74 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
         {sectionBody()}
       </div>
     </main>
+  );
+}
+
+function AppearanceSettingsSection() {
+  const [selectedThemeID, setSelectedThemeID] = useState<ThemeID>(() => loadThemeID());
+
+  const chooseTheme = (id: ThemeID) => {
+    setSelectedThemeID(selectTheme(id));
+  };
+
+  return (
+    <>
+      <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
+        <div>
+          <h1 className={contentPageTitleClass}>Appearance</h1>
+          <p className={contentPageDescriptionClass}>Choose how Maxx looks. Theme changes apply immediately.</p>
+        </div>
+      </header>
+
+      <fieldset className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
+        <legend className="sr-only">Theme</legend>
+        {THEMES.map((theme) => {
+          const selected = theme.id === selectedThemeID;
+          return (
+            <label
+              key={theme.id}
+              className={cn(
+                "group relative flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card text-left text-card-foreground shadow-sm outline-none transition-[border-color,box-shadow,transform] focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/45",
+                selected ? "border-primary ring-1 ring-primary/50" : "border-border hover:border-[var(--border-strong)]",
+              )}
+            >
+              <input
+                type="radio"
+                name="theme"
+                value={theme.id}
+                checked={selected}
+                className="sr-only"
+                onChange={() => chooseTheme(theme.id)}
+              />
+              <span className="flex h-24 w-full" aria-hidden="true">
+                {theme.preview.map((color) => (
+                  <span key={color} className="min-w-0 flex-1" style={{ backgroundColor: color }} />
+                ))}
+              </span>
+              <span className="flex w-full items-start gap-3 border-t border-border p-3">
+                <span className="flex min-w-0 flex-1 flex-col gap-1">
+                  <strong className="font-medium">{theme.name}</strong>
+                  <small className="text-xs leading-relaxed text-muted-foreground">{theme.description}</small>
+                </span>
+                <span
+                  className={cn(
+                    "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border",
+                    selected
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-[var(--border-strong)] bg-transparent text-transparent",
+                  )}
+                  aria-hidden="true"
+                >
+                  <Icons.check size={13} />
+                </span>
+              </span>
+            </label>
+          );
+        })}
+      </fieldset>
+
+      <p className="text-sm text-muted-foreground">Your selection is saved on this Mac and restored when Maxx opens.</p>
+    </>
   );
 }
 

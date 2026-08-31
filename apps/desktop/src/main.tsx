@@ -9,8 +9,10 @@ import "./streamdown.css";
 import "./styles.css";
 import { installRendererPerformanceTelemetry, recordRendererMeasure } from "./rendererTelemetry";
 import { ipc } from "./ipc";
+import { initializeTheme } from "./themes";
 
 const rendererBootstrapStartedAt = performance.now();
+initializeTheme();
 installRendererPerformanceTelemetry();
 const startupLongTaskObserver = typeof PerformanceObserver === "undefined"
   ? null

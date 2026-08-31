@@ -2,6 +2,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import { loadThemeID, THEME_CHANGE_EVENT, themeByID } from "./themes";
+import type { ThemeID } from "./themes";
 
 export function encodeTerminalInput(value: string): string {
   const bytes = new TextEncoder().encode(value);
@@ -23,7 +25,11 @@ export function terminalArchive(terminal: Terminal | null): string {
   return lines.join("\n").trim().slice(0, 512 * 1_024);
 }
 
-export function createTerminalEmulator(container: HTMLElement): { terminal: Terminal; fit: FitAddon } {
+export function createTerminalEmulator(container: HTMLElement): {
+  terminal: Terminal;
+  fit: FitAddon;
+  disposeTheme: () => void;
+} {
   const terminal = new Terminal({
     allowProposedApi: false,
     convertEol: false,
@@ -33,32 +39,15 @@ export function createTerminalEmulator(container: HTMLElement): { terminal: Term
     fontSize: 12.5,
     lineHeight: 1.22,
     scrollback: 25_000,
-    theme: {
-      background: "#171717",
-      foreground: "#e7e7e7",
-      cursor: "#e7e7e7",
-      selectionBackground: "#ffffff33",
-      black: "#191919",
-      brightBlack: "#777777",
-      red: "#e47370",
-      brightRed: "#ff8a86",
-      green: "#6fc58b",
-      brightGreen: "#8ddd9f",
-      yellow: "#d7ae5c",
-      brightYellow: "#edc76e",
-      blue: "#75a7e8",
-      brightBlue: "#91bdf3",
-      magenta: "#b5b5b5",
-      brightMagenta: "#d1d1d1",
-      cyan: "#6fc8c8",
-      brightCyan: "#8bdddd",
-      white: "#d7d7d7",
-      brightWhite: "#ffffff",
-    },
+    theme: themeByID(loadThemeID()).terminal,
   });
   const fit = new FitAddon();
   terminal.loadAddon(fit);
   terminal.open(container);
+  const applyTerminalTheme = (event: Event) => {
+    terminal.options.theme = themeByID((event as CustomEvent<ThemeID>).detail).terminal;
+  };
+  window.addEventListener(THEME_CHANGE_EVENT, applyTerminalTheme);
   try {
     const webgl = new WebglAddon();
     webgl.onContextLoss(() => webgl.dispose());
@@ -66,5 +55,9 @@ export function createTerminalEmulator(container: HTMLElement): { terminal: Term
   } catch {
     // Electron can deny WebGL after GPU resets; xterm's DOM renderer remains active.
   }
-  return { terminal, fit };
+  return {
+    terminal,
+    fit,
+    disposeTheme: () => window.removeEventListener(THEME_CHANGE_EVENT, applyTerminalTheme),
+  };
 }

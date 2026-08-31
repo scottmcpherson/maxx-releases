@@ -78,7 +78,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, {
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
-    const { terminal, fit } = createTerminalEmulator(container);
+    const { terminal, fit, disposeTheme } = createTerminalEmulator(container);
     terminalRef.current = terminal;
     fitRef.current = fit;
     const promptScrollAnchor = new TerminalPromptScrollAnchor(terminal);
@@ -112,6 +112,7 @@ export const TerminalView = forwardRef<TerminalViewHandle, {
       input.dispose();
       key.dispose();
       promptScrollAnchor.dispose();
+      disposeTheme();
       terminal.dispose();
       terminalRef.current = null;
       fitRef.current = null;
