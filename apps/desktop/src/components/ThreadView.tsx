@@ -38,7 +38,7 @@ import { parseMaxxAgentChatCommand } from "../slashCommands";
 import { threadPresentationKey, useAppStore } from "../store/appStore";
 import { buildThreadPresentation } from "../store/threadPresentation";
 import { showsPinnedSummary } from "../summary";
-import { beginWindowDrag } from "../windowDrag";
+import { PageTitlebar } from "./PageTitlebar";
 import { ipc } from "../ipc";
 import {
   threadWorkingDirectory,
@@ -504,7 +504,6 @@ export function ThreadView({
         remotes={remoteSessions}
         initialProjectID={selectedProjectID}
         initialHostID={selectedHostID}
-        sidebarOpen={sidebarOpen}
         onCreationStart={() => setCreatingFirstTurn(true)}
         onCreationComplete={(created, prompt) => {
           if (!created && prompt) setDraft(prompt);
@@ -629,14 +628,7 @@ export function ThreadView({
   return (
     <div className="workspace-stage flex h-full min-h-0 min-w-0 flex-1 bg-background" aria-hidden={browserExpanded} inert={browserExpanded}>
       <main className="flex min-w-0 flex-1 flex-col bg-background">
-        <header
-          className={cn(
-            "flex h-[var(--titlebar-height)] shrink-0 items-center gap-2 pe-3 [-webkit-app-region:drag]",
-            sidebarOpen ? "ps-3" : "ps-[var(--collapsed-content-clearance)]",
-          )}
-          onMouseDown={beginWindowDrag}
-        >
-          {!sidebarOpen && <span className="window-sidebar-toggle-cutout" aria-hidden="true" />}
+        <PageTitlebar>
           <div className="flex items-center gap-2 [-webkit-app-region:no-drag]">
             {!sidebarOpen && (
               <>
@@ -696,7 +688,7 @@ export function ThreadView({
             </IconButton>
             )}
           </div>
-        </header>
+        </PageTitlebar>
 
         {(surfaceError || (terminalSurface ? error : null)) && (
           <Alert variant="destructive" className="mx-auto mt-2 w-[calc(100%-3rem)] max-w-3xl py-1.5"><AlertDescription className="text-xs">{surfaceError || error}</AlertDescription></Alert>
@@ -842,7 +834,7 @@ export function ThreadView({
                 }
               }}
             />
-            <div className="-mx-0.5 -mb-0.5 flex min-h-7 items-end justify-between gap-2">
+            <div className="-mx-0.5 -mb-0.5 flex h-8 items-center justify-between gap-2 pt-1">
               <div className="flex min-w-0 items-center gap-1">
                 <AttachFilesButton disabled={false} onChoose={() => void composerAttachments.choose()} />
                 <RuntimePicker
@@ -1762,7 +1754,6 @@ function NewAgentView({
   remotes,
   initialProjectID,
   initialHostID,
-  sidebarOpen,
   onCreationStart,
   onCreationComplete,
 }: {
@@ -1770,7 +1761,6 @@ function NewAgentView({
   remotes: { host: { id: string; name: string }; workspace: WorkspaceDocument }[];
   initialProjectID: string | null;
   initialHostID: string;
-  sidebarOpen: boolean;
   onCreationStart: () => void;
   onCreationComplete: (created: boolean, prompt?: string) => void;
 }) {
@@ -1909,15 +1899,7 @@ function NewAgentView({
   return (
     <div className="workspace-stage flex h-full min-h-0 min-w-0 flex-1 bg-background">
       <main className="relative flex min-w-0 flex-1 flex-col bg-background">
-        <header
-          className={cn(
-            "h-[var(--titlebar-height)] shrink-0 pe-3 [-webkit-app-region:drag]",
-            sidebarOpen ? "ps-3" : "ps-[var(--collapsed-content-clearance)]",
-          )}
-          onMouseDown={beginWindowDrag}
-        >
-          {!sidebarOpen && <span className="window-sidebar-toggle-cutout" aria-hidden="true" />}
-        </header>
+        <PageTitlebar />
         <div className="relative min-h-0 flex-1 overflow-y-auto" data-chat-timeline-thread="new">
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-6 pb-[8vh]">
             <h1 data-slot="new-thread-heading" className="text-center text-xl font-semibold tracking-tight text-foreground">
@@ -1995,7 +1977,7 @@ function NewAgentView({
                 }
               }}
             />
-            <div className="-mx-0.5 -mb-0.5 flex min-h-7 items-end justify-between gap-2">
+            <div className="-mx-0.5 -mb-0.5 flex h-8 items-center justify-between gap-2 pt-1">
               <div className="flex min-w-0 items-center gap-1">
                 {surface === "gui" && <AttachFilesButton disabled={sending} onChoose={() => void composerAttachments.choose()} />}
                 <RuntimePicker

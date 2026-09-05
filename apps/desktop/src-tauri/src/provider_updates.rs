@@ -35,6 +35,7 @@ pub struct ProviderUpdateStatus {
 
 struct CommandOutput {
     success: bool,
+    stdout: String,
     text: String,
 }
 
@@ -82,6 +83,7 @@ async fn run_cli(
     let stderr = String::from_utf8_lossy(&output.stderr);
     Ok(CommandOutput {
         success: output.status.success(),
+        stdout: stdout.trim().to_string(),
         text: format!("{stdout}\n{stderr}").trim().to_string(),
     })
 }
@@ -169,43 +171,53 @@ fn codex_status(
     current_version: Option<String>,
     output: &str,
 ) -> ProviderUpdateStatus {
-    let update_line = output.lines().find(|line| line.contains("updates"));
-    if let Some(line) = update_line {
-        if let Some((latest, current)) = line
-            .split_once("updates")
-            .and_then(|(_, detail)| detail.trim().split_once(" available (current "))
-        {
-            return status(
-                profile_id,
-                ProviderUpdateState::Available,
-                Some(current.trim_end_matches(')').trim().to_string()),
-                version_token(latest),
-                "An update is available.",
-            );
-        }
-        let normalized = line.to_ascii_lowercase();
-        if normalized.contains("up to date") || normalized.contains("latest") {
-            return status(
-                profile_id,
-                ProviderUpdateState::UpToDate,
-                current_version.clone(),
-                current_version,
-                "This harness is up to date.",
-            );
-        }
+    let Ok(report) = serde_json::from_str::<Value>(output) else {
         return status(
             profile_id,
             ProviderUpdateState::Failed,
             current_version,
             None,
-            line.trim(),
+            "Codex returned an unreadable update response.",
+        );
+    };
+    // Doctor can fail unrelated checks (such as a non-interactive terminal).
+    // Its update summary describes configuration health, not version availability.
+    let update = &report["checks"]["updates.status"];
+    let details = &update["details"];
+    let latest_version = value_string(details, "latest version");
+    if update["status"].as_str() == Some("ok") {
+        let state = match details["latest version status"].as_str() {
+            Some("newer version is available") => Some(ProviderUpdateState::Available),
+            Some("current version is not older") => Some(ProviderUpdateState::UpToDate),
+            _ => None,
+        };
+        if let Some(state) = state {
+            return status(
+                profile_id,
+                state,
+                current_version,
+                latest_version,
+                if state == ProviderUpdateState::Available {
+                    "An update is available."
+                } else {
+                    "This harness is up to date."
+                },
+            );
+        }
+    } else if let Some(message) = value_string(update, "summary") {
+        return status(
+            profile_id,
+            ProviderUpdateState::Failed,
+            current_version,
+            latest_version,
+            message,
         );
     }
     status(
         profile_id,
         ProviderUpdateState::Failed,
         current_version,
-        None,
+        latest_version,
         "Codex did not report update availability.",
     )
 }
@@ -430,16 +442,18 @@ async fn check_status(
     current_version: Option<String>,
 ) -> ProviderUpdateStatus {
     match provider {
-        ChatProvider::Codex => match run_cli(configuration, &["doctor"], CHECK_TIMEOUT).await {
-            Ok(output) => codex_status(profile_id, current_version, &output.text),
-            Err(error) => status(
-                profile_id,
-                ProviderUpdateState::Failed,
-                current_version,
-                None,
-                error,
-            ),
-        },
+        ChatProvider::Codex => {
+            match run_cli(configuration, &["doctor", "--json"], CHECK_TIMEOUT).await {
+                Ok(output) => codex_status(profile_id, current_version, &output.stdout),
+                Err(error) => status(
+                    profile_id,
+                    ProviderUpdateState::Failed,
+                    current_version,
+                    None,
+                    error,
+                ),
+            }
+        }
         ChatProvider::Claude => {
             match plain_release_version("https://downloads.claude.ai/claude-code-releases/latest")
                 .await
@@ -685,16 +699,100 @@ mod tests {
         );
     }
 
+    fn codex_report(version_status: &str) -> Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "overallStatus": "fail",
+            "checks": {
+                "terminal.env": { "status": "fail", "summary": "TERM=dumb" },
+                "updates.status": {
+                    "status": "ok",
+                    "summary": "update configuration is locally consistent",
+                    "details": {
+                        "cached latest version": "0.150.1",
+                        "latest version": "0.153.4",
+                        "latest version status": version_status
+                    }
+                }
+            }
+        })
+    }
+
     #[test]
-    fn parses_codex_doctor_update_line_even_when_other_checks_fail() {
-        let result = codex_status(
+    fn codex_configuration_success_uses_live_version_details() {
+        for (current, detail, expected) in [
+            (
+                "0.153.2",
+                "newer version is available",
+                ProviderUpdateState::Available,
+            ),
+            (
+                "0.153.4",
+                "current version is not older",
+                ProviderUpdateState::UpToDate,
+            ),
+            (
+                "0.154.0",
+                "current version is not older",
+                ProviderUpdateState::UpToDate,
+            ),
+        ] {
+            let result = codex_status(
+                id(),
+                Some(current.into()),
+                &codex_report(detail).to_string(),
+            );
+            assert_eq!(result.state, expected);
+            assert_eq!(result.current_version.as_deref(), Some(current));
+            assert_eq!(result.latest_version.as_deref(), Some("0.153.4"));
+        }
+    }
+
+    #[test]
+    fn codex_does_not_treat_missing_or_failed_update_checks_as_current() {
+        for output in [
+            "not JSON".to_string(),
+            "{}".into(),
+            codex_report("unavailable").to_string(),
+        ] {
+            assert_eq!(
+                codex_status(id(), Some("0.153.4".into()), &output).state,
+                ProviderUpdateState::Failed
+            );
+        }
+        let mut report = codex_report("current version is not older");
+        report["checks"]["updates.status"]["status"] = "fail".into();
+        report["checks"]["updates.status"]["summary"] = "Could not check for updates".into();
+        let result = codex_status(id(), Some("0.153.4".into()), &report.to_string());
+        assert_eq!(result.state, ProviderUpdateState::Failed);
+        assert_eq!(result.message, "Could not check for updates");
+    }
+
+    #[tokio::test]
+    async fn codex_check_reads_json_stdout_despite_stderr_and_unrelated_failure() {
+        let directory = std::env::temp_dir().join(format!("maxx-codex-check-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("codex");
+        std::fs::write(&executable, format!(
+            "#!/bin/sh\n[ \"$1\" = doctor ] && [ \"$2\" = --json ] || exit 2\ncat <<'REPORT'\n{}\nREPORT\necho 'diagnostic on stderr' >&2\nexit 1\n",
+            codex_report("current version is not older")
+        )).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let configuration = LaunchConfiguration {
+            executable,
+            home: directory.clone(),
+            environment: HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        };
+        let result = check_status(
             id(),
-            Some("0.147.0".into()),
-            "Notes\n   ↑ updates      0.153.2 available (current 0.147.0)\n   ✗ terminal",
-        );
-        assert_eq!(result.state, ProviderUpdateState::Available);
-        assert_eq!(result.current_version.as_deref(), Some("0.147.0"));
-        assert_eq!(result.latest_version.as_deref(), Some("0.153.2"));
+            ChatProvider::Codex,
+            &configuration,
+            Some("0.153.4".into()),
+        )
+        .await;
+        assert_eq!(result.state, ProviderUpdateState::UpToDate);
+        assert_eq!(result.latest_version.as_deref(), Some("0.153.4"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

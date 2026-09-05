@@ -120,7 +120,8 @@ type RuntimeNavigationColumn = "providers" | "models" | "effort" | "inherit";
 
 const PROVIDER_RAIL_BASE_HEIGHT = 86;
 const PROVIDER_RAIL_ROW_HEIGHT = 35;
-const POPOVER_FIXED_CHROME_HEIGHT = 110;
+// Search (39px), effort (64px), and the popover's two 1px borders.
+const POPOVER_FIXED_CHROME_HEIGHT = 105;
 const MODEL_TOOLTIP_DELAY = 700;
 
 function modelCommandValue(provider: ChatProvider, model: string): string {
@@ -970,10 +971,9 @@ export function RuntimePicker({
                     type="button"
                     variant={showingFavorites ? "secondary" : "ghost"}
                     className="h-auto min-h-8 w-full justify-center"
-                    disabled={visibleFavorites.length === 0}
                     aria-pressed={showingFavorites}
                     aria-label="Favorite models"
-                    tooltip={visibleFavorites.length > 0 ? "Favorite models" : "No favorite models"}
+                    tooltip="Favorite models"
                     data-runtime-navigable
                     data-runtime-column="providers"
                     onClick={() => {
@@ -1201,6 +1201,11 @@ export function RuntimePicker({
                     })}
                   </CommandGroup>
 
+                  {showingFavorites && visibleFavorites.length === 0 && (
+                    <CommandEmpty className="runtime-empty">
+                      No favorite models yet. Star a model to add it here.
+                    </CommandEmpty>
+                  )}
                   {query.trim() && searchResults.length === 0 && !queryLoading && (
                     <CommandEmpty className="runtime-empty">
                       No models or providers match “{query}”.

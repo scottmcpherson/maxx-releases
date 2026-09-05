@@ -15,10 +15,9 @@ import { useAppStore } from "../store/appStore";
 import { beginWindowDrag } from "../windowDrag";
 import { Icons } from "./Icons";
 import {
-  contentPageContainerClass,
+  ContentPage,
   contentPageDescriptionClass,
   contentPageHeaderClass,
-  contentPageMainClass,
   contentPageTitleClass,
 } from "./contentPage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -339,88 +338,87 @@ export function AutomationsView() {
   };
 
   return (
-    <main className={contentPageMainClass}>
-      <div className={contentPageContainerClass}>
-        {draft ? (
-          <form className="flex w-full flex-col gap-6" onSubmit={(event) => void submit(event)}>
-            <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
-              <div>
-                <h1 className={contentPageTitleClass}>{editingID ? "Edit automation" : "New automation"}</h1>
-                <p className={contentPageDescriptionClass}>Maxx runs schedules independently of the harness that created them.</p>
-              </div>
-              <Button type="button" variant="outline" onClick={closeEditor}>Cancel</Button>
-            </header>
-            <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor="automation-name">Name</FieldLabel>
-                <Input id="automation-name" value={draft.title} onChange={(event) => updateDraft("title", event.target.value)} placeholder="Walk the dog" autoFocus />
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="automation-prompt">What should happen?</FieldLabel>
-                <Textarea id="automation-prompt" value={draft.prompt} onChange={(event) => updateDraft("prompt", event.target.value)} placeholder={draft.kind === "notification" ? "Walk the dog" : "Summarize new issues in this repository"} rows={3} />
-              </Field>
-              <FieldSet>
-                <FieldLegend variant="label">Action</FieldLegend>
-                <ToggleGroup value={[draft.kind]} onValueChange={(value) => { if (value[0]) updateDraft("kind", value[0] as AutomationKind); }}>
-                  <ToggleGroupItem value="notification">Notification</ToggleGroupItem>
-                  <ToggleGroupItem value="agent_turn">Agent turn</ToggleGroupItem>
-                </ToggleGroup>
-                {draft.kind === "agent_turn" && (
-                  <FieldGroup className="mt-3">
-                    <Field>
-                      <FieldLabel htmlFor="automation-provider">Harness</FieldLabel>
-                      <NativeSelect id="automation-provider" value={draft.provider} onChange={(event) => updateDraft("provider", event.target.value as ChatProvider)}>
-                        {providerOptions.map((provider) => <NativeSelectOption key={provider} value={provider}>{providerDisplayName(provider)}</NativeSelectOption>)}
-                      </NativeSelect>
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="automation-model">Model</FieldLabel>
-                      <Input id="automation-model" value={draft.model} onChange={(event) => updateDraft("model", event.target.value)} placeholder="Default" />
-                    </Field>
-                  </FieldGroup>
-                )}
-              </FieldSet>
-              <FieldSet>
-                <FieldLegend variant="label">Schedule</FieldLegend>
-                <ToggleGroup value={[draft.scheduleType]} onValueChange={(value) => { if (value[0]) updateDraft("scheduleType", value[0] as ScheduleType); }}>
-                  <ToggleGroupItem value="once">Once</ToggleGroupItem>
-                  <ToggleGroupItem value="interval">Interval</ToggleGroupItem>
-                  <ToggleGroupItem value="cron">Cron</ToggleGroupItem>
-                </ToggleGroup>
+    <ContentPage headerAction={!draft ? (
+      <Button type="button" onClick={openNew}><Icons.plus data-icon="inline-start" /> New automation</Button>
+    ) : undefined}>
+      {draft ? (
+        <form className="flex w-full flex-col gap-6" onSubmit={(event) => void submit(event)}>
+          <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
+            <div>
+              <h1 className={contentPageTitleClass}>{editingID ? "Edit automation" : "New automation"}</h1>
+              <p className={contentPageDescriptionClass}>Maxx runs schedules independently of the harness that created them.</p>
+            </div>
+            <Button type="button" variant="outline" onClick={closeEditor}>Cancel</Button>
+          </header>
+          <FieldGroup>
+            <Field>
+              <FieldLabel htmlFor="automation-name">Name</FieldLabel>
+              <Input id="automation-name" value={draft.title} onChange={(event) => updateDraft("title", event.target.value)} placeholder="Walk the dog" autoFocus />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="automation-prompt">What should happen?</FieldLabel>
+              <Textarea id="automation-prompt" value={draft.prompt} onChange={(event) => updateDraft("prompt", event.target.value)} placeholder={draft.kind === "notification" ? "Walk the dog" : "Summarize new issues in this repository"} rows={3} />
+            </Field>
+            <FieldSet>
+              <FieldLegend variant="label">Action</FieldLegend>
+              <ToggleGroup value={[draft.kind]} onValueChange={(value) => { if (value[0]) updateDraft("kind", value[0] as AutomationKind); }}>
+                <ToggleGroupItem value="notification">Notification</ToggleGroupItem>
+                <ToggleGroupItem value="agent_turn">Agent turn</ToggleGroupItem>
+              </ToggleGroup>
+              {draft.kind === "agent_turn" && (
                 <FieldGroup className="mt-3">
-                  {draft.scheduleType === "once" && <Field><FieldLabel htmlFor="automation-once">Date and time</FieldLabel><Input id="automation-once" type="datetime-local" value={draft.onceAt} onChange={(event) => updateDraft("onceAt", event.target.value)} required /></Field>}
-                  {draft.scheduleType === "interval" && <Field><FieldLabel htmlFor="automation-interval">Repeat every (minutes)</FieldLabel><Input id="automation-interval" type="number" min="1" step="1" value={draft.intervalMinutes} onChange={(event) => updateDraft("intervalMinutes", event.target.value)} required /></Field>}
-                  {draft.scheduleType === "cron" && <Field><FieldLabel htmlFor="automation-cron">Cron expression</FieldLabel><Input id="automation-cron" value={draft.cronExpression} onChange={(event) => updateDraft("cronExpression", event.target.value)} placeholder="0 9 * * 1-5" required /></Field>}
                   <Field>
-                    <FieldLabel htmlFor="automation-timezone">Timezone</FieldLabel>
-                    <Input id="automation-timezone" value={draft.scheduleType === "once" ? localTimezone() : draft.timezone} onChange={(event) => updateDraft("timezone", event.target.value)} placeholder="America/New_York" disabled={draft.scheduleType === "once"} required />
+                    <FieldLabel htmlFor="automation-provider">Harness</FieldLabel>
+                    <NativeSelect id="automation-provider" value={draft.provider} onChange={(event) => updateDraft("provider", event.target.value as ChatProvider)}>
+                      {providerOptions.map((provider) => <NativeSelectOption key={provider} value={provider}>{providerDisplayName(provider)}</NativeSelectOption>)}
+                    </NativeSelect>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="automation-model">Model</FieldLabel>
+                    <Input id="automation-model" value={draft.model} onChange={(event) => updateDraft("model", event.target.value)} placeholder="Default" />
                   </Field>
                 </FieldGroup>
-              </FieldSet>
-            </FieldGroup>
-            {actionError && <Alert variant="destructive"><AlertDescription>{actionError}</AlertDescription></Alert>}
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <FieldDescription>Schedules are stored by Maxx and delivered through native notifications or the selected harness.</FieldDescription>
-              <Button type="submit">{editingID ? "Save changes" : "Create automation"}</Button>
-            </div>
-          </form>
-        ) : (
-          <div className="flex w-full flex-col gap-6">
-            <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
-              <div>
-                <h1 className={contentPageTitleClass}>Automations</h1>
-                <p className={contentPageDescriptionClass}>Schedule notifications and agent turns across all of your harnesses.</p>
-              </div>
-              <Button type="button" onClick={openNew}><Icons.plus data-icon="inline-start" /> New automation</Button>
-            </header>
-            {actionError && <Alert variant="destructive"><AlertDescription>{actionError}</AlertDescription></Alert>}
-            {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><Spinner /> Loading automations…</div>}
-            {!loading && loadError && <Alert variant="destructive"><AlertTitle>Couldn’t load automations.</AlertTitle><AlertDescription className="flex flex-wrap items-center gap-3"><small>{loadError}</small><Button type="button" variant="outline" size="sm" onClick={() => void load()}>Try again</Button></AlertDescription></Alert>}
-            {!loading && !loadError && automations.length === 0 && <Empty><EmptyHeader><EmptyMedia variant="icon"><Icons.clock /></EmptyMedia><EmptyTitle>No automations yet</EmptyTitle><EmptyDescription>Create a notification or an agent turn that Maxx can run for you.</EmptyDescription></EmptyHeader><EmptyContent><Button type="button" onClick={openNew}><Icons.plus data-icon="inline-start" /> New automation</Button></EmptyContent></Empty>}
-            {!loading && !loadError && automations.length > 0 && <div className="flex flex-col gap-3">{automations.map((automation) => <AutomationCard key={automation.id} automation={automation} pending={pendingID === automation.id} onEdit={() => openEdit(automation)} onToggle={() => togglePaused(automation)} onRun={() => runNow(automation)} onDelete={() => remove(automation)} onOpenChat={() => void openAutomationChat(automation)} />)}</div>}
+              )}
+            </FieldSet>
+            <FieldSet>
+              <FieldLegend variant="label">Schedule</FieldLegend>
+              <ToggleGroup value={[draft.scheduleType]} onValueChange={(value) => { if (value[0]) updateDraft("scheduleType", value[0] as ScheduleType); }}>
+                <ToggleGroupItem value="once">Once</ToggleGroupItem>
+                <ToggleGroupItem value="interval">Interval</ToggleGroupItem>
+                <ToggleGroupItem value="cron">Cron</ToggleGroupItem>
+              </ToggleGroup>
+              <FieldGroup className="mt-3">
+                {draft.scheduleType === "once" && <Field><FieldLabel htmlFor="automation-once">Date and time</FieldLabel><Input id="automation-once" type="datetime-local" value={draft.onceAt} onChange={(event) => updateDraft("onceAt", event.target.value)} required /></Field>}
+                {draft.scheduleType === "interval" && <Field><FieldLabel htmlFor="automation-interval">Repeat every (minutes)</FieldLabel><Input id="automation-interval" type="number" min="1" step="1" value={draft.intervalMinutes} onChange={(event) => updateDraft("intervalMinutes", event.target.value)} required /></Field>}
+                {draft.scheduleType === "cron" && <Field><FieldLabel htmlFor="automation-cron">Cron expression</FieldLabel><Input id="automation-cron" value={draft.cronExpression} onChange={(event) => updateDraft("cronExpression", event.target.value)} placeholder="0 9 * * 1-5" required /></Field>}
+                <Field>
+                  <FieldLabel htmlFor="automation-timezone">Timezone</FieldLabel>
+                  <Input id="automation-timezone" value={draft.scheduleType === "once" ? localTimezone() : draft.timezone} onChange={(event) => updateDraft("timezone", event.target.value)} placeholder="America/New_York" disabled={draft.scheduleType === "once"} required />
+                </Field>
+              </FieldGroup>
+            </FieldSet>
+          </FieldGroup>
+          {actionError && <Alert variant="destructive"><AlertDescription>{actionError}</AlertDescription></Alert>}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <FieldDescription>Schedules are stored by Maxx and delivered through native notifications or the selected harness.</FieldDescription>
+            <Button type="submit">{editingID ? "Save changes" : "Create automation"}</Button>
           </div>
-        )}
-      </div>
+        </form>
+      ) : (
+        <div className="flex w-full flex-col gap-6">
+          <header className={contentPageHeaderClass} onMouseDown={beginWindowDrag}>
+            <div>
+              <h1 className={contentPageTitleClass}>Automations</h1>
+              <p className={contentPageDescriptionClass}>Schedule notifications and agent turns across all of your harnesses.</p>
+            </div>
+          </header>
+          {actionError && <Alert variant="destructive"><AlertDescription>{actionError}</AlertDescription></Alert>}
+          {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground" role="status"><Spinner /> Loading automations…</div>}
+          {!loading && loadError && <Alert variant="destructive"><AlertTitle>Couldn’t load automations.</AlertTitle><AlertDescription className="flex flex-wrap items-center gap-3"><small>{loadError}</small><Button type="button" variant="outline" size="sm" onClick={() => void load()}>Try again</Button></AlertDescription></Alert>}
+          {!loading && !loadError && automations.length === 0 && <Empty><EmptyHeader><EmptyMedia variant="icon"><Icons.clock /></EmptyMedia><EmptyTitle>No automations yet</EmptyTitle><EmptyDescription>Create a notification or an agent turn that Maxx can run for you.</EmptyDescription></EmptyHeader><EmptyContent><Button type="button" onClick={openNew}><Icons.plus data-icon="inline-start" /> New automation</Button></EmptyContent></Empty>}
+          {!loading && !loadError && automations.length > 0 && <div className="flex flex-col gap-3">{automations.map((automation) => <AutomationCard key={automation.id} automation={automation} pending={pendingID === automation.id} onEdit={() => openEdit(automation)} onToggle={() => togglePaused(automation)} onRun={() => runNow(automation)} onDelete={() => remove(automation)} onOpenChat={() => void openAutomationChat(automation)} />)}</div>}
+        </div>
+      )}
       <AlertDialog
         open={Boolean(deleteTarget)}
         onOpenChange={(open) => {
@@ -446,7 +444,7 @@ export function AutomationsView() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </main>
+    </ContentPage>
   );
 }
 

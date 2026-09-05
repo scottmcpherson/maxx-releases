@@ -151,7 +151,7 @@ export function SideChatView({
               }
             }}
           />
-          <div className="-mx-0.5 -mb-0.5 flex min-h-7 items-end justify-between gap-2">
+          <div className="-mx-0.5 -mb-0.5 flex h-8 items-center justify-between gap-2 pt-1">
             <div className="flex min-w-0 items-center gap-1">
               <AttachFilesButton onChoose={() => void composerAttachments.choose()} />
               <RuntimePicker

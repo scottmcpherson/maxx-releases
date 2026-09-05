@@ -53,10 +53,9 @@ import { ProviderIcon } from "./ProviderIcon";
 import { ProviderSettingsRow } from "./ProviderSettingsRow";
 import { RuntimePicker } from "./RuntimePicker";
 import {
-  contentPageContainerClass,
+  ContentPage,
   contentPageDescriptionClass,
   contentPageHeaderClass,
-  contentPageMainClass,
   contentPageTitleClass,
 } from "./contentPage";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -121,7 +120,7 @@ function normalizePairingCodeInput(value: string): string {
 }
 
 export function SettingsPanel({ section, query }: { section: SettingsSection; query: string }) {
-  const scrollContainerRef = useRef<HTMLElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const workspace = useAppStore((state) => state.workspace);
   const saveProfiles = useAppStore((state) => state.saveProfiles);
   const saveTitleGenerationRuntime = useAppStore((state) => state.saveTitleGenerationRuntime);
@@ -413,11 +412,9 @@ export function SettingsPanel({ section, query }: { section: SettingsSection; qu
   };
 
   return (
-    <main ref={scrollContainerRef} className={contentPageMainClass}>
-      <div className={contentPageContainerClass}>
-        {sectionBody()}
-      </div>
-    </main>
+    <ContentPage scrollRef={scrollContainerRef}>
+      {sectionBody()}
+    </ContentPage>
   );
 }
 
