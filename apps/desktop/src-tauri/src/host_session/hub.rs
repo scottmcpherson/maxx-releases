@@ -115,10 +115,12 @@ pub struct HostStatus {
 
 impl HostHub {
     pub fn new() -> Self {
+        let identity = HostIdentity::load_or_create();
+        let credentials = Arc::new(KeychainCredentialStore::new(&identity.id));
         Self::with_stores_at_port(
-            HostIdentity::load_or_create(),
+            identity,
             Arc::new(PeerStore::load_default()),
-            Arc::new(KeychainCredentialStore),
+            credentials,
             Arc::new(EventJournal::load_default()),
             Arc::new(HostSettingsStore::load_default()),
             Arc::new(RemoteWorkspaceCache::load_default()),

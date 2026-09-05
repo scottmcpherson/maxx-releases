@@ -36,6 +36,7 @@ export type MaxxMobilePairingPayload = {
 export type Endpoint = { host: string; port: number; address: string };
 
 export function parseEndpoint(input: string): Endpoint {
+  if (typeof input !== "string" || /[\u0000-\u001f\u007f]/u.test(input)) throw new Error("The Maxx address contains invalid characters.");
   const value = input.trim();
   if (!value) throw new Error("The Maxx address is missing.");
 
@@ -65,19 +66,30 @@ export function parseEndpoint(input: string): Endpoint {
   return { host, port, address };
 }
 
-export function isProtectedHost(host: string) {
-  const normalized = host.trim().toLowerCase().replace(/\.$/u, "");
-  if (normalized === "localhost" || normalized === "::1") return true;
-  if (/^127(?:\.\d{1,3}){3}$/u.test(normalized)) return true;
-  if (normalized.endsWith(".ts.net")) return true;
-  if (normalized.startsWith("fd7a:115c:a1e0:")) return true;
-  const ipv4 = normalized.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u);
-  if (!ipv4) return false;
-  const octets = ipv4.slice(1).map(Number);
-  return octets.every((value) => value >= 0 && value <= 255)
-    && octets[0] === 100
-    && octets[1] >= 64
-    && octets[1] <= 127;
+export function isProtectedSocketAddress(host: string): boolean {
+  if (typeof host !== "string" || /[\s\u0000-\u001f\u007f%]/u.test(host)) return false;
+  const normalized = host.toLowerCase();
+  if (normalized.startsWith("::ffff:")) return isProtectedSocketAddress(normalized.slice(7));
+  const ipv4 = normalized.match(/^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/u);
+  if (ipv4) {
+    const octets = ipv4.slice(1).map(Number);
+    return octets.every((value) => value <= 255)
+      && (octets[0] === 127 || (octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127));
+  }
+  if (!normalized.includes(":")) return false;
+  try {
+    const canonical = new URL(`http://[${normalized}]/`).hostname.toLowerCase();
+    return canonical === "[::1]" || canonical.startsWith("[fd7a:115c:a1e0:");
+  } catch { return false; }
+}
+
+export function isProtectedHost(host: string): boolean {
+  if (typeof host !== "string" || /[\s\u0000-\u001f\u007f]/u.test(host)) return false;
+  if (isProtectedSocketAddress(host)) return true;
+  const normalized = host.toLowerCase().replace(/\.$/u, "");
+  if (normalized === "localhost") return true;
+  return normalized.length <= 253 && normalized.endsWith(".ts.net")
+    && normalized.split(".").every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label));
 }
 
 export function parsePairingPayload(raw: string, now = Math.floor(Date.now() / 1000)) {
@@ -121,6 +133,7 @@ export function parsePairingPayload(raw: string, now = Math.floor(Date.now() / 1
 }
 
 function parsePort(value: string) {
+  if (!/^\d+$/u.test(value)) throw new Error("The Maxx port is invalid.");
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("The Maxx port is invalid.");

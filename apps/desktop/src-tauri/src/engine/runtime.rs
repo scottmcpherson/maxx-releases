@@ -11,6 +11,7 @@ use maxx_core::contract::*;
 use maxx_core::normalize::ProviderEventDraft;
 use maxx_core::TurnStamper;
 use std::collections::HashMap;
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, Mutex};
@@ -504,6 +505,27 @@ impl Runtime {
         }
         if let Some(engine) = self.engines.get(&provider) {
             engine.cancel(turn_id).await;
+        }
+    }
+
+    /// Do not delete a chat while its provider still owns a running turn.
+    pub async fn cancel_thread_and_wait(&self, thread_id: Uuid) -> Result<(), String> {
+        if let Some(computer) = self.computer_use_service() {
+            computer.revoke_thread(thread_id).await;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let turns: Vec<_> = self.active_turns().await.into_iter()
+                .filter(|turn| turn.thread_id == thread_id).collect();
+            if turns.is_empty() { return Ok(()); }
+            for turn in turns {
+                self.cancel_agent_delegations_for_parent_turn(turn.turn_id).await;
+                self.cancel(turn.turn_id).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("The agent has not stopped yet. The chat was kept; retry deletion after it stops.".into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 

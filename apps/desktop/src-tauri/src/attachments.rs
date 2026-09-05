@@ -129,7 +129,11 @@ pub fn encode_images(attachments: &[ChatAttachment]) -> Result<Vec<EncodedImage>
         .collect()
 }
 
-pub fn prune_attachments(workspace: &WorkspaceDocument) {
+pub fn prune_attachments(workspace: &WorkspaceDocument, removed: &HashSet<Uuid>) {
+    prune_attachments_in(&crate::state::chat_attachments_dir(), workspace, removed);
+}
+
+fn prune_attachments_in(directory: &Path, workspace: &WorkspaceDocument, removed: &HashSet<Uuid>) {
     let referenced: HashSet<Uuid> = workspace
         .projects
         .iter()
@@ -138,7 +142,7 @@ pub fn prune_attachments(workspace: &WorkspaceDocument) {
         .flat_map(|message| &message.attachments)
         .map(|attachment| attachment.id)
         .collect();
-    let Ok(entries) = std::fs::read_dir(crate::state::chat_attachments_dir()) else {
+    let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
@@ -148,7 +152,7 @@ pub fn prune_attachments(workspace: &WorkspaceDocument) {
             .and_then(|name| name.to_str())
             .and_then(|name| name.split('.').next())
             .and_then(|value| Uuid::parse_str(value).ok());
-        if id.is_none_or(|id| !referenced.contains(&id)) {
+        if id.is_some_and(|id| removed.contains(&id) && !referenced.contains(&id)) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -157,6 +161,21 @@ pub fn prune_attachments(workspace: &WorkspaceDocument) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_chat_does_not_collect_unsubmitted_uploads() {
+        let root = std::env::temp_dir().join(format!("maxx-prune-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let draft = Uuid::new_v4(); let removed = Uuid::new_v4();
+        let draft_file = root.join(format!("{draft}.png"));
+        let removed_file = root.join(format!("{removed}.png"));
+        std::fs::write(&draft_file, b"draft").unwrap();
+        std::fs::write(&removed_file, b"deleted chat").unwrap();
+        prune_attachments_in(&root, &WorkspaceDocument::default(), &HashSet::from([removed]));
+        assert_eq!(std::fs::read(draft_file).unwrap(), b"draft");
+        assert!(!removed_file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn imports_and_encodes_supported_images() {

@@ -220,6 +220,7 @@ impl Drop for TerminalSession {
 }
 
 pub struct TerminalBroker {
+    lifecycle: Mutex<()>,
     browser: Arc<BrowserRuntime>,
     sessions: Mutex<HashMap<Uuid, Arc<TerminalSession>>>,
 }
@@ -229,6 +230,7 @@ impl TerminalBroker {
         Self {
             browser,
             sessions: Mutex::new(HashMap::new()),
+            lifecycle: Mutex::new(()),
         }
     }
 
@@ -269,6 +271,8 @@ impl TerminalBroker {
         rows: Option<u16>,
         cols: Option<u16>,
     ) -> Result<TerminalStatus, String> {
+        let _admission = state.turn_admission.lock().await;
+        let _lifecycle = self.lifecycle.lock().await;
         // Keep one short critical section across launch so concurrent local or
         // remote start requests can never create two writers for one provider session.
         let mut sessions = self.sessions.lock().await;
@@ -577,6 +581,7 @@ impl TerminalBroker {
         thread_id: Uuid,
         archive: Option<String>,
     ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock().await;
         let (thread_snapshot, folder_path, profile) = {
             let workspace = state.workspace.lock().await;
             let project = workspace
@@ -767,6 +772,7 @@ impl TerminalBroker {
     }
 
     pub async fn terminate(&self, thread_id: Uuid) {
+        let _lifecycle = self.lifecycle.lock().await;
         if let Some(session) = self.sessions.lock().await.remove(&thread_id) {
             let _ = session
                 .killer

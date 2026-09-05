@@ -170,11 +170,16 @@ async fn fake_omp_agent_runs_in_an_owned_depth_one_child_chat_and_reuses_its_ses
     assert_eq!(app.workspace.lock().await.projects, before);
     app.runtime.finish_turn(direct_turn).await;
 
+    let coordinator_turn = Uuid::new_v4();
+    app.workspace.lock().await.projects.iter_mut().find(|p| p.id == project_id).unwrap()
+        .threads.iter_mut().find(|t| t.id == parent_id).unwrap().last_turn_id = Some(coordinator_turn);
     let follow_up = agents
         .send_to_agent(&scope, started.id, "Fix the remaining tests.".into())
         .await
         .unwrap();
     assert_eq!(follow_up.attempt, 2);
+    assert_eq!(app.workspace.lock().await.projects.iter().find(|p| p.id == project_id).unwrap()
+        .threads.iter().find(|t| t.id == parent_id).unwrap().delegations[0].parent_turn_id, Some(coordinator_turn));
     assert_eq!(follow_up.child_thread_id, started.child_thread_id);
     let second = agents
         .wait_for_agents(&scope, vec![started.id], 10_000)

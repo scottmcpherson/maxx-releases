@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createDecipheriv, createHash, pbkdf2Sync, timingSafeEqual } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile, chmod } from "node:fs/promises";
@@ -141,9 +142,13 @@ export class ChromeImporter {
   }
 
   async fillSavedPassword(contents: WebContents): Promise<boolean> {
+    if (contents.isDestroyed() || contents.isLoadingMainFrame()) return false;
     const url = contents.getURL();
     if (!url.startsWith("http://") && !url.startsWith("https://")) return false;
     const origin = new URL(url).origin;
+    const documentToken = randomUUID();
+    await contents.executeJavaScriptInIsolatedWorld(998, [{ code: `globalThis.__maxxFillDocument = ${JSON.stringify(documentToken)}` }]);
+    if (contents.isDestroyed() || contents.isLoadingMainFrame() || contents.getURL() !== url) return false;
     const vault = await this.#readJSON<EncryptedCredential[]>(this.#vaultPath) ?? [];
     const match = vault.find((credential) => credential.origin === origin);
     if (!match) return false;
@@ -155,7 +160,10 @@ export class ChromeImporter {
     } catch {
       return false;
     }
+    if (contents.isDestroyed() || contents.isLoadingMainFrame() || contents.getURL() !== url) return false;
     const script = `(() => {
+      if (location.origin !== ${JSON.stringify(origin)} || globalThis.__maxxFillDocument !== ${JSON.stringify(documentToken)}) return false;
+      delete globalThis.__maxxFillDocument;
       const username = ${JSON.stringify(username)};
       const password = ${JSON.stringify(password)};
       const passwordInput = [...document.querySelectorAll('input[type="password"]')].find((input) => !input.disabled && input.offsetParent);
@@ -173,7 +181,7 @@ export class ChromeImporter {
       passwordInput.focus();
       return true;
     })()`;
-    try { return Boolean(await contents.executeJavaScript(script, true)); }
+    try { return Boolean(await contents.executeJavaScriptInIsolatedWorld(998, [{ code: script }], true)); }
     finally { username = ""; password = ""; }
   }
 

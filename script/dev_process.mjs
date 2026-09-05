@@ -28,6 +28,10 @@ export function inspectProcess(pid) {
       pid: Number(match[1]),
       processGroupID: Number(match[2]),
       command: match[3],
+      cwd: execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split("\n").find((line) => line.startsWith("n"))?.slice(1),
+      startedAt: execFileSync("ps", ["-p", String(pid), "-o", "lstart="],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(),
     };
   } catch {
     return null;
@@ -101,3 +105,23 @@ export async function reclaimStaleServices({ root, state, onStatus = () => {} })
   }
 }
 
+
+export function validateSupervisorProcess({ root, state }, inspect = inspectProcess) {
+  const info = inspect(state?.supervisorPid);
+  if (!info) return { state: "stopped", processInfo: null };
+  const script = path.join(path.resolve(root), "script", "dev.mjs");
+  const executable = state.supervisorExecutable;
+  const commands = [executable, path.basename(executable || "")].flatMap((binary) =>
+    [script, "script/dev.mjs"].flatMap((entry) => [`${binary} ${entry}`, `${binary} ${entry} --no-mobile`]));
+  const valid = path.resolve(state.root || "") === path.resolve(root)
+    && info.cwd === path.resolve(root)
+    && typeof state.supervisorStartedAt === "string"
+    && state.supervisorStartedAt === info.startedAt
+    && commands.includes(info.command);
+  return { state: valid ? "managed" : "foreign", processInfo: info };
+}
+
+export function ownsDevelopmentState(current, owner) {
+  return current?.supervisorPid === owner.supervisorPid
+    && current?.startedAt === owner.startedAt && current?.root === owner.root;
+}

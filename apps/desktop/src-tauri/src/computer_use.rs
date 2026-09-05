@@ -74,7 +74,7 @@ impl ComputerUseStatus {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct DriverMcpLaunch {
     command: String,
@@ -95,7 +95,6 @@ struct DriverStartResult {
 pub struct ComputerUseService {
     host: Arc<dyn HostBridge>,
     settings: Arc<RwLock<ComputerUseSettings>>,
-    launch: Mutex<Option<DriverMcpLaunch>>,
     gateway: Arc<ComputerGateway>,
 }
 
@@ -105,11 +104,10 @@ impl ComputerUseService {
         settings: ComputerUseSettings,
     ) -> Result<Arc<Self>, String> {
         let settings = Arc::new(RwLock::new(settings));
-        let gateway = ComputerGateway::start(settings.clone()).await?;
+        let gateway = ComputerGateway::start(settings.clone(), host.clone()).await?;
         Ok(Arc::new(Self {
             host,
             settings,
-            launch: Mutex::new(None),
             gateway,
         }))
     }
@@ -127,7 +125,6 @@ impl ComputerUseService {
     ) -> Result<ComputerUseSettings, String> {
         settings.normalize();
         self.gateway.revoke_all().await;
-        *self.launch.lock().await = None;
         let _ = self.host.request("computer.stop", Value::Null).await;
         *self
             .settings
@@ -185,9 +182,6 @@ impl ComputerUseService {
     }
 
     async fn ensure_launch(&self) -> Result<Option<DriverMcpLaunch>, String> {
-        if let Some(launch) = self.launch.lock().await.clone() {
-            return Ok(Some(launch));
-        }
         let settings = self.settings();
         if !settings.enabled {
             return Ok(None);
@@ -218,7 +212,6 @@ impl ComputerUseService {
         let launch = result
             .mcp
             .ok_or_else(|| "Cua started without an MCP launch descriptor".to_string())?;
-        *self.launch.lock().await = Some(launch.clone());
         Ok(Some(launch))
     }
 
@@ -248,7 +241,6 @@ impl ComputerUseService {
 
     pub async fn shutdown(&self) {
         self.gateway.revoke_all().await;
-        *self.launch.lock().await = None;
         let _ = self.host.request("computer.stop", Value::Null).await;
     }
 }
@@ -300,6 +292,8 @@ pub async fn computer_use_test(state: Arc<AppState>) -> Result<ComputerUseTestRe
 }
 
 struct ComputerGateway {
+    host: Arc<dyn HostBridge>,
+    settings: Arc<RwLock<ComputerUseSettings>>,
     endpoint: String,
     sessions: Arc<Mutex<HashMap<String, GatewaySession>>>,
     cancellation: CancellationToken,
@@ -319,7 +313,7 @@ struct GatewayState {
 }
 
 impl ComputerGateway {
-    async fn start(settings: Arc<RwLock<ComputerUseSettings>>) -> Result<Arc<Self>, String> {
+    async fn start(settings: Arc<RwLock<ComputerUseSettings>>, host: Arc<dyn HostBridge>) -> Result<Arc<Self>, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|error| format!("Could not bind Computer Use gateway: {error}"))?;
@@ -330,7 +324,7 @@ impl ComputerGateway {
             .collect::<HashSet<_>>();
         let state = GatewayState {
             sessions: sessions.clone(),
-            settings,
+            settings: settings.clone(),
             allowed_hosts: allowed_hosts.clone(),
         };
         let cancellation = CancellationToken::new();
@@ -347,6 +341,7 @@ impl ComputerGateway {
             }
         });
         Ok(Arc::new(Self {
+            host, settings,
             endpoint: format!("http://{address}{MCP_PATH}"),
             sessions,
             cancellation,
@@ -380,7 +375,7 @@ impl ComputerGateway {
             GatewaySession {
                 provider_instance_id,
                 thread_id,
-                process: Arc::new(Mutex::new(CuaMcpProcess::new(launch))),
+                process: Arc::new(Mutex::new(CuaMcpProcess::new(launch, self.host.clone(), self.settings.clone()))),
             },
         );
         HostToolAccess::new("maxx_computer", self.endpoint.clone(), token)
@@ -625,6 +620,10 @@ fn requests_existing_browser_profile(name: &str, arguments: &Value) -> bool {
 }
 
 struct CuaMcpProcess {
+    host: Arc<dyn HostBridge>,
+    settings: Arc<RwLock<ComputerUseSettings>>,
+    initialize: Option<Value>,
+    initialized: bool,
     launch: DriverMcpLaunch,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
@@ -632,8 +631,9 @@ struct CuaMcpProcess {
 }
 
 impl CuaMcpProcess {
-    fn new(launch: DriverMcpLaunch) -> Self {
+    fn new(launch: DriverMcpLaunch, host: Arc<dyn HostBridge>, settings: Arc<RwLock<ComputerUseSettings>>) -> Self {
         Self {
+            host, settings, initialize: None, initialized: false,
             launch,
             child: None,
             stdin: None,
@@ -641,10 +641,22 @@ impl CuaMcpProcess {
         }
     }
 
-    async fn ensure_started(&mut self) -> Result<(), String> {
-        if self.child.is_some() {
-            return Ok(());
-        }
+    async fn reset(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+        if let Some(mut child) = self.child.take() { let _ = child.kill().await; let _ = child.wait().await; }
+    }
+
+    async fn ensure_started(&mut self) -> Result<bool, String> {
+        let settings = self.settings.read().expect("computer settings poisoned").clone();
+        if !settings.enabled { return Err("Computer Use is disabled".into()); }
+        let value = self.host.request("computer.start", json!({"settings": settings})).await.map_err(|error| error.to_string())?;
+        let result: DriverStartResult = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let launch = result.mcp.filter(|_| result.ready).ok_or("Computer Use is unavailable")?;
+        let alive = match self.child.as_mut() { Some(child) => child.try_wait().map_err(|error| error.to_string())?.is_none(), None => false };
+        if alive && self.launch == launch { return Ok(false); }
+        self.reset().await;
+        self.launch = launch;
         let mut command = Command::new(&self.launch.command);
         command
             .args(&self.launch.args)
@@ -659,11 +671,29 @@ impl CuaMcpProcess {
         self.stdin = child.stdin.take();
         self.stdout = child.stdout.take().map(BufReader::new);
         self.child = Some(child);
-        Ok(())
+        Ok(true)
     }
 
     async fn forward(&mut self, message: Value) -> Result<Option<Value>, String> {
-        self.ensure_started().await?;
+        let result = self.forward_session(message).await;
+        if result.is_err() { self.reset().await; }
+        result
+    }
+
+    async fn forward_session(&mut self, message: Value) -> Result<Option<Value>, String> {
+        let restarted = self.ensure_started().await?;
+        let method = message.get("method").and_then(Value::as_str);
+        if restarted && method != Some("initialize") {
+            if let Some(initialize) = self.initialize.clone() { self.forward_raw(initialize).await?; }
+            if self.initialized { self.forward_raw(json!({"jsonrpc":"2.0", "method":"notifications/initialized"})).await?; }
+        }
+        let result = self.forward_raw(message.clone()).await?;
+        if method == Some("initialize") { self.initialize = Some(message); }
+        else if method == Some("notifications/initialized") { self.initialized = true; }
+        Ok(result)
+    }
+
+    async fn forward_raw(&mut self, message: Value) -> Result<Option<Value>, String> {
         let mut serialized = serde_json::to_vec(&message).map_err(|error| error.to_string())?;
         serialized.push(b'\n');
         self.stdin
@@ -834,5 +864,63 @@ mod tests {
             "get_browser_state",
             &json!({ "pid": 42 })
         ));
+    }
+}
+
+#[cfg(test)]
+mod recovery_regressions {
+    use super::*;
+    struct Host;
+    #[async_trait::async_trait]
+    impl HostBridge for Host {
+        async fn request(&self, _: &str, _: Value) -> Result<Value, crate::browser_runtime::BrowserRuntimeError> {
+            Ok(json!({"ready":true, "status":{"supported":true,"enabled":true,"running":true,"permissions":{"accessibility":true,"screenRecording":true}},
+                "mcp":{"command":"/usr/bin/python3", "args":["-u", "-c", "import sys,json; initialized=False\nfor line in sys.stdin:\n m=json.loads(line)\n if m.get('method')=='crash':sys.exit(0)\n if m.get('method')=='initialize':initialized=True\n if 'id' in m:print(json.dumps({'id':m['id'],'result':{'initialized':initialized}}),flush=True)"]}}))
+        }
+    }
+    #[tokio::test]
+    async fn deleting_idle_chat_revokes_its_computer_token() {
+        use maxx_core::persist::{ChatThread, ChatProject, WorkspaceDocument, WorkspacePersistence};
+        use crate::browser_runtime::{BrowserRuntime, FakeBrowserEngine};
+        struct Events;
+        impl crate::events::EventSink for Events { fn emit_value(&self, _: &str, _: Value) {} }
+        let root = std::env::temp_dir().join(format!("maxx-idle-computer-{}", Uuid::new_v4()));
+        let browser = BrowserRuntime::start(Arc::new(FakeBrowserEngine::default()), root.join("browser")).await.unwrap();
+        let thread = ChatThread::new("idle".into(), ChatProvider::Claude, "Default".into());
+        let thread_id = thread.id;
+        let instance_id = thread.instance_id();
+        let project_id = Uuid::new_v4();
+        let mut document = WorkspaceDocument::default();
+        document.projects.push(ChatProject { id: project_id, folder_path: root.to_string_lossy().into(), threads: vec![thread] });
+        let app = Arc::new(AppState::from_document(document, WorkspacePersistence::new(root.join("workspace.json")), browser.clone(), Arc::new(Events)));
+        let mut settings = ComputerUseSettings::default(); settings.enabled = true;
+        let computer = ComputerUseService::start(Arc::new(Host), settings).await.unwrap();
+        app.runtime.set_computer_use_service(computer.clone());
+        let access = computer.access_for(ChatProvider::Claude, instance_id, thread_id).await.unwrap().unwrap();
+        let client = reqwest::Client::new();
+        assert_eq!(client.post(&access.endpoint).bearer_auth(&access.bearer_token)
+            .json(&json!({"id":1,"method":"initialize"})).send().await.unwrap().status(), StatusCode::OK);
+        assert!(app.runtime.active_turns().await.is_empty());
+        crate::commands::remove_thread(app.clone(), project_id, thread_id).await.unwrap();
+        assert!(computer.gateway.sessions.lock().await.is_empty());
+        assert_eq!(client.post(&access.endpoint).bearer_auth(&access.bearer_token)
+            .json(&json!({"id":2,"method":"tools/list"})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        app.runtime.shutdown().await;
+        browser.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn dead_mcp_child_restarts_and_restores_initialization() {
+        let host: Arc<dyn HostBridge> = Arc::new(Host);
+        let descriptor: DriverStartResult = serde_json::from_value(host.request("computer.start", Value::Null).await.unwrap()).unwrap();
+        let mut settings = ComputerUseSettings::default(); settings.enabled = true;
+        let mut process = CuaMcpProcess::new(descriptor.mcp.unwrap(), host, Arc::new(RwLock::new(settings)));
+        process.forward(json!({"id":1,"method":"initialize"})).await.unwrap();
+        assert!(process.forward(json!({"id":2,"method":"crash"})).await.is_err());
+        assert!(process.child.is_none());
+        let response = process.forward(json!({"id":3,"method":"tools/list"})).await.unwrap().unwrap();
+        assert_eq!(response["result"]["initialized"], true);
+        process.reset().await;
     }
 }

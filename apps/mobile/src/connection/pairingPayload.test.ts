@@ -45,3 +45,9 @@ describe("mobile pairing payload", () => {
     expect(() => parseEndpoint("8.8.8.8:7422")).toThrow(/Tailscale/u);
   });
 });
+
+it("rejects control characters and malformed protected-looking addresses", () => {
+  for (const address of ["203.0.113.10\0.ts.net:7422", "host\n.ts.net", "a..ts.net", "-a.ts.net", "127.999.1.1", "fd7a:115c:a1e0:garbage", "host.ts.net:0x1234"]) {
+    expect(() => parseEndpoint(address)).toThrow();
+  }
+});

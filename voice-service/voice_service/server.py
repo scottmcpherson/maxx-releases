@@ -10,6 +10,8 @@ import itertools
 import ipaddress
 import logging
 import re
+import socket
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterable, Optional, Tuple
@@ -324,7 +326,41 @@ class _RequestHandler(BaseHTTPRequestHandler):
             {"error": {"message": exc.message, "type": exc.code, "code": exc.code}},
         )
 
+    def handle(self) -> None:
+        # Closing the socket at an absolute deadline also interrupts buffered
+        # reads that can otherwise be kept alive by a trickle of bytes.
+        def expire() -> None:
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self._deadline_expire = expire
+        self._request_timer = threading.Timer(self.server.request_timeout, expire)
+        self._request_timer.daemon = True
+        self._request_timer.start()
+        self.connection.settimeout(self.server.request_timeout)
+        try:
+            super().handle()
+        finally:
+            self._request_timer.cancel()
+            timer = getattr(self, "_websocket_timer", None)
+            if timer is not None:
+                timer.cancel()
+
+    def _admit_native_request(self) -> bool:
+        hosts = self.headers.get_all("Host", [])
+        if self.headers.get_all("Origin") is not None or len(hosts) != 1 or not self.server.accepts_host(hosts[0], self.connection.getsockname()[0]):
+            self.close_connection = True
+            self._error(ServiceError(403, "Only native clients using the configured host are allowed", "request_origin_denied"))
+            return False
+        if self.headers.get_all("Transfer-Encoding") is not None or len(self.headers.get_all("Content-Length", [])) > 1:
+            self.close_connection = True
+            self._error(ServiceError(400, "Ambiguous request framing", "invalid_request"))
+            return False
+        return True
+
     def do_GET(self) -> None:
+        if not self._admit_native_request(): return
         parsed = urlsplit(self.path)
         if parsed.path == "/v1/audio/transcriptions/stream":
             if self._is_websocket_upgrade():
@@ -346,6 +382,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": {"message": "route not found", "type": "not_found", "code": "not_found"}})
 
     def do_POST(self) -> None:
+        if not self._admit_native_request(): return
         if self.path == "/v1/audio/transcriptions":
             self._handle_transcription_batch()
             return
@@ -402,6 +439,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         try:
             model, language = _parse_transcription_query(query)
             cancellation = CancellationToken()
+            self._validate_websocket_handshake()
             session = self.service.start_transcription_session(model, language, cancellation)
             self._websocket_handshake()
             # The HTTP request is complete after the upgrade; the WebSocket
@@ -433,7 +471,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         assert cancellation is not None
         assert session is not None
-        self.connection.settimeout(60.0)
+        self._request_timer.cancel()
+        self._websocket_timer = threading.Timer(self.server.websocket_timeout, self._deadline_expire)
+        self._websocket_timer.daemon = True
+        self._websocket_timer.start()
+        self.connection.settimeout(min(60.0, self.server.websocket_timeout))
         self._last_transcription_sequence = 0
         frame_count = 0
         audio_bytes = 0
@@ -562,7 +604,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         reason_bytes = reason.encode("utf-8")[:123].decode("utf-8", "ignore").encode("utf-8")
         write_frame(self.wfile, 8, code.to_bytes(2, "big") + reason_bytes)
 
-    def _websocket_handshake(self) -> None:
+    def _validate_websocket_handshake(self) -> str:
         if self.headers.get("Sec-WebSocket-Version") != "13":
             raise ServiceError(426, "Sec-WebSocket-Version 13 is required", "handshake_invalid")
         key = self.headers.get("Sec-WebSocket-Key", "")
@@ -572,6 +614,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
             raise ServiceError(400, "Sec-WebSocket-Key is invalid", "handshake_invalid") from exc
         if len(decoded) != 16:
             raise ServiceError(400, "Sec-WebSocket-Key is invalid", "handshake_invalid")
+        return key
+
+    def _websocket_handshake(self) -> None:
+        key = self._validate_websocket_handshake()
         accept = base64.b64encode(
             hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
         ).decode("ascii")
@@ -597,9 +643,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if not chunk:
                 raise ServiceError(400, "request body is truncated", "invalid_request")
             chunks.extend(chunk)
+        self._request_timer.cancel()
         return bytes(chunks)
 
     def _read_json(self) -> Any:
+        if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+            raise ServiceError(415, "Content-Type must be application/json", "unsupported_media_type")
         try:
             raw = self._read_body(MAX_REQUEST_BYTES)
             payload = json.loads(raw.decode("utf-8"))
@@ -687,7 +736,8 @@ class VoiceHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(
-        self, address: Tuple[str, int], service: VoiceService, allow_remote_without_auth: bool = False
+        self, address: Tuple[str, int], service: VoiceService, allow_remote_without_auth: bool = False,
+        max_connections: int = 16, request_timeout: float = 30.0, websocket_timeout: float = 300.0,
     ) -> None:
         host = address[0]
         if not _is_loopback_host(host) and not allow_remote_without_auth:
@@ -700,6 +750,11 @@ class VoiceHTTPServer(ThreadingHTTPServer):
                 "UNAUTHENTICATED VOICE SERVICE BIND on %s; audio and transcription endpoints are exposed",
                 host,
             )
+        if max_connections < 1 or request_timeout <= 0 or websocket_timeout <= 0:
+            raise ValueError("connection limits and deadlines must be positive")
+        self._connection_slots = threading.BoundedSemaphore(max_connections)
+        self.request_timeout = request_timeout
+        self.websocket_timeout = websocket_timeout
         self.service = service
 
         class Handler(_RequestHandler):
@@ -707,6 +762,47 @@ class VoiceHTTPServer(ThreadingHTTPServer):
 
         Handler.service = service
         super().__init__(address, Handler)
+        port = self.server_address[1]
+        self.remote_mode = not _is_loopback_host(host)
+        self.allowed_hosts = {"localhost", "127.0.0.1", "[::1]", "localhost:%d" % port,
+                              "127.0.0.1:%d" % port, "[::1]:%d" % port}
+
+    def accepts_host(self, authority: str, local_address: str) -> bool:
+        if not self.remote_mode:
+            return authority.lower() in self.allowed_hosts
+        # Explicit remote mode supports native clients using any listening
+        # interface or DNS name. Origin rejection still applies to every request.
+        if not authority or re.search(r"[\s\x00-\x1f\x7f/@?#]", authority):
+            return False
+        try:
+            parsed = urlsplit("//" + authority)
+            if parsed.port != self.server_address[1] or not parsed.hostname:
+                return False
+            try:
+                return ipaddress.ip_address(parsed.hostname) == ipaddress.ip_address(local_address)
+            except ValueError:
+                return len(parsed.hostname) <= 253 and all(
+                    re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                    for label in parsed.hostname.rstrip(".").split(".")
+                )
+        except ValueError:
+            return False
+
+    def process_request(self, request, client_address) -> None:
+        if not self._connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
 
 
 def serve(

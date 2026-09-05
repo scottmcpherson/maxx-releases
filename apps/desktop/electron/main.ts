@@ -18,6 +18,7 @@ import {
   shell,
   systemPreferences,
   Tray,
+  webContents,
 } from "electron";
 import { BrowserManager } from "./browser-manager.js";
 import { buildInstanceSettings } from "./build-instance.js";
@@ -1370,19 +1371,32 @@ async function runBrowserSmoke(): Promise<void> {
       { selector: picked.selector, index: 1, instruction: "update" },
       { selector: "#status", index: 2, instruction: "verify status" },
     ]);
-    const hoveredInstruction = await run({
-      operation: "evaluate",
-      tabId,
-      expression: `(() => { const element=document.querySelector(${JSON.stringify(picked.selector)}); if(!element)return "missing"; const rect=element.getBoundingClientRect(); dispatchEvent(new MouseEvent("mousemove",{clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2,bubbles:true})); return globalThis.__maxxAnnotation?.hoveredInstruction ?? ""; })()`,
-    });
-    if (hoveredInstruction.value !== "update") throw new Error("Annotation marker hover did not reveal its instruction");
-    const selectedBeforeReload = await run({ operation: "evaluate", tabId, expression: "globalThis.__maxxAnnotation?.selectionList?.length ?? 0" });
-    if (selectedBeforeReload.value !== 2) throw new Error("Annotation overlay did not receive the composer selections");
+    // Test-only inspection follows the overlay into its isolated world.
+    const annotationContents = webContents.getAllWebContents().find((contents) => contents.getURL() === fixtureURL);
+    if (!annotationContents) throw new Error("Annotation fixture contents disappeared");
+    const inspectAnnotation = async (expression: string): Promise<unknown> => {
+      const tree = await annotationContents.debugger.sendCommand("Page.getFrameTree") as { frameTree: { frame: { id: string } } };
+      const world = await annotationContents.debugger.sendCommand("Page.createIsolatedWorld", {
+        frameId: tree.frameTree.frame.id, worldName: "maxx-annotation",
+      }) as { executionContextId: number };
+      const result = await annotationContents.debugger.sendCommand("Runtime.evaluate", {
+        expression, contextId: world.executionContextId, returnByValue: true,
+      }) as { result: { value?: unknown }; exceptionDetails?: unknown };
+      if (result.exceptionDetails) throw new Error("Annotation fixture inspection failed");
+      return result.result.value;
+    };
+    const hoveredInstruction = await inspectAnnotation(`(() => { const element=document.querySelector(${JSON.stringify(picked.selector)}); if(!element)return "missing"; const rect=element.getBoundingClientRect(); dispatchEvent(new MouseEvent("mousemove",{clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2,bubbles:true})); return globalThis.__maxxAnnotation?.hoveredInstruction ?? ""; })()`);
+    if (hoveredInstruction !== "update") throw new Error("Annotation marker hover did not reveal its instruction");
+    const selectedBeforeReload = await inspectAnnotation("globalThis.__maxxAnnotation?.selectionList?.length ?? 0");
+    if (selectedBeforeReload !== 2) throw new Error("Annotation overlay did not receive the composer selections");
     markStage("annotation reload persistence");
     await run({ operation: "reload", tabId });
-    await run({ operation: "wait", tabId, condition: "globalThis.__maxxAnnotation?.selectionList?.length === 2", timeoutMs: 15_000 });
-    const selectedAfterReload = await run({ operation: "evaluate", tabId, expression: "globalThis.__maxxAnnotation?.selectionList?.length ?? 0" });
-    if (selectedAfterReload.value !== 2) throw new Error("Annotation overlay selections were lost on reload");
+    const annotationDeadline = Date.now() + 15_000;
+    while (await inspectAnnotation("globalThis.__maxxAnnotation?.selectionList?.length ?? 0") !== 2) {
+      if (Date.now() >= annotationDeadline) throw new Error("Annotation overlay selections were lost on reload");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const selectedAfterReload = await inspectAnnotation("globalThis.__maxxAnnotation?.selectionList?.length ?? 0");
     await manager.setAnnotationMode(tabId, false);
     markStage("parallel hidden-tab browser work");
     const secondTabId = randomUUID();
@@ -1485,7 +1499,7 @@ async function runBrowserSmoke(): Promise<void> {
     );
     const tabLifecycleRecovered = replacement.tabId === replacementTabId;
     if (!tabLifecycleRecovered) throw new Error("browser did not recover after the final tab closed during annotation cleanup");
-    diagnosticStdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction: hoveredInstruction.value, selectedBeforeReload: selectedBeforeReload.value, selectedAfterReload: selectedAfterReload.value }, parallelHiddenTabs, hiddenBrowserSurface, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
+    diagnosticStdout.write(`MAXX_BROWSER_SMOKE ${JSON.stringify({ ok: true, tabId, observed, firstOpenScreenshotBytes, keyboard: { enterSubmission: true, radioNavigation: true }, trustedClick: true, annotations: { emitted: annotationEvents.length, hoveredInstruction, selectedBeforeReload: selectedBeforeReload, selectedAfterReload: selectedAfterReload }, parallelHiddenTabs, hiddenBrowserSurface, screenshotBytes: bytes, persistedBefore, tabLifecycleRecovered, errors })}\n`);
   } catch (error) {
     const detail = error instanceof Error ? error.stack ?? error.message : String(error);
     throw new Error(`${stage}: ${detail}`);

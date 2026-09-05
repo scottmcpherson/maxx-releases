@@ -643,19 +643,20 @@ impl AutomationStore {
         self.with_transaction(|tx| {
             let mut statement = tx.prepare(
                 "SELECT id FROM schedules
-                 WHERE status='active' AND (
-                    (next_run_ms IS NOT NULL AND next_run_ms <= ?)
-                    OR EXISTS (
+                 WHERE (status='active' AND next_run_ms IS NOT NULL AND next_run_ms <= ?
+                    AND (allow_overlap=1 OR NOT EXISTS (
+                        SELECT 1 FROM schedule_runs live WHERE live.schedule_id=schedules.id
+                        AND live.status IN ('claimed', 'running') AND live.lease_until_ms > ?
+                    ))) OR EXISTS (
                         SELECT 1 FROM schedule_runs expired
                         WHERE expired.schedule_id = schedules.id
                           AND expired.status IN ('claimed', 'running')
                           AND COALESCE(expired.lease_until_ms, 0) <= ?
                     )
-                 )
                  ORDER BY COALESCE(next_run_ms, 9223372036854775807), id LIMIT ?",
             )?;
             let ids: Vec<ScheduleId> = statement
-                .query_map(params![now_ms, now_ms, limit as i64], |row| {
+                .query_map(params![now_ms, now_ms, now_ms, limit as i64], |row| {
                     let id: String = row.get(0)?;
                     Uuid::parse_str(&id).map_err(|error| {
                         rusqlite::Error::FromSqlConversionFailure(
@@ -1305,6 +1306,31 @@ mod tests {
             timezone: "America/New_York".into(),
             allow_overlap: false,
         }
+    }
+
+    #[test]
+    fn paused_manual_run_is_recovered_without_resuming_its_schedule() {
+        let store = AutomationStore::open_in_memory().unwrap();
+        let schedule = store.create_schedule(interval_request(1000), 1000).unwrap();
+        store.pause_schedule(schedule.id, 1001).unwrap();
+        let first = store.claim_now(schedule.id, 2000, "old", 1000).unwrap();
+        let recovered = store.claim_due(3001, "new", 1000, 1).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].run.id, first.run.id);
+        assert_eq!(recovered[0].run.attempt, 2);
+        assert!(recovered[0].run.manual);
+        assert_eq!(recovered[0].schedule.status, ScheduleStatus::Paused);
+    }
+
+    #[test]
+    fn live_overdue_schedules_do_not_starve_later_due_work() {
+        let store = AutomationStore::open_in_memory().unwrap();
+        for _ in 0..8 { store.create_schedule(interval_request(1000), 1000).unwrap(); }
+        assert_eq!(store.claim_due(1000, "busy", 200_000, 8).unwrap().len(), 8);
+        let later = store.create_schedule(interval_request(70_000), 1000).unwrap();
+        let claims = store.claim_due(80_000, "free", 1000, 8).unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].schedule.id, later.id);
     }
 
     #[test]

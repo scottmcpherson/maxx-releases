@@ -1,3 +1,4 @@
+import { isProtectedSocketAddress } from "./pairingPayload";
 import { Buffer } from "buffer";
 import * as Crypto from "expo-crypto";
 import TcpSocket from "react-native-tcp-socket";
@@ -100,6 +101,10 @@ export class MaxxHostClient {
       const socket = TcpSocket.createConnection(
         { host: endpoint.host, port: endpoint.port, connectTimeout: HANDSHAKE_TIMEOUT_MS },
         () => {
+          if (!socket.remoteAddress || !isProtectedSocketAddress(socket.remoteAddress)) {
+            onError(new Error("The connected address is outside Tailscale or loopback."));
+            return;
+          }
           socket.write(`${JSON.stringify({
             type: "hello",
             protocol: { name: "maxx-environment", version: MAXX_PROTOCOL_VERSION },

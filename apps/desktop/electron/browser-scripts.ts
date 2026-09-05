@@ -157,9 +157,9 @@ export function annotationInstallScript(token: string): string {
     editor.style.width=width+"px"; editor.style.left=left+"px"; editor.style.top=top+"px";
   };
   const openEditor = (element) => { state.pending={element,metadata:metadataFor(element)}; hover.style.display="none"; hideTooltip(); positionEditor(); editor.style.display="flex"; input.focus(); };
-  const commit = () => { const instruction=input.value.trim(); if(!state.pending||!instruction)return; const metadata=state.pending.metadata; closeEditor(); emit({selected:true,instruction,...metadata}); };
+  const commit = (event) => { if(!event.isTrusted)return; const instruction=input.value.trim(); if(!state.pending||!instruction)return; const metadata=state.pending.metadata; closeEditor(); emit({selected:true,instruction,...metadata}); };
   input.addEventListener("input", () => { const enabled=Boolean(input.value.trim()); confirm.disabled=!enabled; confirm.style.opacity=enabled?"1":".45"; });
-  input.addEventListener("keydown", (event) => { if(event.key==="Enter"){event.preventDefault();commit();} });
+  input.addEventListener("keydown", (event) => { if(event.key==="Enter"){event.preventDefault();commit(event);} });
   confirm.addEventListener("click", commit);
   const render = () => {
     clearMarkers();
@@ -197,8 +197,8 @@ export function annotationInstallScript(token: string): string {
     if (hasPointerPosition) return elementAtPoint(event.clientX,event.clientY) || target;
     return target;
   };
-  const click = (event) => { const el=clickTarget(event); if(!el)return; event.preventDefault(); event.stopImmediatePropagation(); const metadata=metadataFor(el); const selected=state.selectionList.some((item)=>item.selector===metadata.selector); if(selected)emit({selected:false,instruction:"",...metadata}); else openEditor(el); };
-  const keydown = (event) => { if(event.key!=="Escape")return; event.preventDefault(); event.stopImmediatePropagation(); if(state.pending){closeEditor();return;} emit({cancel:true}); };
+  const click = (event) => { if(!event.isTrusted)return; const el=clickTarget(event); if(!el)return; event.preventDefault(); event.stopImmediatePropagation(); const metadata=metadataFor(el); const selected=state.selectionList.some((item)=>item.selector===metadata.selector); if(selected)emit({selected:false,instruction:"",...metadata}); else openEditor(el); };
+  const keydown = (event) => { if(!event.isTrusted)return; if(event.key!=="Escape")return; event.preventDefault(); event.stopImmediatePropagation(); if(state.pending){closeEditor();return;} emit({cancel:true}); };
   let frame = 0;
   const reposition = () => { cancelAnimationFrame(frame); frame=requestAnimationFrame(() => { render(); positionEditor(); }); };
   state.dispose = () => { cancelAnimationFrame(frame); removeEventListener("mousemove", move, true); removeEventListener("mouseout", leave, true); removeEventListener("click", click, true); removeEventListener("keydown", keydown, true); removeEventListener("scroll", reposition, true); removeEventListener("resize", reposition, true); root.remove(); delete globalThis.__maxxAnnotation; };

@@ -846,27 +846,19 @@ impl AutomationService {
         }
         self.changed(schedule_id, "run_started");
         let heartbeat_stop = CancellationToken::new();
+        let lease_lost = CancellationToken::new();
         let heartbeat = {
             let store = self.store.clone();
             let owner = self.owner.clone();
             let stop = heartbeat_stop.clone();
-            tokio::spawn(async move {
-                let mut interval =
-                    tokio::time::interval(Duration::from_secs(RUN_HEARTBEAT_SECONDS));
-                interval.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        _ = interval.tick() => {
-                            if store.renew_lease(run_id, &owner, attempt, now_ms(), RUN_LEASE_MS).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })
+            let lost = lease_lost.clone();
+            tokio::spawn(maintain_run_lease(
+                move || store.renew_lease(run_id, &owner, attempt, now_ms(), RUN_LEASE_MS).map(|_| ()),
+                Duration::from_millis(RUN_LEASE_MS as u64),
+                Duration::from_secs(RUN_HEARTBEAT_SECONDS), stop, lost,
+            ))
         };
-        let outcome = self.execute_action(&claimed.schedule).await;
+        let outcome = self.execute_action(&claimed.schedule, lease_lost.clone()).await;
         heartbeat_stop.cancel();
         let _ = heartbeat.await;
         let outcome = match outcome {
@@ -886,7 +878,8 @@ impl AutomationService {
         self.changed(schedule_id, "run_finished");
     }
 
-    async fn execute_action(&self, schedule: &Schedule) -> Result<ActionOutcome, String> {
+    async fn execute_action(&self, schedule: &Schedule, lease_lost: CancellationToken) -> Result<ActionOutcome, String> {
+        if lease_lost.is_cancelled() { return Err("Automation lease was lost".into()); }
         match &schedule.action {
             ScheduleAction::Notification { message } => {
                 let title = schedule.name.as_deref().unwrap_or("Maxx reminder");
@@ -941,6 +934,7 @@ impl AutomationService {
                     project_id,
                     thread_id,
                     prompt.clone(),
+                    lease_lost,
                 )
                 .await
                 {
@@ -1170,5 +1164,59 @@ mod tests {
             mutations_allowed: source.mutations_allowed,
         };
         assert_ne!(key("one"), key("two"));
+    }
+}
+
+async fn maintain_run_lease(
+    mut renew: impl FnMut() -> Result<(), crate::automation::StoreError>,
+    lease: Duration, interval: Duration,
+    stop: CancellationToken, lost: CancellationToken,
+) {
+    let mut expires = tokio::time::Instant::now() + lease;
+    let mut delay = interval;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        match renew() {
+            Ok(()) => { expires = tokio::time::Instant::now() + lease; delay = interval; }
+            Err(crate::automation::StoreError::LeaseNotOwned(_) | crate::automation::StoreError::RunNotFound(_)) => {
+                lost.cancel(); return;
+            }
+            Err(error) => {
+                log::warn!("automation heartbeat failed: {error}");
+                // Leave time for the provider's cancellation fallback before expiry.
+                if tokio::time::Instant::now() + interval >= expires { lost.cancel(); return; }
+                delay = interval.min(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lease_regressions {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn transient_renewal_retries_and_lost_ownership_cancels() {
+        let calls = Arc::new(AtomicUsize::new(0)); let seen = calls.clone();
+        let lost = CancellationToken::new(); let stop = CancellationToken::new();
+        maintain_run_lease(move || {
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(crate::automation::StoreError::Database(rusqlite::Error::InvalidQuery)),
+                1 => Ok(()),
+                _ => Err(crate::automation::StoreError::LeaseNotOwned(Uuid::nil())),
+            }
+        }, Duration::from_millis(100), Duration::from_millis(5), stop, lost.clone()).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3); assert!(lost.is_cancelled());
+    }
+    #[tokio::test]
+    async fn repeated_database_errors_cancel_before_expiry() {
+        let lost = CancellationToken::new();
+        maintain_run_lease(|| Err(crate::automation::StoreError::Database(rusqlite::Error::InvalidQuery)),
+            Duration::from_millis(30), Duration::from_millis(10), CancellationToken::new(), lost.clone()).await;
+        assert!(lost.is_cancelled());
     }
 }

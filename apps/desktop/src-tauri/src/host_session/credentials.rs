@@ -10,7 +10,13 @@ pub trait CredentialStore: Send + Sync {
     fn remove(&self, host_id: &str) -> Result<(), String>;
 }
 
-pub struct KeychainCredentialStore;
+pub struct KeychainCredentialStore { service: String }
+
+impl KeychainCredentialStore {
+    pub fn new(local_host_id: &str) -> Self {
+        Self { service: format!("{KEYCHAIN_SERVICE}.{local_host_id}") }
+    }
+}
 
 #[cfg(target_os = "macos")]
 impl CredentialStore for KeychainCredentialStore {
@@ -18,7 +24,7 @@ impl CredentialStore for KeychainCredentialStore {
         use security_framework::os::macos::keychain::SecKeychain;
         let keychain = SecKeychain::default()
             .map_err(|error| format!("Could not open the login Keychain: {error}"))?;
-        match keychain.find_generic_password(KEYCHAIN_SERVICE, host_id) {
+        match keychain.find_generic_password(&self.service, host_id) {
             Ok((password, _)) => String::from_utf8(password.as_ref().to_vec())
                 .map(Some)
                 .map_err(|_| "The stored Maxx host credential is invalid".to_string()),
@@ -31,7 +37,7 @@ impl CredentialStore for KeychainCredentialStore {
         use security_framework::os::macos::keychain::SecKeychain;
         SecKeychain::default()
             .and_then(|keychain| {
-                keychain.set_generic_password(KEYCHAIN_SERVICE, host_id, credential.as_bytes())
+                keychain.set_generic_password(&self.service, host_id, credential.as_bytes())
             })
             .map_err(|error| {
                 format!("Could not save the Maxx host credential in Keychain: {error}")
@@ -42,7 +48,7 @@ impl CredentialStore for KeychainCredentialStore {
         use security_framework::os::macos::keychain::SecKeychain;
         let keychain = SecKeychain::default()
             .map_err(|error| format!("Could not open the login Keychain: {error}"))?;
-        match keychain.find_generic_password(KEYCHAIN_SERVICE, host_id) {
+        match keychain.find_generic_password(&self.service, host_id) {
             Ok((_, item)) => {
                 item.delete();
                 Ok(())
@@ -99,5 +105,18 @@ impl CredentialStore for MemoryCredentialStore {
                 values.remove(host_id);
             })
             .map_err(|_| "Credential test store is unavailable".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_identities_own_distinct_stable_credential_slots() {
+        let production = KeychainCredentialStore::new("production-id");
+        let preview = KeychainCredentialStore::new("preview-id");
+        assert_ne!(production.service, preview.service);
+        assert_eq!(preview.service, KeychainCredentialStore::new("preview-id").service);
+        assert_ne!(production.service, KEYCHAIN_SERVICE);
     }
 }

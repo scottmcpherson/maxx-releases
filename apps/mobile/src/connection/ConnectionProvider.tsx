@@ -76,6 +76,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
   const [client, setClient] = useState<MaxxHostClient | null>(null);
   const clientRef = useRef<MaxxHostClient | null>(null);
   const reconnectingRef = useRef(false);
+  const connectionGeneration = useRef(0);
+  const allowReconnect = useRef(true);
+  const storageQueue = useRef<Promise<void>>(Promise.resolve());
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -153,6 +156,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       reconcileTimersRef.current.set(key, timer);
     };
     nextClient.onEvent((event) => {
+      if (clientRef.current !== nextClient) return;
       if (event.event === "voice://event") return;
       if (event.event === "workspace://catalog-changed") {
         scheduleRefresh(0, true);
@@ -235,8 +239,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     credential: string,
     reason: ReconnectReason,
   ) => {
-    if (reconnectingRef.current) return;
+    if (reconnectingRef.current || !allowReconnect.current) return;
     reconnectingRef.current = true;
+    const generation = ++connectionGeneration.current;
     if (shouldShowReconnectProgress(reason)) {
       setState({ status: "connecting", profile });
     }
@@ -248,6 +253,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         clientId: identity,
         clientName: Device.deviceName || "iPhone",
       });
+      if (generation !== connectionGeneration.current) { result.client.close(); return; }
       if (result.hostId !== profile.hostId) {
         result.client.close();
         throw new Error("The saved address now belongs to a different Maxx host.");
@@ -258,6 +264,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       }
       await installClient(result.client, { ...profile, hostName: result.hostName });
     } catch (error) {
+      if (generation !== connectionGeneration.current) return;
       setClient(null);
       setState({
         status: "disconnected",
@@ -266,14 +273,15 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         automaticRetry: shouldAutomaticallyReconnect(error),
       });
     } finally {
-      reconnectingRef.current = false;
+      if (generation === connectionGeneration.current) reconnectingRef.current = false;
     }
   }, [installClient]);
 
   useEffect(() => {
     let cancelled = false;
+    const generation = connectionGeneration.current;
     void loadSavedConnection().then((saved) => {
-      if (cancelled) return;
+      if (cancelled || generation !== connectionGeneration.current) return;
       if (!saved) {
         setState({ status: "unpaired" });
         return;
@@ -282,7 +290,11 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     });
     return () => {
       cancelled = true;
-      clientRef.current?.close();
+      connectionGeneration.current += 1;
+      reconnectingRef.current = false;
+      const previous = clientRef.current;
+      clientRef.current = null;
+      previous?.close();
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       for (const timer of reconcileTimersRef.current.values()) clearTimeout(timer);
@@ -303,8 +315,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       reconnectTimerRef.current = null;
       reconnectAttemptRef.current += 1;
       if (AppState.currentState !== "active") return;
+      const generation = connectionGeneration.current;
       void loadSavedConnection().then((saved) => {
-        if (saved) void connectSaved(saved.profile, saved.credential, "automatic");
+        if (saved && generation === connectionGeneration.current) void connectSaved(saved.profile, saved.credential, "automatic");
       });
     }, delay);
 
@@ -323,8 +336,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       }
       if (state.status !== "disconnected" || !state.automaticRetry) return;
       reconnectAttemptRef.current = 0;
+      const generation = connectionGeneration.current;
       void loadSavedConnection().then((saved) => {
-        if (saved) void connectSaved(saved.profile, saved.credential, "automatic");
+        if (saved && generation === connectionGeneration.current) void connectSaved(saved.profile, saved.credential, "automatic");
       });
     });
     return () => subscription.remove();
@@ -337,6 +351,14 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     advertisedName?: string,
   ) => {
     const endpoint = parseEndpoint(address);
+    allowReconnect.current = true;
+    const generation = ++connectionGeneration.current;
+    reconnectingRef.current = false;
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+    const previous = clientRef.current;
+    clientRef.current = null;
+    previous?.close();
+    setClient(null);
     setState({ status: "connecting" });
     try {
       const identity = await deviceID();
@@ -346,6 +368,7 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         clientId: identity,
         clientName: Device.deviceName || "iPhone",
       });
+      if (generation !== connectionGeneration.current) { result.client.close(); return; }
       if (expectedHostId && result.hostId !== expectedHostId) {
         result.client.close();
         throw new Error("The Maxx host identity did not match the pairing QR code.");
@@ -362,9 +385,16 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
         capabilities: result.capabilities,
         pairedAt: Math.floor(Date.now() / 1000),
       };
-      await saveConnection(profile, result.credential);
+      const credential = result.credential;
+      const write = storageQueue.current.catch(() => {}).then(async () => {
+        if (generation === connectionGeneration.current) await saveConnection(profile, credential);
+      });
+      storageQueue.current = write;
+      try { await write; } catch (error) { result.client.close(); throw error; }
+      if (generation !== connectionGeneration.current) { result.client.close(); return; }
       await installClient(result.client, profile);
     } catch (error) {
+      if (generation !== connectionGeneration.current) return;
       setWorkspace(null);
       setState({ status: "unpaired" });
       throw error;
@@ -384,7 +414,9 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
     reconnectAttemptRef.current = 0;
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     reconnectTimerRef.current = null;
+    const generation = connectionGeneration.current;
     const saved = await loadSavedConnection();
+    if (generation !== connectionGeneration.current) return;
     if (!saved) {
       setState({ status: "unpaired" });
       return;
@@ -393,10 +425,20 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
   }, [connectSaved]);
 
   const forget = useCallback(async () => {
+    allowReconnect.current = false;
+    const generation = ++connectionGeneration.current;
+    reconnectingRef.current = false;
     reconnectAttemptRef.current = 0;
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     reconnectTimerRef.current = null;
     const current = clientRef.current;
+    clientRef.current = null;
+    setClient(null);
+    setWorkspace(null);
+    threadStore.clear();
+    setState({ status: "unpaired" });
+    const clear = storageQueue.current.catch(() => {}).then(clearSavedConnection);
+    storageQueue.current = clear;
     if (current) {
       try {
         await current.request("host_forget_peer");
@@ -405,12 +447,8 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       }
       current.close();
     }
-    clientRef.current = null;
-    setClient(null);
-    setWorkspace(null);
-    threadStore.clear();
-    await clearSavedConnection();
-    setState({ status: "unpaired" });
+    await clear;
+    if (generation === connectionGeneration.current) setState({ status: "unpaired" });
   }, [threadStore]);
 
   const refreshWorkspace = useCallback(async () => {

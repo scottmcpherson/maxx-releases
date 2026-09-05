@@ -272,3 +272,62 @@ async fn rejecting_concurrent_native_turn_preserves_original_output() {
     assert!(after && completed);
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn deleting_chat_waits_for_its_active_turn_to_finish() {
+    let root = Directory::new(); let pid = Uuid::new_v4();
+    let thread = ChatThread::new("delete".into(), ChatProvider::Claude, "Default".into()); let tid = thread.id;
+    let mut document = WorkspaceDocument::default();
+    document.projects.push(ChatProject { id: pid, folder_path: root.0.to_string_lossy().into(), threads: vec![thread] });
+    let app = Arc::new(AppState::from_document(document, WorkspacePersistence::new(root.0.join("workspace.json")), browser(&root).await, Arc::new(Events::default())));
+    let turn = Uuid::new_v4(); app.runtime.track_turn(pid, tid, turn, ChatProvider::Claude).await.unwrap();
+    let deleting_app = app.clone();
+    let deleting = tokio::spawn(async move { maxx_lib::commands::remove_thread(deleting_app, pid, tid).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!deleting.is_finished()); assert_eq!(app.workspace.lock().await.projects[0].threads.len(), 1);
+    app.runtime.finish_turn(turn).await;
+    deleting.await.unwrap().unwrap();
+    assert!(app.runtime.active_turns().await.is_empty()); assert!(app.workspace.lock().await.projects[0].threads.is_empty());
+}
+
+#[tokio::test]
+async fn lease_loss_interrupts_and_drains_the_running_provider() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = Directory::new();
+    let script = root.0.join("provider.py");
+    std::fs::write(&script, r#"#!/usr/bin/python3
+import sys,json
+from pathlib import Path
+def emit(v): print(json.dumps(v),flush=True)
+for line in sys.stdin:
+    v=json.loads(line)
+    if v.get('type')=='control_request':
+        emit({'type':'control_response','response':{'subtype':'success','request_id':v.get('request_id'),'response':{}}})
+        if v.get('request',{}).get('subtype')=='interrupt':
+            Path('interrupted').write_text('yes')
+            emit({'type':'result','subtype':'success','session_id':'lease-test'})
+    elif v.get('type')=='user':
+        emit({'type':'system','subtype':'init','session_id':'lease-test'})
+        emit({'type':'stream_event','session_id':'lease-test','event':{'type':'content_block_delta','index':0,'delta':{'type':'text_delta','text':'running'}}})
+        Path('started').write_text('yes')
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let thread = ChatThread::new("lease".into(), ChatProvider::Claude, "Default".into());
+    let tid = thread.id; let pid = Uuid::new_v4();
+    let mut profile = ProviderProfile::default_for(ChatProvider::Claude);
+    profile.id = thread.instance_id(); profile.executable_path = Some(script.to_string_lossy().into());
+    let mut document = WorkspaceDocument::default(); document.provider_profiles = vec![profile];
+    document.projects.push(ChatProject { id: pid, folder_path: root.0.to_string_lossy().into(), threads: vec![thread] });
+    let browser = browser(&root).await;
+    let app = Arc::new(AppState::from_document(document, WorkspacePersistence::new(root.0.join("workspace.json")), browser.clone(), Arc::new(Events::default())));
+    let lost = tokio_util::sync::CancellationToken::new(); let running_lost = lost.clone(); let running_app = app.clone();
+    let running = tokio::spawn(async move { maxx_lib::commands::run_automation_prompt(running_app, pid, tid, "wait".into(), running_lost).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !root.0.join("started").exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    lost.cancel();
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(5), running).await.unwrap().unwrap().is_err());
+    assert!(root.0.join("interrupted").exists());
+    assert!(app.runtime.active_turns().await.is_empty());
+    app.runtime.shutdown().await; browser.shutdown().await.unwrap();
+}

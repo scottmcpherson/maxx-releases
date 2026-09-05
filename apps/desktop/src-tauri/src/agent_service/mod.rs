@@ -269,6 +269,7 @@ impl AgentDelegationService {
     ) -> Result<AgentDelegationView, String> {
         validate_prompt(&task, "Agent task")?;
         let app = self.app()?;
+        let _admission = app.turn_admission.lock().await;
         let (delegation, request) = {
             let mut workspace = app.workspace.lock().await;
             let agent = workspace
@@ -366,7 +367,7 @@ impl AgentDelegationService {
                 request.provider,
             )
             .await?;
-        self.spawn_turn(scope.clone(), delegation.id, request);
+        self.spawn_turn(scope.clone(), delegation.id, delegation.attempt, request);
         Ok(AgentDelegationView::from(&delegation))
     }
 
@@ -448,6 +449,9 @@ impl AgentDelegationService {
                         .unwrap_or_else(|| project.folder_path.clone())
                 })
                 .ok_or("Unknown parent thread.")?;
+            let parent_turn_id = project.threads.iter()
+                .find(|thread| thread.id == scope.parent_thread_id)
+                .and_then(|thread| thread.last_turn_id);
             let agent = snapshot_agent(&snapshot);
             let child = project
                 .threads
@@ -480,6 +484,7 @@ impl AgentDelegationService {
                         .find(|delegation| delegation.id == delegation_id)
                 })
                 .ok_or("This Agent delegation does not belong to the current chat.")?;
+            delegation.parent_turn_id = parent_turn_id;
             delegation.status = AgentDelegationStatus::Running;
             delegation.output = None;
             delegation.detail = Some("Follow-up attempt started.".into());
@@ -502,7 +507,7 @@ impl AgentDelegationService {
                 request.provider,
             )
             .await?;
-        self.spawn_turn(scope.clone(), delegation.id, request);
+        self.spawn_turn(scope.clone(), delegation.id, delegation.attempt, request);
         Ok(AgentDelegationView::from(&delegation))
     }
 
@@ -591,10 +596,10 @@ impl AgentDelegationService {
         }
     }
 
-    fn spawn_turn(self: &Arc<Self>, scope: AgentScope, delegation_id: Uuid, request: TurnRequest) {
+    fn spawn_turn(self: &Arc<Self>, scope: AgentScope, delegation_id: Uuid, attempt: u32, request: TurnRequest) {
         let service = self.clone();
         let task = tokio::spawn(async move {
-            service.run_turn(scope, delegation_id, request).await;
+            service.run_turn(scope, delegation_id, attempt, request).await;
         });
         self.tasks
             .lock()
@@ -602,7 +607,7 @@ impl AgentDelegationService {
             .push(task);
     }
 
-    async fn run_turn(&self, scope: AgentScope, delegation_id: Uuid, request: TurnRequest) {
+    async fn run_turn(&self, scope: AgentScope, delegation_id: Uuid, attempt: u32, request: TurnRequest) {
         let Ok(app) = self.app() else { return };
         let outcome = app
             .clone()
@@ -629,7 +634,7 @@ impl AgentDelegationService {
             else {
                 return;
             };
-            apply_outcome(delegation, outcome);
+            if !apply_attempt_outcome(delegation, attempt, outcome) { return; }
             delegation.clone()
         };
         if app.save().await.is_err() { return; }
@@ -943,6 +948,12 @@ fn snapshot_agent(delegation: &AgentDelegation) -> AgentDefinition {
     }
 }
 
+fn apply_attempt_outcome(delegation: &mut AgentDelegation, attempt: u32, outcome: TurnExecutionOutcome) -> bool {
+    if delegation.attempt != attempt { return false; }
+    apply_outcome(delegation, outcome);
+    true
+}
+
 fn apply_outcome(delegation: &mut AgentDelegation, outcome: TurnExecutionOutcome) {
     let was_cancelled = delegation.status == AgentDelegationStatus::Cancelled;
     delegation.output = (!outcome.assistant_text.is_empty()).then_some(outcome.assistant_text);
@@ -1190,6 +1201,12 @@ mod tests {
         assert_eq!(delegation.status, AgentDelegationStatus::Completed);
         assert_eq!(delegation.output.as_deref(), Some("Done and verified."));
 
+        let before = serde_json::to_value(&delegation).unwrap();
+        assert!(!apply_attempt_outcome(&mut delegation, 0, TurnExecutionOutcome {
+            terminal_state: Some(ProviderTurnTerminalState::Cancelled), assistant_text: "obsolete".into(),
+            needs_attention: None, failure_detail: None, artifacts: vec![],
+        }));
+        assert_eq!(serde_json::to_value(&delegation).unwrap(), before);
         delegation.agent_instructions = "TOP SECRET OPERATOR PROMPT".into();
         let public = serde_json::to_value(AgentDelegationView::from(&delegation)).unwrap();
         assert!(public.get("agentInstructions").is_none());

@@ -153,3 +153,16 @@ test("a closed terminal cannot crash the wrapper and its control pipe still shut
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("supervisor validation rejects PID reuse and cleanup rejects foreign ownership", async () => {
+  const { validateSupervisorProcess, ownsDevelopmentState } = await import("./dev_process.mjs");
+  const state = { root, supervisorPid: 42, supervisorStartedAt: "today", supervisorExecutable: process.execPath, startedAt: "session-a" };
+  const valid = { pid: 42, cwd: root, startedAt: "today", command: `${process.execPath} ${path.join(root, "script/dev.mjs")} --no-mobile` };
+  assert.equal(validateSupervisorProcess({ root, state }, () => valid).state, "managed");
+  assert.equal(validateSupervisorProcess({ root, state }, () => ({ ...valid, startedAt: "tomorrow" })).state, "foreign");
+  assert.equal(validateSupervisorProcess({ root, state }, () => ({ ...valid, command: "node unrelated.js" })).state, "foreign");
+  assert.equal(validateSupervisorProcess({ root, state }, () => ({ ...valid, cwd: "/other-checkout" })).state, "foreign");
+  assert.equal(ownsDevelopmentState(state, { ...state, supervisorPid: 43 }), false);
+  assert.equal(ownsDevelopmentState(state, { ...state, startedAt: "session-b" }), false);
+  assert.equal(ownsDevelopmentState(state, state), true);
+});

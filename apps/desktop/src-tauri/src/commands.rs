@@ -226,6 +226,21 @@ pub async fn remove_project(state: Arc<AppState>, project_id: Uuid) -> Result<()
     if project_id == CHATS_PROJECT_ID {
         return Err("The Chats section is not a project".into());
     }
+    let _admission = state.turn_admission.lock().await;
+    let targets = {
+        let workspace = state.workspace.lock().await;
+        workspace.projects.iter().filter(|project| project.id == project_id)
+            .flat_map(|project| project.threads.iter())
+            .map(|thread| (thread.id, thread.provider, thread.instance_id(),
+                thread.messages.iter().flat_map(|message| message.attachments.iter().map(|attachment| attachment.id)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    for (id, provider, instance_id, _) in &targets {
+        state.browser.revoke_thread(*id).await;
+        state.runtime.cancel_thread_and_wait(*id).await?;
+        state.runtime.release_thread(*provider, *instance_id, *id).await?;
+        state.terminals.terminate(*id).await;
+    }
     let removed_threads = {
         let mut workspace = state.workspace.lock().await;
         let removed = workspace
@@ -252,7 +267,7 @@ pub async fn remove_project(state: Arc<AppState>, project_id: Uuid) -> Result<()
     state.save().await?;
     {
         let workspace = state.workspace.lock().await;
-        crate::attachments::prune_attachments(&workspace);
+        crate::attachments::prune_attachments(&workspace, &targets.iter().flat_map(|target| target.3.iter().copied()).collect());
     }
     Ok(())
 }
@@ -339,6 +354,22 @@ pub async fn remove_thread(
     project_id: Uuid,
     thread_id: Uuid,
 ) -> Result<(), String> {
+    let _admission = state.turn_admission.lock().await;
+    let targets = {
+        let workspace = state.workspace.lock().await;
+        workspace.projects.iter().filter(|project| project.id == project_id)
+            .flat_map(|project| project.threads.iter())
+            .filter(|thread| thread.id == thread_id || thread.parent_thread_id == Some(thread_id))
+            .map(|thread| (thread.id, thread.provider, thread.instance_id(),
+                thread.messages.iter().flat_map(|message| message.attachments.iter().map(|attachment| attachment.id)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    for (id, provider, instance_id, _) in &targets {
+        state.browser.revoke_thread(*id).await;
+        state.runtime.cancel_thread_and_wait(*id).await?;
+        state.runtime.release_thread(*provider, *instance_id, *id).await?;
+        state.terminals.terminate(*id).await;
+    }
     let removed_threads = {
         let mut workspace = state.workspace.lock().await;
         if let Some(project) = workspace.projects.iter_mut().find(|p| p.id == project_id) {
@@ -366,7 +397,7 @@ pub async fn remove_thread(
     state.save().await?;
     {
         let workspace = state.workspace.lock().await;
-        crate::attachments::prune_attachments(&workspace);
+        crate::attachments::prune_attachments(&workspace, &targets.iter().flat_map(|target| target.3.iter().copied()).collect());
     }
     Ok(())
 }
@@ -1019,8 +1050,10 @@ pub async fn run_automation_prompt(
     project_id: Uuid,
     thread_id: Uuid,
     prompt: String,
+    lease_lost: tokio_util::sync::CancellationToken,
 ) -> Result<crate::state::TurnExecutionOutcome, String> {
     let admission = state.admit_turn(thread_id).await?;
+    if lease_lost.is_cancelled() { return Err("Automation lease was lost".into()); }
     if state
         .runtime
         .active_turns()
@@ -1101,7 +1134,21 @@ pub async fn run_automation_prompt(
         .track_turn(project_id, thread_id, turn_id, request.provider)
         .await?;
     drop(admission);
-    Ok(state.clone().run_unattended_turn(project_id, request).await)
+    let execution = state.clone().run_unattended_turn(project_id, request);
+    tokio::pin!(execution);
+    tokio::select! {
+        result = &mut execution => Ok(result),
+        _ = lease_lost.cancelled() => {
+            // Keep polling the turn to drain its cancellation and finalization.
+            loop {
+                state.runtime.cancel(turn_id).await;
+                tokio::select! {
+                    _ = &mut execution => return Err("Automation stopped after losing its execution lease".into()),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
+            }
+        }
+    }
 }
 
 pub struct SteerPromptCommand {

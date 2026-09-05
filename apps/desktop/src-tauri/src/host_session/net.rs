@@ -29,36 +29,62 @@ const OUTBOUND_CAPACITY: usize = 256;
 const OUTBOUND_CONTROL_CAPACITY: usize = 64;
 const OUTBOUND_BULK_CAPACITY: usize = OUTBOUND_CAPACITY - OUTBOUND_CONTROL_CAPACITY;
 const MAX_CONCURRENT_REQUESTS: usize = 32;
+const MAX_CONNECTIONS: usize = 8;
+const MAX_RETAINED_REQUEST_BYTES: usize = 256 * 1024 * 1024;
 
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
 #[derive(Clone)]
 struct Outbound {
-    control: mpsc::Sender<Value>,
-    bulk: mpsc::Sender<Value>,
+    control: mpsc::Sender<QueuedFrame>,
+    bulk: mpsc::Sender<QueuedFrame>,
+    control_bytes: Arc<Semaphore>,
+    bulk_bytes: Arc<Semaphore>,
+}
+
+struct QueuedFrame {
+    serialized: Vec<u8>,
+    _bytes: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Outbound {
-    fn new() -> (Self, mpsc::Receiver<Value>, mpsc::Receiver<Value>) {
+    fn new() -> (Self, mpsc::Receiver<QueuedFrame>, mpsc::Receiver<QueuedFrame>) {
         let (control, control_receiver) = mpsc::channel(OUTBOUND_CONTROL_CAPACITY);
         let (bulk, bulk_receiver) = mpsc::channel(OUTBOUND_BULK_CAPACITY);
-        (Self { control, bulk }, control_receiver, bulk_receiver)
+        (Self { control, bulk,
+            control_bytes: Arc::new(Semaphore::new(MAX_FRAME_BYTES + 1)),
+            bulk_bytes: Arc::new(Semaphore::new(MAX_FRAME_BYTES + 1)),
+        }, control_receiver, bulk_receiver)
+    }
+
+    fn serialize(value: &Value) -> Result<Vec<u8>, ()> {
+        let mut serialized = serde_json::to_vec(value).map_err(|_| ())?;
+        if serialized.len() > MAX_FRAME_BYTES { return Err(()); }
+        serialized.push(b'\n');
+        Ok(serialized)
     }
 
     async fn send(&self, value: Value, bulk: bool) -> Result<(), ()> {
-        if bulk {
-            self.bulk.send(value).await.map_err(|_| ())
-        } else {
-            self.control.send(value).await.map_err(|_| ())
-        }
+        let serialized = Self::serialize(&value)?;
+        drop(value);
+        let budget = if bulk { &self.bulk_bytes } else { &self.control_bytes };
+        let bytes = budget.clone().acquire_many_owned(serialized.len() as u32).await.map_err(|_| ())?;
+        let frame = QueuedFrame { serialized, _bytes: bytes };
+        if bulk { self.bulk.send(frame).await.map_err(|_| ()) }
+        else { self.control.send(frame).await.map_err(|_| ()) }
     }
 
-    fn try_send(&self, value: Value, bulk: bool) -> Result<(), mpsc::error::TrySendError<Value>> {
-        if bulk {
-            self.bulk.try_send(value)
-        } else {
-            self.control.try_send(value)
-        }
+    fn try_send(&self, value: Value, bulk: bool) -> Result<(), mpsc::error::TrySendError<()>> {
+        let serialized = Self::serialize(&value).map_err(|_| mpsc::error::TrySendError::Full(()))?;
+        let budget = if bulk { &self.bulk_bytes } else { &self.control_bytes };
+        let bytes = budget.clone().try_acquire_many_owned(serialized.len() as u32)
+            .map_err(|_| mpsc::error::TrySendError::Full(()))?;
+        let frame = QueuedFrame { serialized, _bytes: bytes };
+        (if bulk { self.bulk.try_send(frame) } else { self.control.try_send(frame) })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
+                mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
+            })
     }
 }
 
@@ -249,12 +275,17 @@ pub async fn listen_host(
     let task_sessions = sessions.clone();
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
+        let request_bytes = Arc::new(Semaphore::new(MAX_RETAINED_REQUEST_BYTES));
+        let request_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         loop {
             tokio::select! {
                 _ = task_shutdown.cancelled() => break,
                 Some(_) = connections.join_next(), if !connections.is_empty() => {},
                 accepted = listener.accept() => {
                     let Ok((stream, source)) = accepted else { continue };
+                    if connections.len() >= MAX_CONNECTIONS { drop(stream); continue; }
+                    let request_bytes = request_bytes.clone();
+                    let request_limit = request_limit.clone();
                     let authenticator = authenticator.clone();
                     let host_id = host_id.clone();
                     let host_name = host_name.clone();
@@ -273,6 +304,8 @@ pub async fn listen_host(
                             events,
                             sessions,
                             connection_shutdown,
+                            request_bytes,
+                            request_limit,
                         )
                         .await;
                     });
@@ -501,7 +534,7 @@ async fn handshake_and_client(
                 },
             };
             if let Some(message) = message {
-                if write_json(&mut writer, &message).await.is_err() {
+                if tokio::select! { _ = writer_shutdown.cancelled() => break, result = writer.write_all(&message.serialized) => result }.is_err() {
                     break;
                 }
             }
@@ -517,6 +550,8 @@ async fn handshake_and_client(
                 line = read_limited_line(&mut reader, MAX_FRAME_BYTES) => line,
             };
             let Ok(Some(line)) = line else { break };
+
+
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -591,6 +626,8 @@ async fn serve_connection(
     events: Arc<EventJournal>,
     sessions: Arc<SessionRegistry>,
     shutdown: CancellationToken,
+    request_bytes: Arc<Semaphore>,
+    request_limit: Arc<Semaphore>,
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -752,7 +789,7 @@ async fn serve_connection(
                 },
             };
             if let Some(message) = message {
-                if write_json(&mut writer, &message).await.is_err() {
+                if tokio::select! { _ = writer_shutdown.cancelled() => break, result = writer.write_all(&message.serialized) => result }.is_err() {
                     break;
                 }
             }
@@ -813,18 +850,33 @@ async fn serve_connection(
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
-            } else if event_out.send(frame, false).await.is_err() {
+            } else if tokio::select! { _ = event_shutdown.cancelled() => break, result = event_out.send(frame, false) => result }.is_err() {
                 break;
             }
         }
     });
-    let request_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    let mut requests = JoinSet::new();
     loop {
+        while requests.try_join_next().is_some() {}
+        let permit = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            permit = request_limit.clone().acquire_owned() => match permit { Ok(p) => p, Err(_) => break },
+        };
+        let ready = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            result = reader.fill_buf() => result.map(|bytes| !bytes.is_empty()).unwrap_or(false),
+        };
+        if !ready { break; }
         let line = tokio::select! {
             _ = shutdown.cancelled() => break,
             line = read_limited_line(&mut reader, MAX_FRAME_BYTES) => line,
         };
         let Ok(Some(line)) = line else { break };
+        let bytes = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            permit = request_bytes.clone().acquire_many_owned(line.len().max(1) as u32) => match permit { Ok(p) => p, Err(_) => break },
+        };
+
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -843,31 +895,29 @@ async fn serve_connection(
         let handler = handler.clone();
         let outbound = outbound.clone();
         let peer = authenticated.clone();
-        let request_limit = request_limit.clone();
         let request_shutdown = shutdown.clone();
         let bulk_response = is_bulk_method(&method);
-        tokio::spawn(async move {
-            let Ok(permit) = request_limit.acquire_owned().await else {
-                return;
-            };
+        requests.spawn(async move {
+            let _bytes = bytes;
+            let _permit = permit;
             let response = tokio::select! {
                 _ = request_shutdown.cancelled() => return,
                 response = handler.handle(&peer, &method, params) => response,
             };
-            drop(permit);
             let frame = match response {
                 Ok(result) => json!({"type":"response","id":id,"result":result}),
                 Err(message) => {
                     json!({"type":"response","id":id,"error":{"code":"runtime.command","message":message}})
                 }
             };
-            let _ = outbound.send(frame, bulk_response).await;
+            tokio::select! { _ = request_shutdown.cancelled() => {}, _ = outbound.send(frame, bulk_response) => {} }
         });
     }
     shutdown.cancel();
     sessions.unregister(&authenticated.id, session_id);
     let _ = writer_task.await;
     let _ = event_task.await;
+    while requests.join_next().await.is_some() {}
 }
 
 fn protocol_is_supported(hello: &Value) -> bool {
@@ -1011,6 +1061,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_flood_is_bounded_and_revocation_drains_blocked_handlers() {
+        use std::sync::atomic::AtomicUsize;
+        struct BlockedHandler { active: Arc<AtomicUsize>, peak: Arc<AtomicUsize> }
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); } }
+        #[async_trait]
+        impl HostHandler for BlockedHandler {
+            async fn handle(&self, _: &AuthenticatedPeer, _: &str, _: Value) -> Result<Value, String> {
+                let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(count, Ordering::SeqCst);
+                let _active = Active(self.active.clone());
+                std::future::pending().await
+            }
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let root = std::env::temp_dir().join(format!("maxx-net-bound-{}", uuid::Uuid::new_v4()));
+        let listener = listen_host("127.0.0.1:0".parse().unwrap(), "127.0.0.1:0".into(),
+            Arc::new(SaturationAuthenticator), "host".into(), "fixture".into(),
+            Arc::new(BlockedHandler { active: active.clone(), peak: peak.clone() }),
+            Arc::new(EventJournal::load(root.join("events.jsonl")))) .await.unwrap();
+        let mut stream = TcpStream::connect(listener.bind_address()).await.unwrap();
+        write_json(&mut stream, &json!({"type":"hello", "protocol":{"name":PROTOCOL_NAME,"version":PROTOCOL_VERSION},
+            "client":{"id":"flood","name":"fixture"}, "auth":{"type":"credential","credential":"fixture"}})).await.unwrap();
+        let mut stream = BufReader::new(stream);
+        assert!(read_limited_line(&mut stream, MAX_HANDSHAKE_BYTES).await.unwrap().is_some());
+        for id in 0..100 { write_json(stream.get_mut(), &json!({"type":"request","id":id,"method":"block","params":{}})).await.unwrap(); }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) < MAX_CONCURRENT_REQUESTS { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_REQUESTS);
+        listener.sessions.disconnect("flood");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active.load(Ordering::SeqCst) != 0 { tokio::task::yield_now().await; }
+        }).await.expect("revocation must drop handlers even while admission is blocked");
+        listener.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn loopback_control_latency_stays_bounded_during_voice_tts_saturation() {
         use base64::Engine as _;
 
@@ -1145,7 +1236,7 @@ mod tests {
         .await
         .expect("control lane should not wait for voice bulk capacity")
         .unwrap();
-        assert_eq!(control.recv().await, Some(json!({"control":true})));
+        assert_eq!(control.recv().await.map(|frame| serde_json::from_slice::<Value>(&frame.serialized).unwrap()), Some(json!({"control":true})));
         assert!(bulk.try_recv().is_ok());
     }
 }

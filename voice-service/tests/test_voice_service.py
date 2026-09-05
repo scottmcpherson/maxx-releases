@@ -217,6 +217,20 @@ class VoiceServiceTests(unittest.TestCase):
         self.http_thread.start()
         return "http://127.0.0.1:%d" % self.http_server.server_address[1]
 
+    def test_explicit_remote_mode_accepts_each_native_interface_and_dns_host(self):
+        service = mock.Mock()
+        with mock.patch("voice_service.server.socket.gethostbyname", side_effect=OSError("no hostname DNS")):
+            server = VoiceHTTPServer(("0.0.0.0", 0), service, allow_remote_without_auth=True)
+        try:
+            port = server.server_address[1]
+            self.assertTrue(server.accepts_host("127.0.0.1:%d" % port, "127.0.0.1"))
+            self.assertTrue(server.accepts_host("100.77.1.2:%d" % port, "100.77.1.2"))
+            self.assertTrue(server.accepts_host("voice.example.ts.net:%d" % port, "100.77.1.2"))
+            self.assertFalse(server.accepts_host("203.0.113.8:%d" % port, "100.77.1.2"))
+            self.assertFalse(server.accepts_host("user@voice.example:%d" % port, "100.77.1.2"))
+        finally:
+            server.server_close()
+
     def test_serve_handles_keyboard_interrupt_and_closes_server(self) -> None:
         fake_server = mock.Mock()
         fake_server.serve_forever.side_effect = KeyboardInterrupt
@@ -288,6 +302,22 @@ class VoiceServiceTests(unittest.TestCase):
             service.synthesize({"model": "qwen3-tts-base", "input": "hi"}, CancellationToken())
         self.assertEqual(malformed.exception.code, "invalid_request")
 
+    def test_progressing_speech_stream_outlives_request_body_deadline(self):
+        service = mock.Mock()
+        def chunks():
+            for _ in range(10):
+                time.sleep(0.03)
+                yield b"0123456789"
+        service.synthesize.return_value = ("audio/wav", chunks())
+        self._start_http(service)
+        self.http_server.request_timeout = 0.1
+        connection = http.client.HTTPConnection(*self.http_server.server_address, timeout=2)
+        connection.request("POST", "/v1/audio/speech", body='{"stream":true}', headers={"Content-Type":"application/json"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.read(), b"0123456789" * 10)
+        connection.close()
+
     def test_streaming_http_and_health(self) -> None:
         base = self._start_http()
         with urllib.request.urlopen(base + "/health") as response:
@@ -358,6 +388,55 @@ class VoiceServiceTests(unittest.TestCase):
         with self.assertRaises(WebSocketProtocolError):
             read_frame(io.BytesIO(wire))
 
+
+    def test_browser_origins_and_rebinding_hosts_are_rejected_before_backend_calls(self) -> None:
+        service = self._service()
+        self._start_http(service)
+        with mock.patch.object(service, "synthesize") as synthesize, mock.patch.object(service, "start_transcription_session") as transcribe:
+            for extra in ["Origin: https://evil.example\r\n", "Origin: null\r\n", "Origin: https://a\r\nOrigin: https://b\r\n", "Host: evil.example\r\n"]:
+                for route, method in [("/v1/audio/speech", "POST"), ("/v1/audio/transcriptions/stream?model=whisper", "GET")]:
+                    with socket.create_connection(self.http_server.server_address, timeout=2) as sock:
+                        wire = "%s %s HTTP/1.1\r\nHost: localhost\r\n%sContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\nUpgrade: websocket\r\n\r\n{}" % (method, route, extra)
+                        sock.sendall(wire.encode("ascii"))
+                        self.assertIn(b"403", sock.recv(4096))
+            synthesize.assert_not_called()
+            transcribe.assert_not_called()
+
+    def test_absolute_http_deadline_releases_a_connection_slot(self) -> None:
+        self._start_http()
+        self.http_server.request_timeout = 0.15
+        self.http_server._connection_slots = threading.BoundedSemaphore(1)
+        with socket.create_connection(self.http_server.server_address, timeout=2) as first:
+            first.sendall(b"POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nContent-Type: application/json\r\n\r\n{")
+            time.sleep(0.03)
+            with socket.create_connection(self.http_server.server_address, timeout=2) as second:
+                self.assertEqual(second.recv(1), b"")
+            while first.recv(4096): pass
+        time.sleep(0.03)
+        connection = http.client.HTTPConnection(*self.http_server.server_address, timeout=2)
+        connection.request("GET", "/v1/audio/voices")
+        self.assertEqual(connection.getresponse().status, 200)
+        connection.close()
+
+    def test_ping_traffic_does_not_extend_websocket_lifetime(self) -> None:
+        backend = TrackingBackend()
+        service = VoiceService(VoiceRegistry(self.registry_path, self.voice_data_dir), DeterministicWavBackend(), backend)
+        self._start_http(service)
+        self.http_server.websocket_timeout = 0.15
+        with socket.create_connection(self.http_server.server_address, timeout=2) as sock:
+            key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            sock.sendall(("GET /v1/audio/transcriptions/stream?model=whisper HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n" % key).encode("ascii"))
+            self.assertIn(b"101", sock.recv(4096))
+            started = time.monotonic()
+            while time.monotonic() - started < 1:
+                try:
+                    sock.sendall(client_frame(9, b"ping"))
+                    if not sock.recv(4096): break
+                except OSError:
+                    break
+                time.sleep(0.01)
+            self.assertLess(time.monotonic() - started, 0.7)
+        self.assertTrue(backend.cancelled.wait(1))
 
     def test_replacement_failure_before_backups_preserves_originals(self) -> None:
         paths = [self.registry_path, self.voice_data_dir / "scarlett/reference.wav", self.voice_data_dir / "scarlett/reference.md"]

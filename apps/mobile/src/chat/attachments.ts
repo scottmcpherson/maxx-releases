@@ -69,9 +69,22 @@ export async function uploadAttachment(
   item: AttachmentUpload | null,
 ): Promise<ComposerAttachment | null> {
   if (!item) return null;
-  const bytes = "uri" in item
-    ? Buffer.from(await new File(item.uri).arrayBuffer())
-    : Buffer.from(item.dataBase64, "base64");
+  let bytes: Buffer;
+  if ("uri" in item) {
+    const file = new File(item.uri);
+    if (file.size > MAX_BYTES) throw new Error("Attachments must be 20 MB or smaller.");
+    const handle = file.open();
+    try {
+      bytes = Buffer.from(handle.readBytes(MAX_BYTES + 1));
+    } finally {
+      handle.close();
+    }
+  } else {
+    if (item.dataBase64.length > Math.ceil(MAX_BYTES / 3) * 4) {
+      throw new Error("Attachments must be 20 MB or smaller.");
+    }
+    bytes = Buffer.from(item.dataBase64, "base64");
+  }
   if (bytes.byteLength === 0) throw new Error("The attachment is empty.");
   if (bytes.byteLength > MAX_BYTES) throw new Error("Attachments must be 20 MB or smaller.");
   const attachment = await client.request<ChatAttachment>("upload_media", {

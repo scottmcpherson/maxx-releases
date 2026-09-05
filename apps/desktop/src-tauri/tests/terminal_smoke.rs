@@ -182,6 +182,31 @@ async fn terminal_broker_round_trips_a_real_pty_and_archives_on_gui_handoff() {
         .contains("hello terminal"));
     drop(workspace);
 
+    // A new start racing the old stop must survive its delayed cleanup.
+    app.terminals.start(app.clone(), project_id, thread_id, None, None).await.unwrap();
+    let stopping_app = app.clone();
+    let stopping = tokio::spawn(async move {
+        stopping_app.terminals.stop(stopping_app.clone(), project_id, thread_id, None).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if app.terminals.status(thread_id).await.is_some_and(|status|
+                status.state == maxx_lib::terminal::TerminalProcessState::Exited) { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("old terminal should exit before delayed cleanup");
+    let starting_app = app.clone();
+    let starting = tokio::spawn(async move {
+        starting_app.terminals.start(starting_app.clone(), project_id, thread_id, None, None).await
+    });
+    stopping.await.unwrap().unwrap();
+    starting.await.unwrap().unwrap();
+    assert_eq!(app.terminals.status(thread_id).await.unwrap().state,
+        maxx_lib::terminal::TerminalProcessState::Running);
+    let mut cursor = 0;
+    read_until(&app.terminals, thread_id, &mut cursor, "FAKE_TUI_READY").await;
+    app.terminals.terminate(thread_id).await;
+
     app.runtime.shutdown().await;
     browser.shutdown().await.expect("browser shutdown");
     std::fs::remove_dir_all(&root).expect("temporary cleanup");

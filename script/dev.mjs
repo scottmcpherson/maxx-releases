@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageDevelopmentElectronApp } from "./dev_app.mjs";
 import { devInstanceEnvironment, loadDevInstance } from "./dev_instance.mjs";
-import { processAlive, reclaimStaleServices } from "./dev_process.mjs";
+import { processAlive, inspectProcess, ownsDevelopmentState, reclaimStaleServices } from "./dev_process.mjs";
 import { createSourceChangeGate } from "./dev_watch.mjs";
 import { createSafeOutput } from "./safe_output.mjs";
 
@@ -27,6 +27,8 @@ const restartTimers = new Map();
 const watchers = [];
 const pendingChangeCandidates = new Set();
 const startedAt = new Date().toISOString();
+let ownsState = false;
+const supervisorStartedAt = inspectProcess(process.pid)?.startedAt;
 let shuttingDown = false;
 let shutdownPromise = null;
 let changeTimer = null;
@@ -57,6 +59,8 @@ function writeState() {
     root,
     instance: { id: instance.id, label: instance.label, primary: instance.primary },
     supervisorPid: process.pid,
+    supervisorStartedAt,
+    supervisorExecutable: process.execPath,
     startedAt,
     updatedAt: new Date().toISOString(),
     userDataDirectory: path.join(process.env.HOME || "", "Library", "Application Support", `maxx-dev-${instance.checkoutID}`),
@@ -69,6 +73,7 @@ function writeState() {
   const temporaryPath = `${statePath}.${process.pid}`;
   writeFileSync(temporaryPath, `${JSON.stringify(state, null, 2)}\n`);
   renameSync(temporaryPath, statePath);
+  ownsState = true;
 }
 
 function run(command, args, label, cwd = root) {
@@ -266,7 +271,12 @@ function shutdown(signal) {
     for (const watcher of watchers) watcher.close();
     const results = await Promise.allSettled([...services.keys()].map(stopService));
     try {
-      rmSync(statePath, { force: true });
+      if (ownsState && existsSync(statePath)) {
+        const current = JSON.parse(readFileSync(statePath, "utf8"));
+        if (ownsDevelopmentState(current, { supervisorPid: process.pid, startedAt, root })) {
+          rmSync(statePath, { force: true });
+        }
+      }
     } finally {
       stdout.write(`[dev] Stopped after ${signal}\n`);
     }

@@ -53,6 +53,7 @@ interface TabRecord {
   agentInput: boolean;
   annotationEnabled: boolean;
   annotationSessionToken: string | null;
+  annotationContext: number | null;
   annotationSelections: BrowserAnnotationSelection[];
   interruptGeneration: number;
   interruptWaiters: Set<() => void>;
@@ -495,7 +496,7 @@ export class BrowserManager {
     });
     if (!tab.annotationEnabled || tab.contents.isDestroyed() || tab.contents.isLoadingMainFrame()) return;
     try {
-      await this.#evaluate(tabId, annotationSelectionsScript(tab.annotationSelections));
+      await this.#evaluateAnnotation(tab, annotationSelectionsScript(tab.annotationSelections));
     } catch (error) {
       if (!this.#isExpectedNavigationRace(tab, error)) throw error;
     }
@@ -523,7 +524,7 @@ export class BrowserManager {
     const contents = view.webContents;
     view.setBounds(this.#bounds.width > 0 && this.#bounds.height > 0 ? this.#bounds : DEFAULT_AUTOMATION_VIEWPORT);
     view.setBackgroundColor("#ffffff");
-    const record: TabRecord = { view, contents, state: { id: tabId, url: "about:blank", title: "Browser", loading: false, canGoBack: false, canGoForward: false }, generation: 0, console: [], network: [], traceChunks: null, traceBytes: 0, traceOverflow: false, agentInput: false, annotationEnabled: false, annotationSessionToken: null, annotationSelections: [], interruptGeneration: 0, interruptWaiters: new Set(), reportedConsoleIds: new Set(), reportedNetworkIds: new Set() };
+    const record: TabRecord = { view, contents, state: { id: tabId, url: "about:blank", title: "Browser", loading: false, canGoBack: false, canGoForward: false }, generation: 0, console: [], network: [], traceChunks: null, traceBytes: 0, traceOverflow: false, agentInput: false, annotationEnabled: false, annotationSessionToken: null, annotationContext: null, annotationSelections: [], interruptGeneration: 0, interruptWaiters: new Set(), reportedConsoleIds: new Set(), reportedNetworkIds: new Set() };
     this.#tabs.set(tabId, record);
     this.#wireTab(record);
     return record;
@@ -562,7 +563,7 @@ export class BrowserManager {
       contents.debugger.sendCommand("Page.enable"), contents.debugger.sendCommand("Runtime.enable"),
       contents.debugger.sendCommand("DOM.enable"), contents.debugger.sendCommand("Network.enable"),
       contents.debugger.sendCommand("Runtime.addBinding", { name: HUMAN_INPUT_BINDING }),
-      contents.debugger.sendCommand("Runtime.addBinding", { name: ANNOTATION_BINDING }),
+      contents.debugger.sendCommand("Runtime.addBinding", { name: ANNOTATION_BINDING, executionContextName: "maxx-annotation" }),
     ]).catch((error) => {
       if (this.#tabs.get(tab.state.id) !== tab) return;
       this.#emitRenderer("browser://error", asJson({ tabId: tab.state.id, code: "browser.cdp-attach", message: String(error) }));
@@ -571,10 +572,14 @@ export class BrowserManager {
   }
 
   #onDebuggerMessage(tab: TabRecord, method: string, params: unknown): void {
+    if (method === "Runtime.executionContextsCleared"
+      || (method === "Runtime.executionContextDestroyed" && (params as { executionContextId?: number }).executionContextId === tab.annotationContext)) {
+      tab.annotationContext = null;
+    }
     if (method === "Runtime.bindingCalled") {
-      const binding = params as { name: string; payload: string };
+      const binding = params as { name: string; payload: string; executionContextId: number };
       if (binding.name === HUMAN_INPUT_BINDING) this.#emitHostEvent("browser.human_input", asJson({ tabId: tab.state.id }));
-      if (binding.name === ANNOTATION_BINDING) {
+      if (binding.name === ANNOTATION_BINDING && tab.annotationContext !== null && binding.executionContextId === tab.annotationContext) {
         const annotation = parseAnnotation(binding.payload, tab);
         if (annotation && "cancel" in annotation) this.#emitRenderer("browser://annotation", asJson(annotation));
         else if (annotation) void this.#publishAnnotation(tab, annotation);
@@ -607,6 +612,8 @@ export class BrowserManager {
   }
 
   async #publishAnnotation(tab: TabRecord, annotation: Exclude<BrowserAnnotationEvent, { cancel: true }>): Promise<void> {
+    const context = tab.annotationContext;
+    const token = tab.annotationSessionToken;
     if (annotation.selected && !tab.contents.isDestroyed()) {
       try {
         const image = await tab.contents.capturePage();
@@ -620,7 +627,9 @@ export class BrowserManager {
         // Annotation metadata remains useful if the page navigates during capture.
       }
     }
-    this.#emitRenderer("browser://annotation", asJson(annotation));
+    if (tab.annotationEnabled && tab.annotationContext === context && tab.annotationSessionToken === token) {
+      this.#emitRenderer("browser://annotation", asJson(annotation));
+    }
   }
 
   async #installPageBindings(tab: TabRecord): Promise<void> {
@@ -640,10 +649,10 @@ export class BrowserManager {
     try {
       if (tab.annotationEnabled) {
         if (!tab.annotationSessionToken) throw browserError("browser.annotation-session", "browser annotation session is unavailable");
-        await this.#evaluate(tab.state.id, annotationInstallScript(tab.annotationSessionToken));
-        await this.#evaluate(tab.state.id, annotationSelectionsScript(tab.annotationSelections));
+        await this.#evaluateAnnotation(tab, annotationInstallScript(tab.annotationSessionToken));
+        await this.#evaluateAnnotation(tab, annotationSelectionsScript(tab.annotationSelections));
       } else {
-        await this.#evaluate(tab.state.id, ANNOTATION_DISABLE_SCRIPT);
+        await this.#evaluateAnnotation(tab, ANNOTATION_DISABLE_SCRIPT);
       }
     } catch (error) {
       if (!this.#isExpectedNavigationRace(tab, error)) throw error;
@@ -781,6 +790,20 @@ export class BrowserManager {
     if (!contents.debugger.isAttached()) contents.debugger.attach("1.3");
     try { return await contents.debugger.sendCommand(method, params); }
     catch (error) { throw browserError("browser.cdp-command", `${method} failed: ${String(error)}`); }
+  }
+
+  async #evaluateAnnotation(tab: TabRecord, expression: string): Promise<void> {
+    const generation = tab.generation;
+    const tree = await this.#cdp(tab.state.id, "Page.getFrameTree", {}) as { frameTree: { frame: { id: string } } };
+    const context = await this.#cdp(tab.state.id, "Page.createIsolatedWorld", {
+      frameId: tree.frameTree.frame.id, worldName: "maxx-annotation",
+    }) as { executionContextId: number };
+    if (generation !== tab.generation) throw new Error("Annotation document changed");
+    tab.annotationContext = context.executionContextId;
+    const result = await this.#cdp(tab.state.id, "Runtime.evaluate", {
+      expression, contextId: context.executionContextId, awaitPromise: true, returnByValue: true,
+    }) as { exceptionDetails?: unknown };
+    if (result.exceptionDetails) throw new Error("Annotation script failed");
   }
 
   async #evaluate(tabId: string, expression: string): Promise<JsonValue> {
