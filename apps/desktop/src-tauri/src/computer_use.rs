@@ -266,7 +266,7 @@ pub async fn update_computer_use_settings(
         let mut workspace = state.workspace.lock().await;
         workspace.computer_use = settings.clone();
     }
-    state.save().await;
+    state.save().await?;
     state.runtime.reload_host_tools().await;
     state.terminals.shutdown().await;
     Ok(settings)

@@ -138,6 +138,8 @@ def register_voice(
     staged_audio = stage_dir / "reference.wav"
     staged_transcript = stage_dir / "reference.md"
     backups = {}
+    installed = []
+    preserve_backups = False
     try:
         # Stage and validate copies before moving any existing user data.
         _copy_atomically(audio_source, staged_audio)
@@ -148,15 +150,18 @@ def register_voice(
                 destination.replace(backup)
                 backups[destination] = backup
         staged_audio.replace(audio_destination)
+        installed.append(audio_destination)
         staged_transcript.replace(transcript_destination)
+        installed.append(transcript_destination)
         registry.add(profile, replace=replace)
     except Exception:
         # Restore both files and the registry, including when --replace was
         # used. A failed registration must not destroy the prior voice.
-        _remove_file(audio_destination)
-        _remove_file(transcript_destination)
+        preserve_backups = True
+        for destination in installed:
+            _remove_file(destination)
         for destination, backup in backups.items():
-            if backup.exists():
+            if backup.exists() or backup.is_symlink():
                 backup.replace(destination)
         if old_registry is None:
             _remove_file(registry.registry_path)
@@ -166,9 +171,11 @@ def register_voice(
             registry.reload()
         except RegistryError:
             pass
+        preserve_backups = False
         raise
     finally:
-        shutil.rmtree(str(stage_dir), ignore_errors=True)
+        if not preserve_backups:
+            shutil.rmtree(str(stage_dir), ignore_errors=True)
     return profile
 
 

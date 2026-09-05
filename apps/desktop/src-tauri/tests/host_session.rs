@@ -784,11 +784,11 @@ async fn client_credential_reconnects_and_replays_from_the_last_cursor() {
         .new_credential
         .clone()
         .expect("the connecting client should retain its credential");
-    events.emit("one", json!({"n":1})).unwrap();
+    events.emit("runtime://event", json!({"n":1})).unwrap();
     let first_event = first.next_event().await.unwrap();
     assert_eq!(first_event.cursor, 1);
     first.close().await;
-    events.emit("two", json!({"n":2})).unwrap();
+    events.emit("workspace://catalog-changed", json!({"n":2})).unwrap();
     let restored = connect_host(
         &listener.bind_address(),
         ClientAuth::DeviceCredential(credential),
@@ -800,8 +800,44 @@ async fn client_credential_reconnects_and_replays_from_the_last_cursor() {
     .unwrap();
     assert!(restored.new_credential.is_none());
     let replayed = restored.next_event().await.unwrap();
-    assert_eq!(replayed.event, "two");
+    assert_eq!(replayed.event, "workspace://catalog-changed");
     assert_eq!(replayed.cursor, 2);
     listener.stop().await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+struct ScopedAuthenticator { inner: Arc<TestAuthenticator>, capabilities: Vec<Capability> }
+impl HostAuthenticator for ScopedAuthenticator {
+    fn authenticate(&self, source: SocketAddr, id: &str, name: &str, auth: AuthRequest) -> Result<AuthenticatedPeer,String> {
+        let mut peer=self.inner.authenticate(source,id,name,auth)?;peer.capabilities=self.capabilities.clone();Ok(peer)
+    }
+}
+
+#[tokio::test]
+async fn event_permissions_filter_replay_live_voice_and_unknown_events() {
+    use maxx_lib::host_session::AccessPreset;
+    for preset in [AccessPreset::Voice, AccessPreset::Standard, AccessPreset::Mobile] {
+        let (events,root)=test_journal();
+        events.emit("runtime://event",json!({"text":"private replay"})).unwrap();
+        let listener=listen_host(parse_bind_address("127.0.0.1:0").unwrap(),"127.0.0.1:0".into(),
+            Arc::new(ScopedAuthenticator{inner:TestAuthenticator::new("test-code"),capabilities:preset.capabilities()}),
+            "host".into(),"test".into(),Arc::new(EchoHost),events.clone()).await.unwrap();
+        let client=connect_host(&listener.bind_address(),ClientAuth::PairingCode("test-code".into()),"peer","test",0).await.unwrap();
+        client.request("workspace_snapshot",json!({})).await.unwrap();
+        for kind in ["interim", "final", "error"] {
+            events.emit_ephemeral("voice://event",json!({"type":kind,"text":"speech only"}));
+        }
+        events.emit("runtime://event",json!({"text":"private live"})).unwrap();
+        events.emit("unknown://sensitive",json!({"secret":true})).unwrap();
+        let expected=match preset {AccessPreset::Voice=>3,AccessPreset::Standard=>2,_=>5};
+        let mut received=vec![];
+        for _ in 0..expected {
+            received.push(tokio::time::timeout(std::time::Duration::from_secs(2),client.next_event()).await.unwrap().unwrap());
+        }
+        for event in &received {
+            assert!(match event.event.as_str(){"voice://event"=>preset!=AccessPreset::Standard,"runtime://event"=>preset!=AccessPreset::Voice,_=>false});
+        }
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100),client.next_event()).await.is_err());
+        listener.stop().await;std::fs::remove_dir_all(root).unwrap();
+    }
 }

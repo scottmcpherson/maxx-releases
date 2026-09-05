@@ -761,6 +761,7 @@ async fn serve_connection(
     });
     let event_out = outbound.clone();
     let event_shutdown = shutdown.clone();
+    let event_capabilities = authenticated.capabilities.clone();
     let event_task = tokio::spawn(async move {
         let mut bulk_overflow_reported = false;
         loop {
@@ -777,6 +778,10 @@ async fn serve_connection(
                 event_shutdown.cancel();
                 break;
             };
+            if !super::protocol::required_event_capability(&event)
+                .is_some_and(|capability| event_capabilities.contains(&capability)) {
+                continue;
+            }
             let bulk_event = is_bulk_event(&event);
             let voice_session = bulk_event.then(|| voice_event_session(&payload));
             let frame = json!({"type":"event","cursor":cursor,"event":event,"payload":payload});

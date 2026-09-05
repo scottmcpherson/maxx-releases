@@ -356,7 +356,7 @@ impl AgentDelegationService {
             project.threads.push(child);
             (delegation, request)
         };
-        app.save().await;
+        app.save().await?;
         self.publish(scope.project_id, scope.parent_thread_id, delegation.clone());
         app.runtime
             .track_turn(
@@ -365,7 +365,7 @@ impl AgentDelegationService {
                 request.turn_id,
                 request.provider,
             )
-            .await;
+            .await?;
         self.spawn_turn(scope.clone(), delegation.id, request);
         Ok(AgentDelegationView::from(&delegation))
     }
@@ -415,6 +415,11 @@ impl AgentDelegationService {
     ) -> Result<AgentDelegationView, String> {
         validate_prompt(&message, "Agent message")?;
         let app = self.app()?;
+        let child_thread_id = {
+            let workspace = app.workspace.lock().await;
+            owned_delegation(&workspace, scope, delegation_id)?.child_thread_id
+        };
+        let _admission = app.admit_turn(child_thread_id).await?;
         let (delegation, request) = {
             let mut workspace = app.workspace.lock().await;
             let snapshot = owned_delegation(&workspace, scope, delegation_id)?.clone();
@@ -487,7 +492,7 @@ impl AgentDelegationService {
             delegation.updated_at = AppleDate::now();
             (delegation.clone(), request)
         };
-        app.save().await;
+        app.save().await?;
         self.publish(scope.project_id, scope.parent_thread_id, delegation.clone());
         app.runtime
             .track_turn(
@@ -496,7 +501,7 @@ impl AgentDelegationService {
                 request.turn_id,
                 request.provider,
             )
-            .await;
+            .await?;
         self.spawn_turn(scope.clone(), delegation.id, request);
         Ok(AgentDelegationView::from(&delegation))
     }
@@ -543,7 +548,7 @@ impl AgentDelegationService {
         if let Some(turn_id) = turn_id {
             app.runtime.cancel(turn_id).await;
         }
-        app.save().await;
+        app.save().await?;
         self.publish(scope.project_id, scope.parent_thread_id, updated.clone());
         Ok(AgentDelegationView::from(&updated))
     }
@@ -627,7 +632,7 @@ impl AgentDelegationService {
             apply_outcome(delegation, outcome);
             delegation.clone()
         };
-        app.save().await;
+        if app.save().await.is_err() { return; }
         self.publish(scope.project_id, scope.parent_thread_id, updated);
     }
 
@@ -706,7 +711,7 @@ impl AgentDelegationService {
         if changed.is_empty() {
             return;
         }
-        app.save().await;
+        if app.save().await.is_err() { return; }
         for (project_id, parent_thread_id, delegation) in changed {
             self.publish(project_id, parent_thread_id, delegation);
         }

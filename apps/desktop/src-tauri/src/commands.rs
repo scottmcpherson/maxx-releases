@@ -107,7 +107,7 @@ pub async fn set_runtime_favorite(
         }
         workspace.runtime_favorites.clone()
     };
-    state.save().await;
+    state.save().await?;
     emit(
         state.events.as_ref(),
         "runtime-favorites://changed",
@@ -140,7 +140,7 @@ pub async fn mark_thread_read(
         (changed, read_state)
     };
     if changed {
-        state.save().await;
+        state.save().await?;
         emit(
             state.events.as_ref(),
             "thread://read-state-changed",
@@ -218,7 +218,7 @@ pub async fn add_project(state: Arc<AppState>, folder_path: String) -> Result<Ch
     let mut workspace = state.workspace.lock().await;
     let project = crate::host_session::apply_add_project(&mut workspace, folder_path);
     drop(workspace);
-    state.save().await;
+    state.save().await?;
     Ok(project)
 }
 
@@ -249,7 +249,7 @@ pub async fn remove_project(state: Arc<AppState>, project_id: Uuid) -> Result<()
         state.terminals.terminate(thread_id).await;
         state.browser.revoke_thread(thread_id).await;
     }
-    state.save().await;
+    state.save().await?;
     {
         let workspace = state.workspace.lock().await;
         crate::attachments::prune_attachments(&workspace);
@@ -277,7 +277,7 @@ pub async fn add_chat(
         let mut workspace = state.workspace.lock().await;
         insert_projectless_chat(&mut workspace, &folder_path, thread.clone());
     }
-    state.save().await;
+    state.save().await?;
     emit_workspace_catalog_changed(state.events.as_ref(), CHATS_PROJECT_ID, thread.id);
     Ok(thread)
 }
@@ -299,7 +299,7 @@ pub async fn add_thread(
             .ok_or("Unknown project")?;
         project.threads.push(thread.clone());
     }
-    state.save().await;
+    state.save().await?;
     emit_workspace_catalog_changed(state.events.as_ref(), project_id, thread.id);
     Ok(thread)
 }
@@ -330,7 +330,7 @@ pub async fn create_side_chat(
         project.threads.push(thread.clone());
         thread
     };
-    state.save().await;
+    state.save().await?;
     Ok(thread)
 }
 
@@ -363,7 +363,7 @@ pub async fn remove_thread(
         state.terminals.terminate(removed_thread_id).await;
         state.browser.revoke_thread(removed_thread_id).await;
     }
-    state.save().await;
+    state.save().await?;
     {
         let workspace = state.workspace.lock().await;
         crate::attachments::prune_attachments(&workspace);
@@ -434,7 +434,7 @@ pub async fn update_thread(
         }
         thread.updated_at = AppleDate::now();
     }
-    state.save().await;
+    state.save().await?;
     Ok(())
 }
 
@@ -466,7 +466,7 @@ pub async fn add_thread_with_runtime(
             .ok_or("Unknown project")?;
         project.threads.push(thread.clone());
     }
-    state.save().await;
+    state.save().await?;
     emit_workspace_catalog_changed(state.events.as_ref(), project_id, thread.id);
     Ok(thread)
 }
@@ -565,7 +565,7 @@ pub async fn update_profiles(
         workspace.provider_profiles = profiles;
         normalize(&mut workspace);
     }
-    state.save().await;
+    state.save().await?;
     Ok(state.workspace.lock().await.provider_profiles.clone())
 }
 
@@ -589,7 +589,7 @@ pub async fn update_title_generation_runtime(
         runtime
     });
     state.workspace.lock().await.title_generation_runtime = runtime.clone();
-    state.save().await;
+    state.save().await?;
     Ok(runtime)
 }
 
@@ -883,6 +883,7 @@ pub async fn send_prompt(
     annotations: Vec<BrowserAnnotationContext>,
     text_selections: Vec<ChatTextSelection>,
 ) -> Result<PromptAdmission, String> {
+    let _admission = state.admit_turn(thread_id).await?;
     let has_terminal_extras = !attachment_paths.is_empty()
         || !attachment_ids.is_empty()
         || !annotations.is_empty()
@@ -990,13 +991,13 @@ pub async fn send_prompt(
         let messages = thread.messages[first_admitted_message..].to_vec();
         (request, title_job, messages, thread.updated_at)
     };
-    state.save().await;
+    state.save().await?;
     // Inventory must include this turn before the command returns so a concurrent
     // frontend refresh cannot miss it after optimistic set.
     state
         .runtime
         .track_turn(project_id, thread_id, turn_id, request.provider)
-        .await;
+        .await?;
     let state_arc = state.clone();
     if let Some(job) = title_job {
         let title_state = state_arc.clone();
@@ -1019,6 +1020,7 @@ pub async fn run_automation_prompt(
     thread_id: Uuid,
     prompt: String,
 ) -> Result<crate::state::TurnExecutionOutcome, String> {
+    let admission = state.admit_turn(thread_id).await?;
     if state
         .runtime
         .active_turns()
@@ -1093,11 +1095,12 @@ pub async fn run_automation_prompt(
             host_tools: Vec::new(),
         }
     };
-    state.save().await;
+    state.save().await?;
     state
         .runtime
         .track_turn(project_id, thread_id, turn_id, request.provider)
-        .await;
+        .await?;
+    drop(admission);
     Ok(state.clone().run_unattended_turn(project_id, request).await)
 }
 
@@ -1158,7 +1161,7 @@ pub async fn steer_prompt(state: Arc<AppState>, request: SteerPromptCommand) -> 
         });
         thread.updated_at = AppleDate::now();
     }
-    state.save().await;
+    state.save().await?;
     Ok(())
 }
 
@@ -1170,7 +1173,7 @@ pub async fn update_agents(
         let mut workspace = state.workspace.lock().await;
         workspace.agents = agents;
     }
-    state.save().await;
+    state.save().await?;
     let agents = state.workspace.lock().await.agents.clone();
     prune_agent_images(&agents);
     Ok(agents)
@@ -1377,6 +1380,7 @@ async fn run_agent_chain(
         if terminal != Some(ProviderTurnTerminalState::Completed) {
             break;
         }
+        let Ok(admission) = state.admit_turn(thread_id).await else { break };
         let turn_id = Uuid::new_v4();
         let request = {
             let mut workspace = state.workspace.lock().await;
@@ -1398,11 +1402,9 @@ async fn run_agent_chain(
                 false,
             )
         };
-        state.save().await;
-        state
-            .runtime
-            .track_turn(project_id, thread_id, turn_id, request.provider)
-            .await;
+        if state.save().await.is_err() { break; }
+        if state.runtime.track_turn(project_id, thread_id, turn_id, request.provider).await.is_err() { break; }
+        drop(admission);
         terminal = state.clone().run_turn(project_id, request).await;
     }
 }
@@ -1497,11 +1499,11 @@ pub async fn start_side_thread(
         project.threads.push(thread.clone());
         (request, thread, rest, folder_path)
     };
-    state.save().await;
+    state.save().await?;
     state
         .runtime
         .track_turn(project_id, thread_snapshot.id, turn_id, request.provider)
-        .await;
+        .await?;
     let state_arc = state.clone();
     tokio::spawn(run_agent_chain(
         state_arc,
@@ -1529,6 +1531,7 @@ pub async fn send_agent_prompt(
     attachment_paths: Vec<String>,
     attachment_ids: Vec<Uuid>,
 ) -> Result<Uuid, String> {
+    let _admission = state.admit_turn(thread_id).await?;
     let attachments = load_prompt_attachments(attachment_paths, attachment_ids)?;
     let annotations = Vec::new();
     let turn_id = Uuid::new_v4();
@@ -1564,11 +1567,11 @@ pub async fn send_agent_prompt(
         );
         (request, rest, folder_path)
     };
-    state.save().await;
+    state.save().await?;
     state
         .runtime
         .track_turn(project_id, thread_id, turn_id, request.provider)
-        .await;
+        .await?;
     let state_arc = state.clone();
     tokio::spawn(run_agent_chain(
         state_arc,
@@ -1678,7 +1681,7 @@ pub async fn voice_barge_in(
     if !changed {
         return Err("The turn is no longer active on this thread.".into());
     }
-    state.save().await;
+    state.save().await?;
     let _ = state
         .runtime
         .release_thread(provider, provider_instance_id, thread_id)
@@ -1728,7 +1731,7 @@ pub async fn resolve_request(
             }
         }
     }
-    state.save().await;
+    state.save().await?;
     Ok(())
 }
 

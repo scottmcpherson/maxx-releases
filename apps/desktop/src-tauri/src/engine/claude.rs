@@ -101,8 +101,10 @@ impl ProviderEngine for ClaudeEngine {
         tokio::spawn(async move {
             if let Err(error) = begin(&session, &request, sink.clone()).await {
                 let mut state = session.state.lock().await;
-                state.current_turn = None;
-                state.cancellation_requested = None;
+                if state.current_turn.as_ref().is_some_and(|(id, _)| *id == request.turn_id) {
+                    state.current_turn = None;
+                    state.cancellation_requested = None;
+                }
                 drop(state);
                 yield_error(&sink, error).await;
             }

@@ -347,7 +347,7 @@ fn interrupted_turns_close_exactly_once_with_warning_then_terminal() {
 }
 
 #[test]
-fn retention_compacts_text_and_retains_interaction_metadata_beyond_the_cap() {
+fn retention_preserves_transcript_and_metadata_while_compacting_diagnostics() {
     let policy = RuntimeRetentionPolicy {
         maximum_events_per_thread: 100,
         maximum_text_characters_per_event: 1_000,
@@ -372,8 +372,13 @@ fn retention_compacts_text_and_retains_interaction_metadata_beyond_the_cap() {
         events.push(delta);
     }
 
+    for index in 0..150 {
+        let mut diagnostic = event(turn, 153 + index, 152.0 + index as f64, RuntimeEventKind("status".into()));
+        diagnostic.payload.text = Some("d".repeat(2_000));
+        events.push(diagnostic);
+    }
     let compacted = policy.compact(&events);
-    assert!(compacted.len() <= 102, "cap plus retained metadata");
+    assert_eq!(compacted.len(), 252, "100 diagnostics plus transcript and metadata");
     assert!(
         compacted.iter().any(|e| e.id == binding.id),
         "session binding retained"
@@ -382,9 +387,12 @@ fn retention_compacts_text_and_retains_interaction_metadata_beyond_the_cap() {
         compacted.iter().any(|e| e.id == approval.id),
         "approval retained"
     );
+    assert_eq!(compacted.iter().filter(|e| e.kind.is(RuntimeEventKind::ASSISTANT_TEXT_DELTA)).count(), 150);
+    assert!(compacted.iter().filter(|e| e.kind.is(RuntimeEventKind::ASSISTANT_TEXT_DELTA))
+        .all(|e| e.payload.text.as_deref() == Some("x".repeat(2_000).as_str())));
     let truncated = compacted
         .iter()
-        .find(|e| e.kind.is(RuntimeEventKind::ASSISTANT_TEXT_DELTA))
+        .find(|e| e.kind.is("status"))
         .unwrap();
     let text = truncated.payload.text.as_ref().unwrap();
     assert!(text.contains("output compacted by Maxx"));

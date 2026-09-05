@@ -21,6 +21,8 @@ use crate::terminal::TerminalBroker;
 
 pub struct AppState {
     pub workspace: Arc<Mutex<WorkspaceDocument>>,
+    pub(crate) turn_admission: Mutex<()>,
+    pub persistence_error: Mutex<Option<String>>,
     pub persistence: WorkspacePersistence,
     persistence_writer: WorkspacePersistenceWriter,
     pub runtime: Runtime,
@@ -195,6 +197,8 @@ impl AppState {
         browser.set_initial_agent_access_enabled(document.browser.enabled);
         Self {
             workspace: Arc::new(Mutex::new(document)),
+            turn_admission: Mutex::new(()),
+            persistence_error: Mutex::new(None),
             persistence,
             persistence_writer: WorkspacePersistenceWriter::default(),
             runtime: Runtime::new(browser.clone()),
@@ -205,22 +209,21 @@ impl AppState {
         }
     }
 
-    pub fn load(browser: Arc<BrowserRuntime>, events: Arc<dyn EventSink>) -> Self {
-        let persistence = WorkspacePersistence::new(workspace_path());
-        let mut document = match persistence.load() {
-            Ok(result) => result.document,
-            Err(error) => {
-                log::warn!("workspace load failed, starting fresh: {error}");
-                WorkspaceDocument::default()
-            }
-        };
+    pub fn load(browser: Arc<BrowserRuntime>, events: Arc<dyn EventSink>) -> Result<Self, String> {
+        Self::load_from(WorkspacePersistence::new(workspace_path()), browser, events)
+    }
+
+    pub fn load_from(persistence: WorkspacePersistence, browser: Arc<BrowserRuntime>, events: Arc<dyn EventSink>) -> Result<Self, String> {
+        let mut document = persistence.load().map_err(|error| {
+            format!("Could not open {}. The original workspace was preserved: {error}", persistence.path.display())
+        })?.document;
         let duplicate_projects = crate::host_session::deduplicate_project_folders(&mut document);
         // On launch, a turn persisted without a terminal closes as interrupted.
         let recovered = close_interrupted_turns(&mut document.projects);
         if duplicate_projects > 0 || recovered > 0 {
-            let _ = persistence.save(&document);
+            persistence.save(&document).map_err(|error| error.to_string())?;
         }
-        Self::from_document(document, persistence, browser, events)
+        Ok(Self::from_document(document, persistence, browser, events))
     }
 
     pub(crate) async fn begin_voice_interruption(
@@ -258,14 +261,26 @@ impl AppState {
         self.voice_interruptions.lock().await.get(&turn_id).cloned()
     }
 
-    pub async fn save(&self) {
-        if let Err(error) = self
-            .persistence_writer
-            .save(self.workspace.clone(), self.persistence.clone())
-            .await
-        {
-            log::error!("workspace save failed: {error}");
+    pub async fn save(&self) -> Result<(), String> {
+        let result = self.persistence_writer
+            .save(self.workspace.clone(), self.persistence.clone()).await
+            .map_err(|error| format!("Changes could not be saved: {error}"));
+        *self.persistence_error.lock().await = result.as_ref().err().cloned();
+        if let Err(error) = &result { log::error!("{error}"); }
+        // Also report failures from background checkpoints/title updates, where
+        // there is no command caller to receive an error. A later save clears it.
+        self.events.emit_ephemeral("workspace://persistence", serde_json::json!({
+            "error": result.as_ref().err(),
+        }));
+        result
+    }
+
+    pub(crate) async fn admit_turn(&self, thread_id: Uuid) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let guard = self.turn_admission.lock().await;
+        if self.runtime.active_turns().await.iter().any(|turn| turn.thread_id == thread_id) {
+            return Err("This chat already has a running turn.".into());
         }
+        Ok(guard)
     }
 
     /// Run one provider turn end to end: stream stamped events into the
@@ -408,7 +423,7 @@ impl AppState {
                 // Turn streaming must not wait on a whole-workspace snapshot.
                 // The persistence writer coalesces overlapping checkpoints and
                 // the terminal path still awaits the final durable save.
-                tokio::spawn(async move { checkpoint.save().await });
+                tokio::spawn(async move { let _ = checkpoint.save().await; });
             }
             if interaction_requested {
                 needs_attention = Some(
@@ -472,7 +487,10 @@ impl AppState {
         }
         interruptions.remove(&turn_id);
         drop(interruptions);
-        self.save().await;
+        if let Err(error) = self.save().await {
+            terminal_state = Some(ProviderTurnTerminalState::Failed);
+            failure_detail = Some(error);
+        }
         emit(
             self.events.as_ref(),
             "turn://finished",

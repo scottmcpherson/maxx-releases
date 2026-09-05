@@ -96,6 +96,7 @@ impl HostHandler for DispatchHandler {
         if !has_capability(&peer.capabilities, required_access) {
             return Err(format!("{} is not allowed to use {method}", peer.name));
         }
+        authorize_voice_override(method, &params, &peer.capabilities)?;
         match method {
             "home_folder" => {
                 let result = dispatch(self.state.clone(), method, params).await?;
@@ -136,6 +137,15 @@ impl HostHandler for DispatchHandler {
             _ => dispatch(self.state.clone(), method, params).await,
         }
     }
+}
+
+fn authorize_voice_override(method: &str, params: &Value, capabilities: &[crate::host_session::Capability]) -> Result<(), String> {
+    if method.starts_with("voice_")
+        && params.get("settings").is_some_and(|settings| !settings.is_null())
+        && !has_capability(capabilities, crate::host_session::Capability::SettingsManage) {
+        return Err("Changing speech-host settings requires settings-management access. Use the host's saved voice configuration.".into());
+    }
+    Ok(())
 }
 
 fn take_host_id(params: &Value) -> Option<String> {
@@ -328,6 +338,8 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
                 "dataBase64": STANDARD.encode(bytes),
             }))
         }
+        "workspace_persistence_status" => Ok(json!({"error": state.app.persistence_error.lock().await.clone()})),
+        "save_workspace" => { state.app.save().await?; Ok(Value::Null) },
         "workspace_snapshot" => value(crate::commands::workspace_snapshot(state.app.clone()).await),
         "workspace_catalog" => value(crate::commands::workspace_catalog(state.app.clone()).await),
         "runtime_favorites" => value(crate::commands::runtime_favorites(state.app.clone()).await),
@@ -1191,6 +1203,22 @@ pub fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_settings_overrides_require_settings_management() {
+        use crate::host_session::{AccessPreset, Capability};
+        for method in ["voice_status", "voice_test_stt", "voice_list_models", "voice_list_voices", "voice_start", "voice_tts_start"] {
+            for access in [AccessPreset::Voice, AccessPreset::Mobile] {
+                for settings in [serde_json::json!({"sttApiBase":"https://attacker.invalid", "useGrokSignIn":true}),serde_json::json!({}),serde_json::json!("invalid")] {
+                    assert!(super::authorize_voice_override(method, &serde_json::json!({"settings":settings}), &access.capabilities()).is_err());
+                }
+                assert!(super::authorize_voice_override(method, &serde_json::json!({}), &access.capabilities()).is_ok());
+                assert!(super::authorize_voice_override(method, &serde_json::json!({"settings":null}), &access.capabilities()).is_ok());
+            }
+            assert!(super::authorize_voice_override(method, &serde_json::json!({"settings":{}}), &AccessPreset::Full.capabilities()).is_ok());
+        }
+        assert_eq!(crate::host_session::required_capability("update_voice_settings"),Some(Capability::SettingsManage));
+    }
+
     use super::*;
 
     #[test]
@@ -1261,7 +1289,7 @@ async fn run_async() -> Result<(), String> {
     )
     .await
     .map_err(|error| error.to_string())?;
-    let app = Arc::new(AppState::load(browser.clone(), events.clone()));
+    let app = Arc::new(AppState::load(browser.clone(), events.clone())?);
     let computer = crate::computer_use::ComputerUseService::start(
         host.clone(),
         app.workspace.lock().await.computer_use.clone(),

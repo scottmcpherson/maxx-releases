@@ -36,7 +36,6 @@ export class MobileTtsPlayer {
     this.client = client;
     await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true });
     const start = await client.request<TtsStart>("voice_tts_start", {
-      settings,
       text,
       voiceId: settings.voiceID,
     });

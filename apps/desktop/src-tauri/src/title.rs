@@ -250,7 +250,7 @@ impl AppState {
             thread.title = title.clone();
             thread.updated_at = AppleDate::now();
         }
-        self.save().await;
+        if self.save().await.is_err() { return; }
         emit(
             self.events.as_ref(),
             "thread://title-updated",

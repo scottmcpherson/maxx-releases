@@ -624,6 +624,8 @@ impl RuntimeRetentionPolicy {
                     || e.kind.is(RuntimeEventKind::TURN_TERMINAL)
                     || e.kind.is(RuntimeEventKind::APPROVAL_REQUEST)
                     || e.kind.is(RuntimeEventKind::USER_INPUT_REQUEST)
+                    || e.kind.is(RuntimeEventKind::ASSISTANT_TEXT_DELTA)
+                    || e.kind.is(RuntimeEventKind::ASSISTANT_TEXT)
             })
             .cloned()
             .collect();
@@ -633,7 +635,12 @@ impl RuntimeRetentionPolicy {
     }
 
     fn compact_event(&self, mut event: ProviderRuntimeEvent) -> ProviderRuntimeEvent {
-        event.payload.text = self.truncate(event.payload.text.take());
+        // Assistant text is the renderer's durable transcript. Its canonical
+        // message references these events, including when old diagnostics expire.
+        if !event.kind.is(RuntimeEventKind::ASSISTANT_TEXT_DELTA)
+            && !event.kind.is(RuntimeEventKind::ASSISTANT_TEXT) {
+            event.payload.text = self.truncate(event.payload.text.take());
+        }
         event.payload.detail = self.truncate(event.payload.detail.take());
         event.payload.output = self.truncate(event.payload.output.take());
         event.payload.diff = self.truncate(event.payload.diff.take());
@@ -786,7 +793,7 @@ impl WorkspacePersistence {
     }
 
     pub fn load(&self) -> Result<LoadResult, CoreError> {
-        if !self.path.exists() {
+        if matches!(std::fs::symlink_metadata(&self.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
             let mut document = WorkspaceDocument::default();
             normalize(&mut document);
             return Ok(LoadResult {

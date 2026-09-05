@@ -61,6 +61,7 @@ impl AccessPreset {
 pub fn required_capability(method: &str) -> Option<Capability> {
     match method {
         "workspace_snapshot"
+        | "workspace_persistence_status"
         | "workspace_catalog"
         | "runtime_favorites"
         | "thread_snapshot"
@@ -76,7 +77,8 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         | "list_provider_models"
         | "list_provider_commands"
         | "resolve_media_source" => Some(Capability::WorkspaceRead),
-        "create_folder"
+        "save_workspace"
+        | "create_folder"
         | "git_checkout"
         | "git_create_branch"
         | "git_commit"
@@ -132,18 +134,31 @@ pub fn required_capability(method: &str) -> Option<Capability> {
         | "update_computer_use_settings"
         | "update_browser_settings"
         | "computer_use_request_permission"
-        | "computer_use_test" => Some(Capability::SettingsManage),
+        | "computer_use_test"
+        | "update_voice_settings" => Some(Capability::SettingsManage),
         "voice_status"
         | "voice_test_stt"
         | "voice_list_models"
         | "voice_list_voices"
-        | "update_voice_settings"
         | "voice_start"
         | "voice_send_audio"
         | "voice_stop"
         | "voice_tts_start"
         | "voice_tts_read"
         | "voice_tts_cancel" => Some(Capability::VoiceControl),
+        _ => None,
+    }
+}
+
+pub fn required_event_capability(event: &str) -> Option<Capability> {
+    match event {
+        "voice://event" => Some(Capability::VoiceControl),
+        "browser://reveal" => Some(Capability::BrowserControl),
+        "runtime://event" | "runtime-favorites://changed" | "turn://finished"
+        | "thread://read-state-changed" | "thread://title-updated"
+        | "workspace://catalog-changed" | "workspace://persistence"
+        | "delegation://updated" | "automation://changed"
+        | "notification://automation" | "notification://turn-finished" => Some(Capability::WorkspaceRead),
         _ => None,
     }
 }

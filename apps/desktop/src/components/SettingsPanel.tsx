@@ -1394,6 +1394,7 @@ function VoiceSettingsSection() {
   const hostStatus = useAppStore((state) => state.hostStatus);
   const saveVoiceSettings = useAppStore((state) => state.saveVoiceSettings);
   const settings: VoiceSettings = stored ?? DEFAULT_VOICE_SETTINGS;
+  const remoteSpeech = Boolean(settings.speechHostID && settings.speechHostID !== "local");
   const [status, setStatus] = useState<VoiceCredentialStatus | null>(null);
   const [testResult, setTestResult] = useState<VoiceProviderTestResult | null>(null);
   const [testing, setTesting] = useState(false);
@@ -1417,7 +1418,7 @@ function VoiceSettingsSection() {
   // show whose sign-in was found, not wait for the next dictation attempt.
   useEffect(() => {
     let current = true;
-    if (settings.sttProvider !== "openai-compatible" || !settings.sttApiBase.trim()) {
+    if (remoteSpeech || settings.sttProvider !== "openai-compatible" || !settings.sttApiBase.trim()) {
       setSttModels([]);
       setSttModelsError(null);
       return () => { current = false; };
@@ -1434,7 +1435,7 @@ function VoiceSettingsSection() {
         setSttModelsError(`Model discovery unavailable; enter the model ID manually. ${String(reason)}`);
       });
     return () => { current = false; };
-  }, [settings.sttProvider, settings.sttApiBase, settings.speechHostID]);
+  }, [remoteSpeech, settings.sttProvider, settings.sttApiBase, settings.speechHostID]);
 
   useEffect(() => {
     let current = true;
@@ -1491,7 +1492,7 @@ function VoiceSettingsSection() {
   useEffect(() => {
     let current = true;
     const endpoint = settings.ttsApiBase.trim();
-    if (!endpoint) {
+    if (!remoteSpeech && !endpoint) {
       setVoiceCatalog([]);
       setVoiceCatalogLoading(false);
       setVoiceCatalogError("Configure a TTS endpoint, then choose or enter a voice ID.");
@@ -1515,7 +1516,7 @@ function VoiceSettingsSection() {
         if (current) setVoiceCatalogLoading(false);
       });
     return () => { current = false; };
-  }, [settings, settings.speechHostID, settings.ttsApiBase, settings.ttsProvider]);
+  }, [remoteSpeech, settings, settings.speechHostID, settings.ttsApiBase, settings.ttsProvider]);
 
   useEffect(() => () => {
     void ttsPlayerRef.current?.dispose();
@@ -1577,7 +1578,7 @@ function VoiceSettingsSection() {
 
   const testVoice = () => {
     const ttsApiBase = ttsEndpointDraft.trim();
-    if (!ttsApiBase || !draftVoiceSelection.model) {
+    if (!remoteSpeech && (!ttsApiBase || !draftVoiceSelection.model)) {
       setTtsTestMessage("Configure a TTS endpoint and model before testing voice.");
       return;
     }
@@ -1662,6 +1663,8 @@ function VoiceSettingsSection() {
             <p className="text-xs leading-relaxed text-muted-foreground">Configure the service that turns speech into text.</p>
           </header>
           <Card className={settingsCardClass} aria-label="Transcription settings">
+            {remoteSpeech && <p className="p-4 text-sm text-muted-foreground">Speech uses the provider settings saved on {speechHostLabel}. Configure endpoints, models, language, and credentials on that host.</p>}
+            {!remoteSpeech && <>
             <div className={settingsRowClass}>
           <span className={settingsRowCopyClass}>
             <strong>Speech-to-text provider</strong>
@@ -1752,6 +1755,8 @@ function VoiceSettingsSection() {
             ))}
           </NativeSelect>
         </div>
+
+        </>}
 
         <div className={settingsCompactControlRowClass}>
           <span className={settingsRowCopyClass}>
@@ -1874,6 +1879,7 @@ function VoiceSettingsSection() {
             <p className="text-xs leading-relaxed text-muted-foreground">Send synthesized replies from {speechHostLabel} to local playback.</p>
           </header>
           <Card className={settingsCardClass} aria-label="Speech output settings">
+        {!remoteSpeech && <>
         <div className={settingsRowClass}>
           <span className={settingsRowCopyClass}><strong>TTS provider</strong><small>Uses the standard OpenAI-compatible speech endpoint and self-describing WAV audio.</small></span>
           <NativeSelect className="w-full" aria-label="Text-to-speech provider" value={settings.ttsProvider} disabled>
@@ -1902,6 +1908,7 @@ function VoiceSettingsSection() {
             onBlur={commitTtsSettings}
           />
         </div>
+        </>}
         <div className={settingsRowClass}>
           <span className={settingsRowCopyClass}>
             <strong>Voice</strong>
@@ -1955,7 +1962,7 @@ function VoiceSettingsSection() {
               <Button
                 variant="secondary"
                 type="button"
-                disabled={!ttsEndpointDraft.trim() || !draftVoiceSelection.model || !voiceIsSelected}
+                disabled={(!remoteSpeech && (!ttsEndpointDraft.trim() || !draftVoiceSelection.model)) || !voiceIsSelected}
                 onClick={testVoice}
               >
                 Test voice

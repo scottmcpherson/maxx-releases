@@ -674,7 +674,7 @@ pub async fn update_voice_settings(
         let mut workspace = state.workspace.lock().await;
         workspace.voice = settings.clone();
     }
-    state.save().await;
+    state.save().await?;
     Ok(settings)
 }
 

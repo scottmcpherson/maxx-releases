@@ -358,6 +358,57 @@ class VoiceServiceTests(unittest.TestCase):
         with self.assertRaises(WebSocketProtocolError):
             read_frame(io.BytesIO(wire))
 
+
+    def test_replacement_failure_before_backups_preserves_originals(self) -> None:
+        paths = [self.registry_path, self.voice_data_dir / "scarlett/reference.wav", self.voice_data_dir / "scarlett/reference.md"]
+        original = [path.read_bytes() for path in paths]
+        for failed_copy in [1, 2]:
+            with self.subTest(failed_copy=failed_copy):
+                from voice_service import cli
+                copy = cli._copy_atomically
+                calls = 0
+                def failing_copy(source, destination):
+                    nonlocal calls
+                    calls += 1
+                    if calls == failed_copy:
+                        raise OSError("staging disk full")
+                    return copy(source, destination)
+                with mock.patch.object(cli, "_copy_atomically", side_effect=failing_copy):
+                    with self.assertRaises(OSError):
+                        register_voice(registry_path=self.registry_path, voice_data_dir=self.voice_data_dir,
+                            audio_source=self.sources / "scarlett.wav", transcript_source=self.sources / "scarlett.md",
+                            name="Scarlett", model="qwen3-tts-base", voice_id="scarlett", consent=True, replace=True)
+                self.assertEqual([path.read_bytes() for path in paths], original)
+
+    def test_replace_partial_backup_and_symlink_install_failure_preserves_originals(self) -> None:
+        paths = [self.voice_data_dir / "scarlett/reference.wav", self.voice_data_dir / "scarlett/reference.md"]
+        for path in paths:
+            target = path.with_name("actual-" + path.name)
+            path.replace(target)
+            path.symlink_to(target.name)
+        original = [path.read_bytes() for path in paths]
+        original_registry = self.registry_path.read_bytes()
+        replace_path = Path.replace
+        for failed_move in [2, 4]:
+            with self.subTest(failed_move=failed_move):
+                calls = 0
+                def failing_replace(source, destination):
+                    nonlocal calls
+                    # Ignore the atomic staging copies; fail a backup or install.
+                    if source in paths or source.parent.name.startswith(".voice-stage-"):
+                        calls += 1
+                        if calls == failed_move:
+                            raise OSError("injected move failure")
+                    return replace_path(source, destination)
+                with mock.patch.object(Path, "replace", failing_replace):
+                    with self.assertRaises(OSError):
+                        register_voice(registry_path=self.registry_path, voice_data_dir=self.voice_data_dir,
+                            audio_source=self.sources / "scarlett.wav", transcript_source=self.sources / "scarlett.md",
+                            name="Scarlett", model="qwen3-tts-base", voice_id="scarlett", consent=True, replace=True)
+                self.assertTrue(all(path.is_symlink() for path in paths))
+                self.assertEqual([path.read_bytes() for path in paths], original)
+                self.assertEqual(self.registry_path.read_bytes(), original_registry)
+
     def test_replace_failure_preserves_old_references_and_registry(self) -> None:
         old_registry = self.registry_path.read_bytes()
         old_audio = (self.voice_data_dir / "scarlett" / "reference.wav").read_bytes()

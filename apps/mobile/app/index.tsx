@@ -1,4 +1,5 @@
 import { ActivityIndicator, StyleSheet, View } from "react-native";
+import { WorkspaceSaveNotice } from "../src/chat/WorkspaceSaveNotice";
 import { ChatApp } from "../src/chat/ChatApp";
 import { PairingScreen } from "../src/pairing/PairingScreen";
 import { useConnection } from "../src/connection/ConnectionProvider";
@@ -16,7 +17,7 @@ export default function Index() {
   }
 
   if (state.status === "unpaired" || !workspace) return <PairingScreen />;
-  return <ChatApp />;
+  return <View style={{ flex: 1 }}><WorkspaceSaveNotice /><ChatApp /></View>;
 }
 
 const styles = StyleSheet.create({

@@ -246,8 +246,8 @@ describe("voice IPC", () => {
 
     expect(invoke.mock.calls).toEqual([
       ["voice_microphone_access", {}],
-      ["voice_status", { settings: DEFAULT_VOICE_SETTINGS, hostId: "paired-mac" }],
-      ["voice_start", { settings: DEFAULT_VOICE_SETTINGS, hostId: "paired-mac" }],
+      ["voice_status", { hostId: "paired-mac" }],
+      ["voice_start", { hostId: "paired-mac" }],
       ["voice_send_audio", { session: 7, chunk: "AQI=", sequence: 12, hostId: "paired-mac" }],
       ["voice_stop", { session: 7, hostId: "paired-mac" }],
     ]);
@@ -265,6 +265,7 @@ describe("voice IPC", () => {
   });
 
   it("routes speech catalogs, TTS start, bounded reads, and cancellation to the speech host", async () => {
+    await ipc.voiceTestStt(DEFAULT_VOICE_SETTINGS, "paired-mac");
     await ipc.voiceListModels(DEFAULT_VOICE_SETTINGS, "paired-mac");
     await ipc.voiceListVoices(DEFAULT_VOICE_SETTINGS, "paired-mac");
     await ipc.voiceTtsStart(DEFAULT_VOICE_SETTINGS, "Hello", "voice-1", "paired-mac");
@@ -272,9 +273,10 @@ describe("voice IPC", () => {
     await ipc.voiceTtsCancel(4, "paired-mac");
 
     expect(invoke.mock.calls).toEqual([
-      ["voice_list_models", { settings: DEFAULT_VOICE_SETTINGS, hostId: "paired-mac" }],
-      ["voice_list_voices", { settings: DEFAULT_VOICE_SETTINGS, hostId: "paired-mac" }],
-      ["voice_tts_start", { settings: DEFAULT_VOICE_SETTINGS, text: "Hello", voiceId: "voice-1", hostId: "paired-mac" }],
+      ["voice_test_stt", { hostId: "paired-mac" }],
+      ["voice_list_models", { hostId: "paired-mac" }],
+      ["voice_list_voices", { hostId: "paired-mac" }],
+      ["voice_tts_start", { text: "Hello", voiceId: "voice-1", hostId: "paired-mac" }],
       ["voice_tts_read", { session: 4, afterSequence: -1, maxBytes: 4096, hostId: "paired-mac" }],
       ["voice_tts_cancel", { session: 4, hostId: "paired-mac" }],
     ]);

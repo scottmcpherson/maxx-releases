@@ -11,7 +11,7 @@ pub async fn update_browser_settings(
         let mut workspace = state.workspace.lock().await;
         workspace.browser = settings.clone();
     }
-    state.save().await;
+    state.save().await?;
     state.runtime.reload_host_tools().await;
     state.terminals.shutdown().await;
     Ok(settings)

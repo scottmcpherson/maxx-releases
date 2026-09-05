@@ -10,6 +10,7 @@ import { matchesKeyboardShortcut } from "./keyboardShortcuts";
 import { useLayoutWidth } from "./layout";
 import { canFitPinnedSummary } from "./summary";
 import { isNativeMenuShortcut, menuAcceleratorFor } from "./menu";
+import { WorkspaceSaveNotice } from "./components/WorkspaceSaveNotice";
 import { UpdateToast } from "./components/UpdateToast";
 import { HostConnectionMonitor } from "./components/HostConnectionMonitor";
 import { ipc } from "./ipc";
@@ -313,6 +314,7 @@ export default function App() {
 
   return (
     <div className="zoom-viewport">
+      <WorkspaceSaveNotice />
       {/*
         Scaled surface: laid out smaller (100%/scale) then transform-scaled up so
         the whole shell — including the right context rail — still fits the window.

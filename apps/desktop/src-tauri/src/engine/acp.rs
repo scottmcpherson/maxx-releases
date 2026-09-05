@@ -310,7 +310,11 @@ impl ProviderEngine for AcpEngine {
             .insert(request.turn_id, key);
         tokio::spawn(async move {
             if let Err(error) = begin(&session, arguments, &request, sink.clone()).await {
-                session.state.lock().await.current_turn = None;
+                let mut state = session.state.lock().await;
+                if state.current_turn.as_ref().is_some_and(|(id, _)| *id == request.turn_id) {
+                    state.current_turn = None;
+                }
+                drop(state);
                 yield_error(&sink, error).await;
             }
         });

@@ -22,6 +22,7 @@ async fn collect_turn(
     runtime: &Runtime,
     request: TurnRequest,
 ) -> Vec<maxx_core::contract::ProviderRuntimeEvent> {
+    let turn_id = request.turn_id;
     let mut events = runtime.events_for(Uuid::nil(), request).await;
     let mut collected = Vec::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -38,6 +39,7 @@ async fn collect_turn(
             Err(_) => panic!("fake OMP turn timed out; events so far: {collected:?}"),
         }
     }
+    runtime.finish_turn(turn_id).await;
     collected
 }
 

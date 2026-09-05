@@ -162,6 +162,14 @@ async fn fake_omp_agent_runs_in_an_owned_depth_one_child_chat_and_reuses_its_ses
     assert_eq!(first.agents[0].status, AgentDelegationStatus::Completed);
     assert_eq!(first.agents[0].output.as_deref(), Some("OMP configured"));
 
+    // A direct turn on the child must reject a delegated follow-up before any mutation.
+    let direct_turn = Uuid::new_v4();
+    app.runtime.track_turn(project_id, started.child_thread_id, direct_turn, ChatProvider::Omp).await.unwrap();
+    let before = app.workspace.lock().await.projects.clone();
+    assert!(agents.send_to_agent(&scope, started.id, "Rejected follow-up".into()).await.is_err());
+    assert_eq!(app.workspace.lock().await.projects, before);
+    app.runtime.finish_turn(direct_turn).await;
+
     let follow_up = agents
         .send_to_agent(&scope, started.id, "Fix the remaining tests.".into())
         .await

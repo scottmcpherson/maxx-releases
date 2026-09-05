@@ -196,8 +196,12 @@ impl Runtime {
         thread_id: Uuid,
         turn_id: Uuid,
         provider: ChatProvider,
-    ) {
-        self.live_turns.lock().await.insert(
+    ) -> Result<(), String> {
+        let mut turns = self.live_turns.lock().await;
+        if turns.iter().any(|(id, live)| *id != turn_id && live.thread_id == thread_id) {
+            return Err("This chat already has a running turn.".into());
+        }
+        turns.insert(
             turn_id,
             LiveTurn {
                 project_id,
@@ -205,6 +209,7 @@ impl Runtime {
                 provider,
             },
         );
+        Ok(())
     }
 
     /// Begin a turn and return the canonical event stream. The receiver yields
@@ -217,13 +222,13 @@ impl Runtime {
         let (event_tx, event_rx) = mpsc::channel::<ProviderRuntimeEvent>(1024);
         let (draft_tx, draft_rx) = mpsc::channel(1024);
         // Idempotent with `track_turn` from send_prompt.
-        self.track_turn(
-            project_id,
-            request.thread_id,
-            request.turn_id,
-            request.provider,
-        )
-        .await;
+        if let Err(error) = self.track_turn(
+            project_id, request.thread_id, request.turn_id, request.provider,
+        ).await {
+            let mut stamper = TurnStamper::new(request.provider_instance_id, request.thread_id, request.turn_id);
+            for event in stamper.fail(error) { let _ = event_tx.send(event).await; }
+            return event_rx;
+        }
 
         request
             .host_tools
@@ -639,7 +644,7 @@ mod tests {
 
         runtime
             .track_turn(project_id, thread_id, turn_id, ChatProvider::Claude)
-            .await;
+            .await.unwrap();
         let inventory = runtime.active_turns().await;
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].turn_id, turn_id);

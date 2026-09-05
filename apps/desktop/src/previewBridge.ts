@@ -384,6 +384,8 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "workspace_snapshot":
       result = params.hostId === remoteHost.id ? remoteWorkspace : localWorkspace;
       break;
+    case "workspace_persistence_status": return { error: null } as T;
+    case "save_workspace": return null as T;
     case "workspace_catalog": {
       const workspace = params.hostId === remoteHost.id ? remoteWorkspace : localWorkspace;
       result = {

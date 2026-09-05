@@ -541,9 +541,10 @@ export const ipc = {
   openAgentImageDialog: () => invoke<string | null>("dialog_open_agent_image"),
   // Voice dictation. Rust owns the credential and the socket; the webview only
   // captures audio and renders what comes back. `hostId` routes execution;
-  // settings remain client-owned and are sent as an explicit snapshot.
+  // remote capture/playback uses the speech host's saved settings. Explicit
+  // overrides are reserved for settings-management clients.
   voiceStatus: (settings?: VoiceSettings, hostId?: string | null) =>
-    invokeOnHost<VoiceCredentialStatus>(hostId, "voice_status", settings ? { settings } : {}),
+    invokeOnHost<VoiceCredentialStatus>(hostId, "voice_status", settings && (!hostId || hostId === "local") ? { settings } : {}),
   voiceMicrophoneAccess: () => invoke<VoiceMicrophoneAccess>("voice_microphone_access"),
   updateVoiceSettings: (settings: VoiceSettings) =>
     invoke<VoiceSettings>("update_voice_settings", { settings }),
@@ -557,18 +558,18 @@ export const ipc = {
   computerUseRelaunch: () => invoke<void>("computer_use_relaunch"),
   computerUseTest: () => invoke<ComputerUseTestResult>("computer_use_test"),
   voiceTestStt: (settings?: VoiceSettings, hostId?: string | null) =>
-    invokeOnHost<VoiceProviderTestResult>(hostId, "voice_test_stt", settings ? { settings } : {}),
+    invokeOnHost<VoiceProviderTestResult>(hostId, "voice_test_stt", settings && (!hostId || hostId === "local") ? { settings } : {}),
   voiceListVoices: (settings: VoiceSettings, hostId?: string | null) =>
-    invokeOnHost<VoiceProfile[]>(hostId, "voice_list_voices", { settings }),
+    invokeOnHost<VoiceProfile[]>(hostId, "voice_list_voices", settings && (!hostId || hostId === "local") ? { settings } : {}),
   voiceListModels: (settings: VoiceSettings, hostId?: string | null) =>
-    invokeOnHost<VoiceModel[]>(hostId, "voice_list_models", { settings }),
+    invokeOnHost<VoiceModel[]>(hostId, "voice_list_models", settings && (!hostId || hostId === "local") ? { settings } : {}),
   voiceTtsStart: (
     settings: VoiceSettings,
     text: string,
     voiceId?: string | null,
     hostId?: string | null,
   ) => invokeOnHost<VoiceTtsStartResult>(hostId, "voice_tts_start", {
-    settings,
+    ...(!hostId || hostId === "local" ? { settings } : {}),
     text,
     voiceId: voiceId ?? null,
   }),
@@ -586,7 +587,7 @@ export const ipc = {
     invokeOnHost<void>(hostId, "voice_tts_cancel", { session }),
   /** Resolves as soon as the session exists — the socket is still connecting. */
   voiceStart: (settings?: VoiceSettings, hostId?: string | null) =>
-    invokeOnHost<number>(hostId, "voice_start", settings ? { settings } : {}),
+    invokeOnHost<number>(hostId, "voice_start", settings && (!hostId || hostId === "local") ? { settings } : {}),
   voiceSendAudio: (session: number, chunk: string, sequence: number, hostId?: string | null) =>
     invokeOnHost<void>(hostId, "voice_send_audio", { session, chunk, sequence }),
   /** Drains: the last utterance still lands before the session ends. */
@@ -684,6 +685,9 @@ export const ipc = {
   onBrowserError: (handler: (error: { tabId: string; code: string; message: string }) => void): Promise<UnlistenFn> =>
     listen("browser://error", handler),
 
+  workspacePersistenceStatus: (hostId?: string | null) => invokeOnHost<{ error: string | null }>(hostId, "workspace_persistence_status"),
+  saveWorkspace: (hostId?: string | null) => invokeOnHost<void>(hostId, "save_workspace"),
+  onWorkspacePersistence: (handler: (status: { error: string | null }) => void) => listen("workspace://persistence", handler),
   onRuntimeEvent: (handler: (envelope: RuntimeEventEnvelope) => void): Promise<UnlistenFn> =>
     listen<RuntimeEventEnvelope>("runtime://event", handler),
   onTurnFinished: (handler: (envelope: TurnFinishedEnvelope) => void): Promise<UnlistenFn> =>

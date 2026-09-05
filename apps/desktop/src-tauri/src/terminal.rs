@@ -419,7 +419,7 @@ impl TerminalBroker {
             thread.updated_at = AppleDate::now();
         }
         sessions.insert(thread_id, session.clone());
-        state.save().await;
+        state.save().await?;
         Ok(session.status())
     }
 
@@ -762,7 +762,7 @@ impl TerminalBroker {
             }
         }
         self.sessions.lock().await.remove(&thread_id);
-        state.save().await;
+        state.save().await?;
         Ok(())
     }
 

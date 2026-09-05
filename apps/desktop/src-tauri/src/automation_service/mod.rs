@@ -693,7 +693,7 @@ impl AutomationService {
             stored.updated_at = AppleDate::now();
             thread.provider_instance_id = Some(profile_id);
             drop(workspace);
-            app.save().await;
+            app.save().await?;
         }
         Ok((project_id, thread))
     }
@@ -749,7 +749,7 @@ impl AutomationService {
         thread.speed = runtime.speed.clone();
         thread.updated_at = AppleDate::now();
         drop(workspace);
-        app.save().await;
+        app.save().await?;
         Ok(())
     }
 
@@ -914,7 +914,7 @@ impl AutomationService {
                             });
                             thread.updated_at = AppleDate::now();
                             drop(workspace);
-                            app.save().await;
+                            app.save().await?;
                         }
                     }
                 }

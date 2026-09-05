@@ -776,7 +776,7 @@ export function useVoiceConversation(options: {
 
   const start = useCallback(() => {
     if (!enabled || !binding) return;
-    if (!settings.ttsApiBase.trim() || !settings.ttsModel.trim() || !settings.voiceID.trim()) {
+    if ((!settings.speechHostID || settings.speechHostID === "local") && (!settings.ttsApiBase.trim() || !settings.ttsModel.trim()) || !settings.voiceID.trim()) {
       setSnapshot({ ...IDLE_CONVERSATION, state: "error", error: "Conversation requires a TTS endpoint, model, and named voice." });
       return;
     }
@@ -1001,8 +1001,8 @@ export function useVoiceConversation(options: {
 
   const isActive = snapshot.state !== "idle" && snapshot.state !== "ended";
   const canStart = enabled
-    && settings.ttsApiBase.trim().length > 0
-    && settings.ttsModel.trim().length > 0
+    && ((settings.speechHostID && settings.speechHostID !== "local") || (settings.ttsApiBase.trim().length > 0
+    && settings.ttsModel.trim().length > 0))
     && settings.voiceID.trim().length > 0;
   return useMemo(() => ({
     snapshot,
