@@ -715,6 +715,20 @@ async fn dispatch(state: Arc<SidecarState>, method: &str, params: Value) -> Resu
             crate::commands::provider_health(state.app.clone(), required(&params, "profileId")?)
                 .await,
         ),
+        "provider_update_status" => value(
+            crate::provider_updates::provider_update_status(
+                state.app.clone(),
+                required(&params, "profileId")?,
+            )
+            .await,
+        ),
+        "update_provider" => value(
+            crate::provider_updates::update_provider(
+                state.app.clone(),
+                required(&params, "profileId")?,
+            )
+            .await,
+        ),
         "list_provider_models" => value(
             crate::commands::list_provider_models(
                 state.app.clone(),

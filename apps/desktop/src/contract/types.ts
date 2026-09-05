@@ -623,6 +623,16 @@ export interface ProviderHealth {
   message: string;
 }
 
+export type ProviderUpdateState = "upToDate" | "available" | "unavailable" | "failed";
+
+export interface ProviderUpdateStatus {
+  profileID: string;
+  state: ProviderUpdateState;
+  currentVersion?: string;
+  latestVersion?: string;
+  message: string;
+}
+
 /**
  * Maxx-owned scheduled work. The scheduler is intentionally provider-neutral:
  * providers receive an execution request only when Maxx fires the schedule.

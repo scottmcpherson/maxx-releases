@@ -13,6 +13,7 @@ pub mod host;
 pub mod host_session;
 pub mod host_tools;
 pub mod media;
+pub mod provider_updates;
 pub mod sidecar;
 pub mod state;
 pub mod terminal;

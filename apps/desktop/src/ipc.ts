@@ -54,6 +54,7 @@ import {
   ComputerUseStatus,
   ComputerUseTestResult,
   ProviderHealth,
+  ProviderUpdateStatus,
   ProviderCommandCatalog,
   ProviderModelCatalog,
   ProviderProfile,
@@ -433,6 +434,10 @@ export const ipc = {
     hostId?: string | null,
   ) => invokeOnHost<void>(hostId, "resolve_request", { projectId, threadId, requestId, decision }),
   providerHealth: (profileId: string) => invoke<ProviderHealth>("provider_health", { profileId }),
+  providerUpdateStatus: (profileId: string) =>
+    invoke<ProviderUpdateStatus>("provider_update_status", { profileId }),
+  updateProvider: (profileId: string) =>
+    invoke<ProviderUpdateStatus>("update_provider", { profileId }),
   listProviderModels: (
     provider: ChatProvider,
     profileId?: string,

@@ -468,6 +468,32 @@ async function invoke<T>(method: string, rawParams: unknown = {}): Promise<T> {
     case "provider_health":
       result = { profileID: params.profileId, state: "ready", message: "Ready in browser preview" };
       break;
+    case "provider_update_status":
+      result = params.profileId === "codex-default"
+        ? {
+            profileID: params.profileId,
+            state: "available",
+            currentVersion: "0.147.0",
+            latestVersion: "0.153.2",
+            message: "An update is available.",
+          }
+        : {
+            profileID: params.profileId,
+            state: "upToDate",
+            currentVersion: "1.0.0",
+            latestVersion: "1.0.0",
+            message: "This harness is up to date.",
+          };
+      break;
+    case "update_provider":
+      result = {
+        profileID: params.profileId,
+        state: "upToDate",
+        currentVersion: "0.153.2",
+        latestVersion: "0.153.2",
+        message: "This harness is up to date.",
+      };
+      break;
     case "voice_status":
       result = {
         source: "none",

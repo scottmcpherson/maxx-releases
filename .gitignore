@@ -41,3 +41,4 @@ performance-results/
 # Local verification artifacts
 /.maxx-dev/
 /.maxx-ocu-preview.png
+.firecrawl/

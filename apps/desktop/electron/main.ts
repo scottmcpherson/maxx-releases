@@ -245,7 +245,7 @@ const RUNTIME_METHODS = new Set([
   "add_thread_with_runtime", "remove_thread", "update_thread", "update_profiles",
   "mark_thread_read",
   "update_title_generation_runtime", "update_agents", "import_agent_image", "send_prompt",
-  "create_side_chat", "start_side_thread", "send_agent_prompt", "steer_prompt", "cancel_turn", "resolve_request", "provider_health",
+  "create_side_chat", "start_side_thread", "send_agent_prompt", "steer_prompt", "cancel_turn", "resolve_request", "provider_health", "provider_update_status", "update_provider",
   "terminal_support", "terminal_start", "terminal_status", "terminal_input", "terminal_resize",
   "terminal_read", "terminal_stop", "shell_terminal_start", "shell_terminal_status",
   "shell_terminal_input", "shell_terminal_resize", "shell_terminal_read", "shell_terminal_stop",

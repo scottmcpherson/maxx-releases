@@ -12,6 +12,7 @@ import {
 } from "../providerSettings";
 import { Icons } from "./Icons";
 import { ProviderIcon } from "./ProviderIcon";
+import { ProviderUpdateAction } from "./ProviderUpdateAction";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -123,6 +124,7 @@ export function ProviderSettingsRow({
           <strong className="truncate text-sm">{profile.displayName}</strong>
           <span className="truncate text-xs text-muted-foreground">{pending ? "Checking installation…" : subtitle}</span>
         </div>
+        <ProviderUpdateAction profile={profile} onUpdated={onRecheck} />
         <Badge
           variant={status === "missing" ? "destructive" : "secondary"}
           className={cn("relative z-10", status === "ready" && "bg-success/10 text-success")}

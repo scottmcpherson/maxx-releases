@@ -43,6 +43,28 @@ describe("Computer Use permission IPC", () => {
   });
 });
 
+describe("harness update IPC", () => {
+  it("checks and updates the exact provider profile", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({
+      profileID: "codex-default",
+      state: "available",
+      currentVersion: "0.147.0",
+      latestVersion: "0.153.2",
+      message: "An update is available.",
+    });
+    vi.stubGlobal("window", { maxx: { invoke } });
+
+    await ipc.providerUpdateStatus("codex-default");
+    await ipc.updateProvider("codex-default");
+
+    expect(invoke.mock.calls).toEqual([
+      ["provider_update_status", { profileId: "codex-default" }],
+      ["update_provider", { profileId: "codex-default" }],
+    ]);
+  });
+});
+
 describe("host status IPC", () => {
   it("subscribes to successful inbound pairing changes", async () => {
     const listen = vi.fn(() => () => {});
