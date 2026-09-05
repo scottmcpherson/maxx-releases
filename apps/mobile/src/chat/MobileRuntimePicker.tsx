@@ -72,6 +72,8 @@ export function MobileRuntimePicker({
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [providerOverflow, setProviderOverflow] = useState<HorizontalOverflow>({ left: false, right: false });
   const providerRailMetricsRef = useRef({ offsetX: 0, viewportWidth: 0, contentWidth: 0 });
+  const [effortOverflow, setEffortOverflow] = useState<HorizontalOverflow>({ left: false, right: false });
+  const effortRailMetricsRef = useRef({ offsetX: 0, viewportWidth: 0, contentWidth: 0 });
   const favoritesRef = useRef(favorites);
   const favoriteMutationRef = useRef<Promise<void>>(Promise.resolve());
 
@@ -95,6 +97,14 @@ export function MobileRuntimePicker({
     const metrics = providerRailMetricsRef.current;
     const next = horizontalOverflow(metrics.offsetX, metrics.viewportWidth, metrics.contentWidth);
     setProviderOverflow((current) => (
+      current.left === next.left && current.right === next.right ? current : next
+    ));
+  }, []);
+
+  const refreshEffortOverflow = useCallback(() => {
+    const metrics = effortRailMetricsRef.current;
+    const next = horizontalOverflow(metrics.offsetX, metrics.viewportWidth, metrics.contentWidth);
+    setEffortOverflow((current) => (
       current.left === next.left && current.right === next.right ? current : next
     ));
   }, []);
@@ -246,10 +256,11 @@ export function MobileRuntimePicker({
         index={-1}
         snapPoints={["70%", "95%"]}
         enableDynamicSizing={false}
+        enableContentPanningGesture={false}
         enablePanDownToClose
         backgroundStyle={styles.sheetBackground}
       >
-        <BottomSheetView style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]}>
+        <BottomSheetView style={[styles.sheet, { paddingBottom: insets.bottom }]}>
           <Text style={styles.sectionLabel}>HARNESS</Text>
           <MaskedView
             style={styles.providerRailFrame}
@@ -403,40 +414,72 @@ export function MobileRuntimePicker({
           <View style={styles.effortFooter}>
             <Text style={styles.effortLabel}>EFFORT</Text>
             {draft.model ? (
-              <ScrollView
-                horizontal
-                alwaysBounceVertical={false}
-                directionalLockEnabled
-                showsHorizontalScrollIndicator={false}
-                showsVerticalScrollIndicator={false}
-                contentContainerStyle={styles.effortRail}
+              <MaskedView
+                style={styles.effortRailFrame}
+                maskElement={(
+                  <View
+                    style={[
+                      styles.providerMask,
+                      effortOverflow.left && effortOverflow.right
+                        ? styles.providerMaskBoth
+                        : effortOverflow.left
+                          ? styles.providerMaskLeft
+                          : effortOverflow.right
+                            ? styles.providerMaskRight
+                            : styles.providerMaskNone,
+                    ]}
+                  />
+                )}
               >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Use provider default effort"
-                  accessibilityState={{ selected: !draft.effort }}
-                  onPress={() => chooseEffort(null)}
-                  style={({ pressed }) => [styles.effortChip, !draft.effort && styles.effortChipSelected, pressed && styles.pressed]}
+                <ScrollView
+                  horizontal
+                  alwaysBounceVertical={false}
+                  directionalLockEnabled
+                  onContentSizeChange={(contentWidth) => {
+                    effortRailMetricsRef.current.contentWidth = contentWidth;
+                    refreshEffortOverflow();
+                  }}
+                  onLayout={(event) => {
+                    effortRailMetricsRef.current.viewportWidth = event.nativeEvent.layout.width;
+                    refreshEffortOverflow();
+                  }}
+                  onScroll={(event) => {
+                    effortRailMetricsRef.current.offsetX = event.nativeEvent.contentOffset.x;
+                    refreshEffortOverflow();
+                  }}
+                  scrollEventThrottle={16}
+                  showsHorizontalScrollIndicator={false}
+                  showsVerticalScrollIndicator={false}
+                  style={styles.effortScroller}
+                  contentContainerStyle={styles.effortRail}
                 >
-                  <Text style={[styles.effortText, !draft.effort && styles.effortTextSelected]}>Default</Text>
-                </Pressable>
-                {effortLevels.map((level) => {
-                  const selected = draft.effort === level;
-                  return (
-                    <Pressable
-                      key={level}
-                      accessibilityRole="button"
-                      accessibilityLabel={`${mobileEffortLabel(level)} effort`}
-                      accessibilityState={{ selected }}
-                      onPress={() => chooseEffort(level)}
-                      style={({ pressed }) => [styles.effortChip, selected && styles.effortChipSelected, pressed && styles.pressed]}
-                    >
-                      <Text style={[styles.effortText, selected && styles.effortTextSelected]}>{mobileEffortLabel(level)}</Text>
-                    </Pressable>
-                  );
-                })}
-                {effortLevels.length === 0 ? <Text style={styles.effortHint}>Provider controlled</Text> : null}
-              </ScrollView>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Use provider default effort"
+                    accessibilityState={{ selected: !draft.effort }}
+                    onPress={() => chooseEffort(null)}
+                    style={({ pressed }) => [styles.effortChip, !draft.effort && styles.effortChipSelected, pressed && styles.pressed]}
+                  >
+                    <Text style={[styles.effortText, !draft.effort && styles.effortTextSelected]}>Default</Text>
+                  </Pressable>
+                  {effortLevels.map((level) => {
+                    const selected = draft.effort === level;
+                    return (
+                      <Pressable
+                        key={level}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${mobileEffortLabel(level)} effort`}
+                        accessibilityState={{ selected }}
+                        onPress={() => chooseEffort(level)}
+                        style={({ pressed }) => [styles.effortChip, selected && styles.effortChipSelected, pressed && styles.pressed]}
+                      >
+                        <Text style={[styles.effortText, selected && styles.effortTextSelected]}>{mobileEffortLabel(level)}</Text>
+                      </Pressable>
+                    );
+                  })}
+                  {effortLevels.length === 0 ? <Text style={styles.effortHint}>Provider controlled</Text> : null}
+                </ScrollView>
+              </MaskedView>
             ) : <Text style={styles.effortHint}>Choose a model</Text>}
           </View>
         </BottomSheetView>
@@ -477,8 +520,10 @@ const styles = StyleSheet.create({
   loadingText: { color: colors.secondary, fontSize: 14 },
   errorText: { color: colors.danger, fontSize: 13, lineHeight: 18, padding: 12 },
   emptyText: { color: colors.secondary, fontSize: 13, textAlign: "center", paddingVertical: 34 },
-  effortFooter: { flexShrink: 0, minHeight: 76, paddingTop: 9, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
+  effortFooter: { flexShrink: 0, minHeight: 70, paddingTop: 9 },
   effortLabel: { color: colors.tertiary, fontSize: 11, fontWeight: "800", letterSpacing: 1.1, marginBottom: 7, marginLeft: 5 },
+  effortRailFrame: { height: 38, position: "relative", overflow: "hidden" },
+  effortScroller: { flex: 1, overflow: "hidden" },
   effortRail: { minHeight: 38, gap: 7, paddingHorizontal: 2, paddingRight: 12, alignItems: "center" },
   effortChip: { height: 34, minWidth: 64, borderRadius: 17, paddingHorizontal: 12, alignItems: "center", justifyContent: "center", backgroundColor: colors.elevatedSoft, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border },
   effortChipSelected: { backgroundColor: "rgba(79,143,247,0.20)", borderColor: "rgba(120,169,255,0.46)" },

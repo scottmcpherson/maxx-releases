@@ -4,6 +4,8 @@ packages:
 allowBuilds:
   electron: true
   electron-winstaller: false
+patchedDependencies:
+  '@expo/ui@57.0.12': patches/@expo__ui@57.0.12.patch
 supportedArchitectures:
   os:
     - darwin

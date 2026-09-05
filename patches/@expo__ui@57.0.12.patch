@@ -1,0 +1,140 @@
+diff --git a/ios/Modifiers/PresentationModifiers.swift b/ios/Modifiers/PresentationModifiers.swift
+index f38528425a883a5d4dc0c1ad85e62dd278fc24b3..7bff6a5c441786aedbd5b86864866ad419c5e235 100644
+--- a/ios/Modifiers/PresentationModifiers.swift
++++ b/ios/Modifiers/PresentationModifiers.swift
+@@ -195,6 +195,33 @@ internal struct PresentationBackgroundInteractionModifier: ViewModifier, Record
+   }
+ }
+ 
++// MARK: - Presentation Content Interaction
++
++internal enum PresentationContentInteractionOption: String, Enumerable {
++  case automatic
++  case resizes
++  case scrolls
++}
++
++internal struct PresentationContentInteractionModifier: ViewModifier, Record {
++  @Field var interaction: PresentationContentInteractionOption = .automatic
++
++  func body(content: Content) -> some View {
++    if #available(iOS 16.4, tvOS 16.4, *) {
++      switch interaction {
++      case .automatic:
++        content.presentationContentInteraction(.automatic)
++      case .resizes:
++        content.presentationContentInteraction(.resizes)
++      case .scrolls:
++        content.presentationContentInteraction(.scrolls)
++      }
++    } else {
++      content
++    }
++  }
++}
++
+ // MARK: - Interactive Dismiss Disabled
+ 
+ internal struct InteractiveDismissDisabledModifier: ViewModifier, Record {
+diff --git a/ios/Modifiers/ViewModifierRegistry.swift b/ios/Modifiers/ViewModifierRegistry.swift
+index fbaa436e8b7d250dc2c3e92cc99fc44c13e3111b..785ef00b376020f21ab8e42eb78533821e69ae67 100644
+--- a/ios/Modifiers/ViewModifierRegistry.swift
++++ b/ios/Modifiers/ViewModifierRegistry.swift
+@@ -2242,6 +2242,10 @@ extension ViewModifierRegistry {
+       return try PresentationBackgroundInteractionModifier(from: params, appContext: appContext)
+     }
+ 
++    register("presentationContentInteraction") { params, appContext, _ in
++      return try PresentationContentInteractionModifier(from: params, appContext: appContext)
++    }
++
+     register("interactiveDismissDisabled") { params, appContext, _ in
+       return try InteractiveDismissDisabledModifier(from: params, appContext: appContext)
+     }
+diff --git a/src/community/bottom-sheet/BottomSheet.ios.tsx b/src/community/bottom-sheet/BottomSheet.ios.tsx
+index edd61228b9881de7ab542e535124fef67fc0b6ec..c584a625b491001d26ce3d5336ac2f4ba1a5f82a 100644
+--- a/src/community/bottom-sheet/BottomSheet.ios.tsx
++++ b/src/community/bottom-sheet/BottomSheet.ios.tsx
+@@ -14,6 +14,7 @@ import {
+   type PresentationDetent,
+   interactiveDismissDisabled,
+   presentationBackground,
++  presentationContentInteraction,
+   presentationDetents,
+   presentationDragIndicator,
+   presentationSizing,
+@@ -90,6 +91,7 @@ export function BottomSheet(props: BottomSheetProps) {
+     onDismiss,
+     enablePanDownToClose = false,
+     enableDynamicSizing = true,
++    enableContentPanningGesture = true,
+     handleComponent,
+     backgroundStyle,
+     children,
+@@ -208,6 +210,7 @@ export function BottomSheet(props: BottomSheetProps) {
+             }),
+           ]),
+       presentationDragIndicator(handleComponent === null ? 'hidden' : 'visible'),
++      ...(!enableContentPanningGesture ? [presentationContentInteraction('scrolls')] : []),
+       interactiveDismissDisabled(!enablePanDownToClose),
+       ...(bg ? [presentationBackground(bg)] : []),
+     ];
+@@ -217,6 +220,7 @@ export function BottomSheet(props: BottomSheetProps) {
+     selectedDetent,
+     handleDetentChange,
+     handleComponent,
++    enableContentPanningGesture,
+     enablePanDownToClose,
+     backgroundStyle,
+   ]);
+diff --git a/src/community/bottom-sheet/README.md b/src/community/bottom-sheet/README.md
+index f090bb78fcadfc827c196f77055b1317508d35c5..8f80d4e4763e35178b085bb332440252f9fb3636 100644
+--- a/src/community/bottom-sheet/README.md
++++ b/src/community/bottom-sheet/README.md
+@@ -108,7 +108,7 @@ That's it. Ref types (`useRef<BottomSheet>`, `useRef<BottomSheetModal>`), method
+ | `style` | Partial | Passed through where possible |
+ | `children` | Yes | |
+ | `animateOnMount` | No | Accepted, no effect. |
+-| `enableContentPanningGesture` | No | Accepted, no effect. |
++| `enableContentPanningGesture` | Partial | iOS: `false` prioritizes scrolling content; the drag indicator still resizes the sheet. Other platforms: no effect. |
+ | `enableHandlePanningGesture` | No | Accepted, no effect. |
+ | `enableOverDrag` | No | Accepted, no effect. |
+ | `overDragResistanceFactor` | No | Accepted, no effect. |
+diff --git a/src/community/bottom-sheet/types.ts b/src/community/bottom-sheet/types.ts
+index d7372fcb72e3717329ee8df4e27e2f537f17decb..fedef9599240fb6fd23082cd663c6843391bef37 100644
+--- a/src/community/bottom-sheet/types.ts
++++ b/src/community/bottom-sheet/types.ts
+@@ -235,8 +235,9 @@ export interface BottomSheetProps {
+    * Whether to enable content panning gesture.
+    * @default true
+    *
+-   * @remarks This prop is accepted for API compatibility but has no effect.
+-   * Native sheets handle content panning internally.
++   * @remarks On iOS, setting this to `false` gives scrollable content priority over resizing the
++   * sheet. The native drag indicator can still resize the sheet. Other platforms currently ignore
++   * this prop.
+    */
+   enableContentPanningGesture?: boolean;
+ 
+diff --git a/src/swift-ui/modifiers/presentationModifiers.ts b/src/swift-ui/modifiers/presentationModifiers.ts
+index a73238902a2163cadb800ddd24bd031b5725f7e3..0e165477c1fde7e1a18fc7ff520927a4f51da229 100644
+--- a/src/swift-ui/modifiers/presentationModifiers.ts
++++ b/src/swift-ui/modifiers/presentationModifiers.ts
+@@ -84,6 +84,17 @@ export const presentationBackgroundInteraction = (
+   });
+ };
+ 
++/**
++ * Controls whether a swipe over scrollable sheet content scrolls that content or resizes the sheet.
++ * @param interaction - The content interaction behavior.
++ * @platform ios 16.4+
++ * @platform tvos 16.4+
++ * @see Official [SwiftUI documentation](https://developer.apple.com/documentation/swiftui/view/presentationcontentinteraction(_:)).
++ */
++export const presentationContentInteraction = (
++  interaction: 'automatic' | 'resizes' | 'scrolls'
++) => createModifier('presentationContentInteraction', { interaction });
++
+ /**
+  * Sets the background of a sheet presentation. Paints the entire sheet chrome
+  * including the drag-indicator zone and home-indicator safe-area inset, which
