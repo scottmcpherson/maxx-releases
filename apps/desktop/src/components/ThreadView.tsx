@@ -878,8 +878,8 @@ export function ThreadView({
                 ) : primaryComposerAction === "stop-generation" ? (
                   <StopGenerationActionButton onClick={() => void cancelActiveTurn(thread.id)} />
                 ) : primaryComposerAction === "send" ? (
-                  <IconButton className="rounded-full" label={submitting ? "Sending message" : "Send message"} tooltip={submitting ? "Sending message" : "Send message"} variant="default" size="icon-sm" disabled={submitting || !hasComposerContent} onClick={() => void submit()}>
-                    <Icons.arrowUp />
+                  <IconButton className="rounded-full" label={submitting ? "Sending message" : "Send message"} tooltip={submitting ? "Sending message" : "Send message"} variant="default" size="icon" disabled={submitting || !hasComposerContent} onClick={() => void submit()}>
+                    <Icons.arrowUp className="size-4.5" />
                   </IconButton>
                 ) : (
                   <VoiceConversationActionButton
@@ -2037,8 +2037,8 @@ function NewAgentView({
                         : "Create a chat and start a voice conversation"}
                   />
                 ) : (
-                  <IconButton className="rounded-full" label={surface === "terminal" ? "Start terminal chat" : "Start agent"} tooltip={surface === "terminal" ? "Start terminal chat" : "Start agent"} variant="default" size="icon-sm" disabled={(!draft.trim() && (surface === "terminal" || composerAttachments.attachments.length === 0)) || sending} onClick={() => void submit()}>
-                    {sending ? <Spinner /> : <Icons.arrowUp />}
+                  <IconButton className="rounded-full" label={surface === "terminal" ? "Start terminal chat" : "Start agent"} tooltip={surface === "terminal" ? "Start terminal chat" : "Start agent"} variant="default" size="icon" disabled={(!draft.trim() && (surface === "terminal" || composerAttachments.attachments.length === 0)) || sending} onClick={() => void submit()}>
+                    {sending ? <Spinner /> : <Icons.arrowUp className="size-4.5" />}
                   </IconButton>
                 )}
               </div>

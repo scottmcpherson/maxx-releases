@@ -70,7 +70,7 @@ export const MentionTextarea = forwardRef<
       <Textarea
         ref={setRefs}
         variant="composer"
-        className="relative min-h-6 max-h-45 resize-none text-transparent caret-foreground"
+        className="relative min-h-[calc(2lh+0.5rem)] max-h-45 resize-none text-transparent caret-foreground"
         value={value}
         onScroll={(event) => {
           syncScroll();
